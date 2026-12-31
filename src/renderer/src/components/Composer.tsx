@@ -1,5 +1,5 @@
 import { formatMinuteOfDay, regionLocale } from '../../../shared/region'
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import {
   AlertCircle,
@@ -17,7 +17,9 @@ import {
   Maximize2,
   Minimize2,
   Minus,
+  PanelRight,
   Paperclip,
+  PictureInPicture2,
   RefreshCw,
   Send,
   Smile,
@@ -368,10 +370,10 @@ export const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
 
   return (
     <div
-      className="relative flex min-h-[38px] items-center gap-2.5 px-6 py-1.5"
+      className="relative flex min-h-[34px] items-center gap-2.5 py-0.5"
       onClick={() => inputRef.current?.focus()}
     >
-      <span className="w-9 shrink-0 text-[12px] font-medium" style={{ color: 'var(--text-muted)' }}>
+      <span className="w-6 shrink-0 text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
         {label}
       </span>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
@@ -380,9 +382,9 @@ export const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
           return (
             <span
               key={addr}
-              className="inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-0.5 text-[12px] font-medium"
+              className="inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-[3px] text-[12.5px] font-medium"
               style={{
-                background: valid ? 'var(--bg-main)' : 'rgba(209, 52, 56, 0.10)',
+                background: valid ? 'var(--bg-elevated)' : 'rgba(209, 52, 56, 0.10)',
                 borderColor: valid ? 'var(--border-subtle)' : 'var(--danger)',
                 color: valid ? 'var(--text-primary)' : 'var(--danger)'
               }}
@@ -458,14 +460,14 @@ export const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
           }}
           placeholder={chips.length === 0 ? placeholder : ''}
           aria-label={`${label} recipients`}
-          className="min-w-[140px] flex-1 bg-transparent py-0.5 text-[13px] outline-none placeholder:text-[var(--text-muted)]"
+          className="quiet-focus min-w-[140px] flex-1 bg-transparent py-0.5 text-[13px] outline-none placeholder:text-[var(--text-muted)]"
         />
       </div>
       {rightSlot && <div className="shrink-0">{rightSlot}</div>}
 
       {openDropdown && suggestions.length > 0 && (
         <div
-          className="absolute left-16 right-6 top-full z-50 mt-0.5 max-h-[240px] overflow-y-auto rounded-xl border py-1 shadow-2xl"
+          className="absolute left-8 right-0 top-full z-50 mt-0.5 max-h-[240px] overflow-y-auto rounded-xl border py-1 shadow-2xl"
           style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
           role="listbox"
           aria-label={`${label} contact suggestions`}
@@ -578,7 +580,9 @@ const ComposerDialog: React.FC<{
     openSettings,
     settingsOpen,
     confirmDialogOpen,
+    readingPane,
     minimizeComposer,
+    setComposerPopout,
     restoreComposer,
     closeComposer,
     showToast,
@@ -595,7 +599,9 @@ const ComposerDialog: React.FC<{
       openSettings: s.openSettings,
       settingsOpen: s.settingsOpen,
       confirmDialogOpen: Boolean(s.confirmDialog),
+      readingPane: s.readingPane,
       minimizeComposer: s.minimizeComposer,
+      setComposerPopout: s.setComposerPopout,
       restoreComposer: s.restoreComposer,
       closeComposer: s.closeComposer,
       showToast: s.showToast,
@@ -621,6 +627,15 @@ const ComposerDialog: React.FC<{
   const [attachments, setAttachments] = useState<ComposerAttachment[]>(composer.attachments || [])
   const isMinimized = Boolean(composer.minimized)
   const wasMinimizedRef = useRef(false)
+  // Over the reading pane, or in a floating window where there is none or the person asked for it.
+  // Both are this one element in two layouts, so the text, caret and typing undo stay as they are.
+  const inPane = readingPane && !composer.popout
+  const hadReadingPaneRef = useRef(readingPane)
+  useLayoutEffect(() => {
+    // Gone to the calendar, say: the message waits in the bar instead of springing up over it
+    if (hadReadingPaneRef.current && !readingPane && !composer.popout) minimizeComposer()
+    hadReadingPaneRef.current = readingPane
+  }, [readingPane])
 
   // Lazy editor body refs so keystrokes never serialize el.innerHTML or run DOMParser twice per key
   const bodyHtmlRef = useRef('')
@@ -651,6 +666,7 @@ const ComposerDialog: React.FC<{
   const isComposingRef = useRef(false)
   const toInputRef = useRef<HTMLInputElement | null>(null)
   const savedRangeRef = useRef<Range | null>(null)
+  const caretRef = useRef<Range | null>(null)
   const [fmtActive, setFmtActive] = useState({ bold: false, italic: false, list: false })
   const fmtActiveRef = useRef({ bold: false, italic: false, list: false })
   const [showLinkPopover, setShowLinkPopover] = useState(false)
@@ -890,9 +906,10 @@ const ComposerDialog: React.FC<{
         if (cancelled) return
         showInEditor(finalHtml)
         hydratedRef.current = true
-        if (composer.mode === 'forward' || composer.mode === 'new' || finalTo.length === 0) {
+        const addressedDraft = Boolean(composer.draftThreadId || composer.draftRemoteId) && finalTo.length > 0
+        if (!addressedDraft && (composer.mode === 'forward' || composer.mode === 'new' || finalTo.length === 0)) {
           toInputRef.current?.focus()
-        } else if (composer.mode === 'reply' || composer.mode === 'replyAll') {
+        } else {
           editorRef.current?.focus()
         }
       })
@@ -1102,6 +1119,7 @@ const ComposerDialog: React.FC<{
     const onSelChange = () => {
       const sel = window.getSelection()
       if (sel && editorRef.current && sel.anchorNode && editorRef.current.contains(sel.anchorNode)) {
+        if (sel.rangeCount > 0) caretRef.current = sel.getRangeAt(0).cloneRange()
         refreshFormatState()
       }
     }
@@ -1111,11 +1129,11 @@ const ComposerDialog: React.FC<{
 
   // Keep saved composer position clamped inside the viewport on open and window resize
   useEffect(() => {
-    if (isMinimized || !position || expanded) return
+    if (isMinimized || inPane || !position || expanded) return
     const clampCurrent = () => {
       const rect = dialogRef.current?.getBoundingClientRect()
-      const w = rect?.width || (hasQuoted ? 780 : 720)
-      const h = rect?.height || (hasQuoted ? 680 : 580)
+      const w = rect?.width || 860
+      const h = rect?.height || 680
       setPosition((prev) => {
         if (!prev) return prev
         const clamped = clampComposerPos(prev, w, h)
@@ -1125,7 +1143,23 @@ const ComposerDialog: React.FC<{
     requestAnimationFrame(clampCurrent)
     window.addEventListener('resize', clampCurrent)
     return () => window.removeEventListener('resize', clampCurrent)
-  }, [isMinimized, expanded, hasQuoted])
+  }, [isMinimized, inPane, expanded])
+
+  /** Focuses the message with the caret where it was, or at the end */
+  const placeCaret = (range: Range | null) => {
+    const el = editorRef.current
+    const sel = window.getSelection()
+    if (!el || !sel) return
+    el.focus()
+    let target = range
+    if (!target || !el.contains(target.startContainer) || !el.contains(target.endContainer)) {
+      target = document.createRange()
+      target.selectNodeContents(el)
+      target.collapse(false)
+    }
+    sel.removeAllRanges()
+    sel.addRange(target)
+  }
 
   // Restore focus when returning from minimized state
   useEffect(() => {
@@ -1136,7 +1170,7 @@ const ComposerDialog: React.FC<{
         if (toChips.length === 0 && !toInput.trim() && (composer.mode === 'new' || composer.mode === 'forward')) {
           toInputRef.current?.focus()
         } else {
-          editorRef.current?.focus()
+          placeCaret(caretRef.current)
         }
       })
     }
@@ -1203,7 +1237,8 @@ const ComposerDialog: React.FC<{
       draftRemoteId: composer.draftRemoteId,
       attachments,
       quotedMessage: composer.quotedMessage,
-      restoredQuotedHtml: composer.quotedMessage ? undefined : restoredQuotedHtml || undefined
+      restoredQuotedHtml: composer.quotedMessage ? undefined : restoredQuotedHtml || undefined,
+      popout: composer.popout
     }
   }
 
@@ -1410,19 +1445,7 @@ const ComposerDialog: React.FC<{
     if (!moved) return
     setEditorHtml(plainTextToRichHtml(moved, { webImages: false }))
     setAiPrompt('')
-    requestAnimationFrame(() => {
-      const el = editorRef.current
-      if (!el) return
-      el.focus()
-      const sel = window.getSelection()
-      if (sel) {
-        const range = document.createRange()
-        range.selectNodeContents(el)
-        range.collapse(false)
-        sel.removeAllRanges()
-        sel.addRange(range)
-      }
-    })
+    requestAnimationFrame(() => placeCaret(null))
   }
 
   const dispatchImmediateSend = (recipients: string[], ccList: string[], bccList: string[]) => {
@@ -1512,6 +1535,8 @@ const ComposerDialog: React.FC<{
   useEffect(() => {
     if (isMinimized || sendConfirm || settingsOpen || confirmDialogOpen) return
     const onKey = (e: KeyboardEvent) => {
+      // Beside the list, keys pressed in the search box or a menu are not for the message
+      if (inPane && !(e.target instanceof Node && dialogRef.current?.contains(e.target))) return
       if (matchesCombo(e, COMPOSER_SNIPPET_SHORTCUT)) {
         e.preventDefault()
         setShowAccountMenu(false)
@@ -1561,6 +1586,7 @@ const ComposerDialog: React.FC<{
     return () => window.removeEventListener('keydown', onKey)
   }, [
     isMinimized,
+    inPane,
     sendConfirm,
     settingsOpen,
     confirmDialogOpen,
@@ -1777,13 +1803,14 @@ const ComposerDialog: React.FC<{
   }
 
   const accColor = activeAccount?.color || 'var(--accent)'
+  const readerWidth = settings?.readerWidth || 'comfortable'
   const modeLabel =
     composer.mode === 'new'
-      ? 'New Message'
+      ? 'New message'
       : composer.mode === 'forward'
         ? 'Forward'
         : composer.mode === 'replyAll'
-          ? 'Reply All'
+          ? 'Reply all'
           : 'Reply'
 
   const targetEmail = (composer.quotedMessage?.fromEmail || extractEmail(toChips[0] || toInput || '')).toLowerCase()
@@ -1814,9 +1841,13 @@ const ComposerDialog: React.FC<{
   }
 
   const startHeaderDrag = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || expanded) return
     const target = e.target as HTMLElement
-    if (target.closest('button, input, select, a, [data-no-drag="true"]')) return
+    if (e.button !== 0 || target.closest('button, input, select, a, [data-no-drag="true"]')) return
+    if (inPane) {
+      e.preventDefault() // the double-click that opens the window keeps the caret in the text
+      return
+    }
+    if (expanded) return
     const rect = dialogRef.current?.getBoundingClientRect()
     if (!rect) return
 
@@ -1940,9 +1971,13 @@ const ComposerDialog: React.FC<{
     window.addEventListener('mouseup', onUp)
   }
 
-  const resetPosition = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleHeaderDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement
     if (target.closest('button, input, select, a, [data-no-drag="true"]')) return
+    if (inPane) {
+      setComposerPopout(true)
+      return
+    }
     setPosition(null)
     setSize(null)
     try {
@@ -1953,8 +1988,8 @@ const ComposerDialog: React.FC<{
     }
   }
 
-  const useCustomPos = Boolean(position && !expanded)
-  const useCustomSize = Boolean(size && !expanded)
+  const useCustomPos = Boolean(position && !expanded && !inPane)
+  const useCustomSize = Boolean(size && !expanded && !inPane)
   const clampedSize = useCustomSize && size ? clampComposerSize(size) : null
   const isInteracting = isDragging || isResizing
   const minimizedRecipients = mergeRecipients(toChips, toInput)
@@ -1978,6 +2013,476 @@ const ComposerDialog: React.FC<{
   })()
   const minimizedBottomClass = settings?.uiTheme === 'outlook-classic' ? 'bottom-9' : 'bottom-4'
 
+  const pillGroup = 'relative inline-flex shrink-0 items-center gap-0.5 rounded-full border p-[3px]'
+  const pillGroupStyle = { background: inPane ? 'var(--bg-elevated)' : 'var(--bg-main)', borderColor: 'var(--border-strong)' }
+  const pillButton =
+    'inline-flex h-8 items-center gap-2 rounded-full px-2.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] @[640px]:px-3'
+  const wideLabel = 'hidden @[640px]:inline'
+  const windowButton = 'rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]'
+
+  const accountPicker = (
+    <div className={`relative min-w-0 ${inPane ? '-ml-2' : ''}`}>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation()
+          setShowSnippets(false)
+          setShowSchedule(false)
+          setShowLinkPopover(false)
+          setShowEmojiPicker(false)
+          setShowAccountMenu((v) => !v)
+        }}
+        className={`inline-flex max-w-full items-center gap-2 rounded-full text-[13px] transition hover:bg-[var(--bg-hover)] ${
+          inPane ? 'px-2 py-1' : 'border px-3 py-1.5'
+        }`}
+        style={inPane ? undefined : { background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+        title="Switch sending account"
+        aria-label="Switch sending account"
+      >
+        {activeAccount && <AccountBadge icon={activeAccount.icon} color={activeAccount.color} size="xs" />}
+        <span className="truncate font-semibold" style={{ color: 'var(--text-primary)' }}>
+          {activeAccount?.name || 'Select account'}
+        </span>
+        {activeAccount?.email && (
+          <span className="hidden truncate text-[12px] @[460px]:inline" style={{ color: 'var(--text-muted)' }}>
+            {activeAccount.email}
+          </span>
+        )}
+        <ChevronDown size={13} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+      </button>
+
+      {showAccountMenu && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute left-0 top-10 z-30 w-72 rounded-xl border p-1.5 shadow-2xl"
+          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+        >
+          <div className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+            Send from
+          </div>
+          {accounts.map((a) => {
+            const selected = a.id === activeAccount?.id
+            return (
+              <button
+                key={a.id}
+                type="button"
+                onClick={() => {
+                  setAccountId(a.id)
+                  setIncludeSignature(isAccountSignatureEnabled(a, settings))
+                  setShowAccountMenu(false)
+                }}
+                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+                style={{
+                  background: selected
+                    ? `linear-gradient(90deg, color-mix(in srgb, ${a.color} 14%, transparent) 0%, transparent 100%)`
+                    : undefined
+                }}
+              >
+                <AccountBadge icon={a.icon} color={a.color} size="sm" />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                    {a.name}
+                  </div>
+                  <div className="truncate text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {a.email}
+                  </div>
+                </div>
+                {selected && <Check size={14} style={{ color: 'var(--accent)' }} />}
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+
+  const aiShortcuts = (
+    <>
+      {!aiUnconfigured && settings && targetEmail && isValidEmailAddress(targetEmail) && (
+        <button
+          type="button"
+          onClick={async () => {
+            const prevSettings = settings
+            const nextAlways = isAlwaysAutoDraft
+              ? alwaysList.filter((s) => s.toLowerCase() !== targetEmail)
+              : Array.from(new Set([...alwaysList, targetEmail]))
+            const nextExcluded = (settings.autopilot?.preDraftExcludedSenders || []).filter(
+              (s) => s.toLowerCase() !== targetEmail
+            )
+            await saveSettings({
+              ...settings,
+              autopilot: {
+                ...settings.autopilot,
+                autoPreDraftPeople: Boolean(settings.autopilot?.autoPreDraftPeople),
+                preDraftDisabledAccountIds: settings.autopilot?.preDraftDisabledAccountIds || [],
+                preDraftAlwaysSenders: nextAlways,
+                preDraftExcludedSenders: isAlwaysAutoDraft
+                  ? settings.autopilot?.preDraftExcludedSenders || []
+                  : nextExcluded,
+                waitingDismissedThreadIds: settings.autopilot?.waitingDismissedThreadIds || [],
+                autoClean2FAHours: settings.autopilot?.autoClean2FAHours ?? null
+              }
+            })
+            showToast(
+              isAlwaysAutoDraft
+                ? `Removed ${targetEmail} from Autopilot pre-drafts`
+                : `Autopilot will pre-draft replies for ${targetEmail}`,
+              async () => {
+                await saveSettings(prevSettings)
+              }
+            )
+          }}
+          className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition hover:bg-[var(--bg-hover)]"
+          style={{
+            borderColor: isAlwaysAutoDraft ? 'var(--accent)' : 'var(--border-subtle)',
+            background: isAlwaysAutoDraft ? 'var(--accent-soft)' : 'transparent',
+            color: isAlwaysAutoDraft ? 'var(--accent-text)' : 'var(--text-muted)'
+          }}
+          title={
+            isAlwaysAutoDraft
+              ? `Autopilot automatically pre-drafts replies for ${targetEmail} — click to turn off`
+              : `Tell Autopilot to automatically pre-draft future replies for ${targetEmail}`
+          }
+          aria-pressed={isAlwaysAutoDraft}
+        >
+          <Sparkles size={10} fill={isAlwaysAutoDraft ? 'currentColor' : 'none'} />
+          <span>{isAlwaysAutoDraft ? 'Auto-draft on' : 'Auto-draft'}</span>
+        </button>
+      )}
+      {aiUnconfigured && (
+        <button
+          type="button"
+          data-testid="composer-ai-settings-link"
+          onClick={() => openSettings('ai')}
+          className="mr-1 shrink-0 rounded-lg px-2 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          style={{ color: 'var(--text-muted)' }}
+          title="Open Settings › AI Providers to turn on AI writing help"
+        >
+          Set up AI
+        </button>
+      )}
+    </>
+  )
+
+  const sendButton = (
+    <div className="relative shrink-0">
+      <div className="inline-flex h-[38px] items-stretch overflow-hidden rounded-full" style={{ background: 'var(--accent-btn)' }}>
+        <button
+          type="button"
+          onClick={() => initiateSend()}
+          className="inline-flex items-center gap-2 pl-4 pr-3 text-[13px] font-semibold text-white transition hover:brightness-110"
+          title={`Send (${formatComboForDisplay(sendShortcut)})`}
+        >
+          <Send size={14} />
+          <span>Send</span>
+        </button>
+        <div className="my-2.5 w-px bg-white/30" />
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            setShowAccountMenu(false)
+            setShowSnippets(false)
+            setShowLinkPopover(false)
+            setShowEmojiPicker(false)
+            setShowSchedule((v) => !v)
+          }}
+          className="flex items-center justify-center pl-2 pr-3 text-white transition hover:brightness-110"
+          title="Schedule send"
+          aria-label="Schedule send"
+        >
+          <ChevronDown size={14} />
+        </button>
+      </div>
+
+      {showSchedule && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className={`absolute z-30 w-52 rounded-xl border p-1.5 shadow-2xl ${inPane ? 'left-0 top-full mt-2' : 'bottom-full right-0 mb-2'}`}
+          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+        >
+          <div className="flex items-center gap-1.5 px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+            <Clock size={11} /> Schedule send
+          </div>
+          <button
+            type="button"
+            onClick={() => initiateSend(Date.now() + 3 * 3600_000)}
+            className="block w-full rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
+          >
+            In 3 hours
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const d = new Date()
+              d.setDate(d.getDate() + 1)
+              d.setHours(8, 0, 0, 0)
+              initiateSend(d.getTime())
+            }}
+            className="block w-full rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
+          >
+            Tomorrow · {formatMinuteOfDay(8 * 60, regionLocale())}
+          </button>
+          <button
+            type="button"
+            onClick={() => initiateSend(nextMondayMorning())}
+            className="block w-full rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
+          >
+            Monday · {formatMinuteOfDay(8 * 60, regionLocale())}
+          </button>
+        </div>
+      )}
+    </div>
+  )
+
+  const insertButtons = (
+    <>
+      <button
+        type="button"
+        onClick={async () => {
+          const picked = await window.glassmail.pickAttachmentFiles()
+          if (picked.length > 0) {
+            setAttachments((prev) => [...prev, ...picked])
+          }
+        }}
+        className={pillButton}
+        style={{ color: 'var(--text-primary)' }}
+        title="Attach files"
+        aria-label="Attach files"
+      >
+        <Paperclip size={14} />
+        <span className={wideLabel}>Attach</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setShowAccountMenu(false)
+          setShowSchedule(false)
+          setShowLinkPopover(false)
+          setShowEmojiPicker(false)
+          setShowSnippets((v) => !v)
+        }}
+        className={pillButton}
+        style={{
+          background: showSnippets ? 'var(--bg-hover)' : 'transparent',
+          color: 'var(--text-primary)'
+        }}
+        aria-label="Snippets"
+        title={`Insert Snippet (${formatComboForDisplay(COMPOSER_SNIPPET_SHORTCUT)})`}
+      >
+        <BookOpen size={14} />
+        <span className={wideLabel}>Snippets</span>
+      </button>
+
+      {showSnippets && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className={`absolute left-0 z-30 w-80 rounded-xl border p-2 shadow-2xl ${inPane ? 'top-full mt-2' : 'bottom-full mb-2'}`}
+          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+        >
+          <div
+            className="mb-1.5 flex items-center justify-between px-2 text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            <span>Snippets</span>
+            <button
+              type="button"
+              onClick={() => setShowSnippets(false)}
+              className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+              aria-label="Close snippets"
+            >
+              <X size={12} />
+            </button>
+          </div>
+          {snippets.length === 0 ? (
+            <div className="px-2 py-3 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+              No snippets yet — add reusable replies in Settings.
+            </div>
+          ) : (
+            <div className="max-h-56 space-y-0.5 overflow-y-auto">
+              {snippets.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => {
+                    const currentHtml = readBodyHtml()
+                    const extra = sanitizeInsertedHtml(plainTextToRichHtml(s.body))
+                    setEditorHtml(currentHtml ? `${currentHtml}<p><br></p>${extra}` : extra)
+                    setShowSnippets(false)
+                  }}
+                  className="block w-full rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
+                >
+                  <div className="text-[12.5px] font-medium">{s.title}</div>
+                  <div className="truncate text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                    {s.body}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  )
+
+  const saveDraftButton = (
+    <button
+      type="button"
+      onClick={() => closeIntoDrafts(true)}
+      className={pillButton}
+      style={{ color: 'var(--text-primary)' }}
+      title="Save to Drafts folder"
+      aria-label="Save draft"
+    >
+      <FileText size={14} />
+      <span className={wideLabel}>Save draft</span>
+    </button>
+  )
+
+  const discardButton = (
+    <button
+      type="button"
+      onClick={handleDiscardDraft}
+      className={`inline-flex shrink-0 items-center justify-center rounded-full transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)] ${
+        inPane ? 'h-[40px] w-[40px] border border-[var(--border-strong)] bg-[var(--bg-elevated)]' : 'h-8 w-8'
+      }`}
+      style={{ color: 'var(--text-secondary)' }}
+      title="Discard draft"
+      aria-label="Discard draft"
+    >
+      <Trash2 size={15} />
+    </button>
+  )
+
+  const saveStatusText = saveStatus !== 'idle' && (
+    <span className="hidden truncate text-[12px] @[560px]:inline" style={{ color: 'var(--text-muted)' }}>
+      {saveStatus === 'saving' ? 'Saving…' : saveStatus === 'restored' ? 'Draft restored' : 'Draft saved'}
+    </span>
+  )
+
+  const formatButtons = (
+    <div className={`composer-format ${pillGroup}`} style={pillGroupStyle}>
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => applyRichFormat('bold')}
+        className="inline-flex h-8 w-8 items-center justify-center rounded-full transition hover:bg-[var(--bg-hover)]"
+        style={{
+          background: fmtActive.bold ? 'var(--accent-soft)' : undefined,
+          color: fmtActive.bold ? 'var(--accent-text)' : 'var(--text-secondary)'
+        }}
+        title={`Bold (${modKeyPrefix}B)`}
+        aria-label="Bold"
+        aria-pressed={fmtActive.bold}
+      >
+        <Bold size={14} />
+      </button>
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => applyRichFormat('italic')}
+        className="inline-flex h-8 w-8 items-center justify-center rounded-full transition hover:bg-[var(--bg-hover)]"
+        style={{
+          background: fmtActive.italic ? 'var(--accent-soft)' : undefined,
+          color: fmtActive.italic ? 'var(--accent-text)' : 'var(--text-secondary)'
+        }}
+        title={`Italic (${modKeyPrefix}I)`}
+        aria-label="Italic"
+        aria-pressed={fmtActive.italic}
+      >
+        <Italic size={14} />
+      </button>
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => applyRichFormat('list')}
+        className="inline-flex h-8 w-8 items-center justify-center rounded-full transition hover:bg-[var(--bg-hover)]"
+        style={{
+          background: fmtActive.list ? 'var(--accent-soft)' : undefined,
+          color: fmtActive.list ? 'var(--accent-text)' : 'var(--text-secondary)'
+        }}
+        title="Bullet list"
+        aria-label="Bullet list"
+        aria-pressed={fmtActive.list}
+      >
+        <List size={14} />
+      </button>
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={openLinkEditor}
+        className="inline-flex h-8 w-8 items-center justify-center rounded-full transition hover:bg-[var(--bg-hover)]"
+        style={{
+          background: showLinkPopover ? 'var(--accent-soft)' : undefined,
+          color: showLinkPopover ? 'var(--accent-text)' : 'var(--text-secondary)'
+        }}
+        title="Insert link"
+        aria-label="Insert link"
+      >
+        <Link2 size={14} />
+      </button>
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.stopPropagation()
+          toggleEmojiPicker()
+        }}
+        className="inline-flex h-8 w-8 items-center justify-center rounded-full transition hover:bg-[var(--bg-hover)]"
+        style={{
+          background: showEmojiPicker ? 'var(--accent-soft)' : undefined,
+          color: showEmojiPicker ? 'var(--accent-text)' : 'var(--text-secondary)'
+        }}
+        title="Insert emoji"
+        aria-label="Insert emoji"
+        aria-expanded={showEmojiPicker}
+        aria-haspopup="dialog"
+      >
+        <Smile size={14} />
+      </button>
+    </div>
+  )
+
+  const windowButtons = (
+    <div className="flex shrink-0 items-center gap-0.5" style={{ color: 'var(--text-secondary)' }}>
+      <button type="button" onClick={handleMinimize} className={windowButton} title="Minimize draft" aria-label="Minimize composer">
+        <Minus size={14} />
+      </button>
+      {readingPane && (
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setComposerPopout(inPane)}
+          className={windowButton}
+          title={inPane ? 'Open in a window' : 'Move to the reading pane'}
+          aria-label={inPane ? 'Open in a window' : 'Move to the reading pane'}
+        >
+          {inPane ? <PictureInPicture2 size={14} /> : <PanelRight size={14} />}
+        </button>
+      )}
+      {!inPane && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className={windowButton}
+          title={expanded ? 'Compact view' : 'Expand composer'}
+          aria-label={expanded ? 'Compact composer view' : 'Expand composer'}
+        >
+          {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={() => void handleSafeClose()}
+        className={windowButton}
+        title={isLikelyDirty ? 'Save draft & close (Esc)' : 'Close (Esc)'}
+        aria-label="Close composer"
+      >
+        <X size={16} />
+      </button>
+    </div>
+  )
+
   return (
     <>
       <div
@@ -1986,344 +2491,498 @@ const ComposerDialog: React.FC<{
         className={
           isMinimized
             ? 'hidden'
-            : `fixed inset-0 z-50 bg-black/14 ${useCustomPos ? '' : 'flex items-center justify-center p-5'}`
+            : inPane
+              ? 'contents'
+              : `fixed inset-0 z-50 bg-black/14 ${useCustomPos ? '' : 'flex items-center justify-center p-5'}`
         }
         onClick={() => {
-          if (didDragRef.current) return
+          if (inPane || didDragRef.current) return
           void handleSafeClose()
         }}
       >
       <div
         ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
+        role={inPane ? 'region' : 'dialog'}
+        aria-modal={inPane ? undefined : 'true'}
         aria-label={modeLabel}
+        data-composer-layout={inPane ? 'pane' : 'window'}
+        tabIndex={-1}
         onClick={(e) => {
           e.stopPropagation()
           if (showAccountMenu) setShowAccountMenu(false)
           if (showSchedule) setShowSchedule(false)
           if (showEmojiPicker) setShowEmojiPicker(false)
         }}
-        className={`flex flex-col overflow-hidden rounded-2xl border ${
-          isInteracting ? 'transition-none select-none' : 'transition-shadow duration-150'
-        } ${
-          expanded
-            ? 'relative h-[88vh] w-full max-w-[980px]'
-            : useCustomSize
-              ? `${useCustomPos ? 'fixed' : 'relative'}`
-              : hasQuoted
-                ? `${useCustomPos ? 'fixed' : 'relative'} h-[78vh] max-h-[760px] w-[min(780px,calc(100vw-40px))]`
-                : `${useCustomPos ? 'fixed' : 'relative'} h-[66vh] max-h-[640px] w-[min(720px,calc(100vw-40px))]`
+        className={`quiet-focus @container flex flex-col overflow-hidden ${
+          inPane
+            ? 'composer-in-pane z-10'
+            : `rounded-[20px] border ${isInteracting ? 'transition-none select-none' : 'transition-shadow duration-150'} ${
+                expanded
+                  ? 'relative h-[88vh] w-full max-w-[980px]'
+                  : `${useCustomPos ? 'fixed' : 'relative'} ${useCustomSize ? '' : 'h-[80vh] max-h-[740px] w-[min(860px,calc(100vw-40px))]'}`
+              }`
         }`}
-        style={{
-          left: useCustomPos && position ? position.x : undefined,
-          top: useCustomPos && position ? position.y : undefined,
-          width: clampedSize ? clampedSize.width : undefined,
-          height: clampedSize ? clampedSize.height : undefined,
-          background: 'var(--bg-main)',
-          borderColor: 'var(--border-strong)',
-          boxShadow: isInteracting
-            ? '0 30px 80px -10px rgba(0, 0, 0, 0.34), 0 8px 24px rgba(0, 0, 0, 0.16)'
-            : '0 24px 70px -12px rgba(0, 0, 0, 0.28), 0 4px 18px rgba(0, 0, 0, 0.12)'
-        }}
+        style={
+          inPane
+            ? { background: 'var(--bg-main)', color: 'var(--text-primary)' }
+            : {
+                left: useCustomPos && position ? position.x : undefined,
+                top: useCustomPos && position ? position.y : undefined,
+                width: clampedSize ? clampedSize.width : undefined,
+                height: clampedSize ? clampedSize.height : undefined,
+                background: 'var(--bg-sidebar)',
+                borderColor: 'var(--border-strong)',
+                boxShadow: isInteracting
+                  ? '0 30px 80px -10px rgba(0, 0, 0, 0.34), 0 8px 24px rgba(0, 0, 0, 0.16)'
+                  : '0 24px 70px -12px rgba(0, 0, 0, 0.28), 0 4px 18px rgba(0, 0, 0, 0.12)'
+              }
+        }
       >
-        {/* Top account-color hairline */}
-        <div className="h-[3px] w-full shrink-0" style={{ background: accColor }} />
-
-        {/* Header (drag to move · double-click to center) */}
+        {/* In the pane the actions, as on an open email; in the window its title */}
         <div
+          data-testid="composer-header"
           onMouseDown={startHeaderDrag}
-          onDoubleClick={resetPosition}
-          className={`flex shrink-0 select-none items-center justify-between gap-3 border-b px-5 py-3 ${
-            expanded ? '' : isDragging ? 'cursor-grabbing' : 'cursor-grab'
+          onDoubleClick={handleHeaderDoubleClick}
+          className={`relative z-20 flex shrink-0 select-none items-center gap-2 ${
+            inPane
+              ? 'border-b px-4 py-2.5 @[640px]:px-5'
+              : `px-4 py-2.5 ${expanded ? '' : isDragging ? 'cursor-grabbing' : 'cursor-grab'}`
           }`}
-          style={{
-            borderColor: 'var(--border-subtle)',
-            background: `linear-gradient(90deg, color-mix(in srgb, ${accColor} 11%, var(--bg-elevated)) 0%, var(--bg-elevated) 55%)`
-          }}
-          title={expanded ? undefined : 'Drag to move · Double-click to reset size & position'}
+          style={{ borderColor: 'var(--border-subtle)' }}
+          title={
+            inPane
+              ? 'Double-click to open in a window'
+              : expanded
+                ? undefined
+                : 'Drag to move · Double-click to reset size & position'
+          }
         >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <span
-              className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold tracking-wide uppercase"
-              style={{
-                background: `color-mix(in srgb, ${accColor} 16%, transparent)`,
-                color: 'var(--text-primary)'
-              }}
-            >
-              {modeLabel}
-            </span>
-
-            {/* Custom Account Picker Pill */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  setShowSnippets(false)
-                  setShowSchedule(false)
-                  setShowLinkPopover(false)
-                  setShowEmojiPicker(false)
-                  setShowAccountMenu((v) => !v)
-                }}
-                className="inline-flex max-w-[360px] items-center gap-2 rounded-full border px-3 py-1 text-[12.5px] transition hover:bg-[var(--bg-hover)]"
-                style={{
-                  background: 'var(--bg-main)',
-                  borderColor: 'var(--border-subtle)'
-                }}
-                title="Switch sending account"
-                aria-label="Switch sending account"
-              >
-                {activeAccount && (
-                  <AccountBadge icon={activeAccount.icon} color={activeAccount.color} size="xs" />
-                )}
-                <span className="truncate font-medium" style={{ color: 'var(--text-primary)' }}>
-                  {activeAccount?.name || 'Select account'}
-                </span>
-                {activeAccount?.email && (
-                  <span className="hidden truncate text-[11.5px] sm:inline" style={{ color: 'var(--text-muted)' }}>
-                    {activeAccount.email}
-                  </span>
-                )}
-                <ChevronDown size={13} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
-              </button>
-
-              {showAccountMenu && (
-                <div
-                  onClick={(e) => e.stopPropagation()}
-                  className="absolute left-0 top-10 z-30 w-72 rounded-xl border p-1.5 shadow-2xl"
-                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-                >
-                  <div className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                    Send from
-                  </div>
-                  {accounts.map((a) => {
-                    const selected = a.id === activeAccount?.id
-                    return (
-                      <button
-                        key={a.id}
-                        type="button"
-                        onClick={() => {
-                          setAccountId(a.id)
-                          setIncludeSignature(isAccountSignatureEnabled(a, settings))
-                          setShowAccountMenu(false)
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
-                        style={{
-                          background: selected
-                            ? `linear-gradient(90deg, color-mix(in srgb, ${a.color} 14%, transparent) 0%, transparent 100%)`
-                            : undefined
-                        }}
-                      >
-                        <AccountBadge icon={a.icon} color={a.color} size="sm" />
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                            {a.name}
-                          </div>
-                          <div className="truncate text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                            {a.email}
-                          </div>
-                        </div>
-                        {selected && <Check size={14} style={{ color: 'var(--accent)' }} />}
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1">
-            {/* Autopilot VIP rule toggle moved cleanly out of the AI revise bar */}
-            {!aiUnconfigured && settings && targetEmail && isValidEmailAddress(targetEmail) && (
-              <button
-                type="button"
-                onClick={async () => {
-                  const prevSettings = settings
-                  const nextAlways = isAlwaysAutoDraft
-                    ? alwaysList.filter((s) => s.toLowerCase() !== targetEmail)
-                    : Array.from(new Set([...alwaysList, targetEmail]))
-                  const nextExcluded = (settings.autopilot?.preDraftExcludedSenders || []).filter(
-                    (s) => s.toLowerCase() !== targetEmail
-                  )
-                  await saveSettings({
-                    ...settings,
-                    autopilot: {
-                      ...settings.autopilot,
-                      autoPreDraftPeople: Boolean(settings.autopilot?.autoPreDraftPeople),
-                      preDraftDisabledAccountIds: settings.autopilot?.preDraftDisabledAccountIds || [],
-                      preDraftAlwaysSenders: nextAlways,
-                      preDraftExcludedSenders: isAlwaysAutoDraft
-                        ? settings.autopilot?.preDraftExcludedSenders || []
-                        : nextExcluded,
-                      waitingDismissedThreadIds: settings.autopilot?.waitingDismissedThreadIds || [],
-                      autoClean2FAHours: settings.autopilot?.autoClean2FAHours ?? null
-                    }
-                  })
-                  showToast(
-                    isAlwaysAutoDraft
-                      ? `Removed ${targetEmail} from Autopilot pre-drafts`
-                      : `Autopilot will pre-draft replies for ${targetEmail}`,
-                    async () => {
-                      await saveSettings(prevSettings)
-                    }
-                  )
-                }}
-                className="mr-1 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition hover:bg-[var(--bg-hover)]"
-                style={{
-                  borderColor: isAlwaysAutoDraft ? 'var(--accent)' : 'var(--border-subtle)',
-                  background: isAlwaysAutoDraft ? 'var(--accent-soft)' : 'var(--bg-main)',
-                  color: isAlwaysAutoDraft ? 'var(--accent-text)' : 'var(--text-muted)'
-                }}
-                title={
-                  isAlwaysAutoDraft
-                    ? `Autopilot automatically pre-drafts replies for ${targetEmail} — click to turn off`
-                    : `Tell Autopilot to automatically pre-draft future replies for ${targetEmail}`
-                }
-                aria-pressed={isAlwaysAutoDraft}
-              >
-                <Sparkles size={10} fill={isAlwaysAutoDraft ? 'currentColor' : 'none'} />
-                <span>{isAlwaysAutoDraft ? 'Auto-draft on' : 'Auto-draft'}</span>
-              </button>
-            )}
-            {aiUnconfigured && (
-              <button
-                type="button"
-                data-testid="composer-ai-settings-link"
-                onClick={() => openSettings('ai')}
-                className="mr-1 shrink-0 rounded-lg px-2 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                style={{ color: 'var(--text-muted)' }}
-                title="Open Settings › AI Providers to turn on AI writing help"
-              >
-                Set up AI
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={handleMinimize}
-              className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
-              style={{ color: 'var(--text-secondary)' }}
-              title="Minimize draft"
-              aria-label="Minimize composer"
-            >
-              <Minus size={14} />
-            </button>
-            <button
-              type="button"
-              onClick={() => setExpanded((v) => !v)}
-              className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
-              style={{ color: 'var(--text-secondary)' }}
-              title={expanded ? 'Compact view' : 'Expand composer'}
-              aria-label={expanded ? 'Compact composer view' : 'Expand composer'}
-            >
-              {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleSafeClose()}
-              className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
-              style={{ color: 'var(--text-secondary)' }}
-              title={isLikelyDirty ? 'Save draft & close (Esc)' : 'Close (Esc)'}
-              aria-label="Close composer"
-            >
-              <X size={16} />
-            </button>
-          </div>
+          {inPane ? (
+            <>
+              {sendButton}
+              <div className={pillGroup} style={pillGroupStyle}>
+                {insertButtons}
+                {saveDraftButton}
+              </div>
+              {discardButton}
+            </>
+          ) : (
+            <>
+              <span className="mr-1 shrink-0 text-[14px] font-semibold">{modeLabel}</span>
+              {accountPicker}
+            </>
+          )}
+          <span className="min-w-0 flex-1" />
+          {inPane ? saveStatusText : aiShortcuts}
+          {windowButtons}
         </div>
 
-        {/* Recipients + Subject */}
-        <div className="shrink-0 border-b" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-elevated)' }}>
-          <RecipientChipInput
-            label="To"
-            chips={toChips}
-            input={toInput}
-            placeholder="Add recipients…"
-            onChipsChange={setToChips}
-            onInputChange={setToInput}
-            externalInputRef={toInputRef}
-            rightSlot={
-              (!showCc || !showBcc) && (
-                <div className="flex items-center gap-1 text-[11.5px]">
-                  {!showCc && (
-                    <button
-                      type="button"
-                      onClick={() => setShowCc(true)}
-                      className="rounded-md px-2 py-0.5 font-medium transition hover:bg-[var(--bg-hover)]"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      Cc
-                    </button>
-                  )}
-                  {!showBcc && (
-                    <button
-                      type="button"
-                      onClick={() => setShowBcc(true)}
-                      className="rounded-md px-2 py-0.5 font-medium transition hover:bg-[var(--bg-hover)]"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      Bcc
-                    </button>
-                  )}
+        <div
+          className={
+            inPane
+              ? `mx-auto flex min-h-0 w-full flex-1 flex-col pb-4 pt-5 ${readerWidth === 'wide' ? 'px-6' : 'px-4 @[640px]:px-8'}`
+              : 'mx-3 flex min-h-0 flex-1 flex-col rounded-[14px] border'
+          }
+          style={
+            inPane
+              ? { maxWidth: readerWidth === 'narrow' ? 704 : readerWidth === 'wide' ? undefined : 944 }
+              : { background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }
+          }
+        >
+          {/* The letter. In the pane it is a card with the subject above it, like a conversation; the subject stays
+              after the recipients in the markup, so Tab goes to it from there in both layouts. */}
+          <div
+            className={`flex min-h-0 flex-1 flex-col ${inPane ? 'relative mt-11 rounded-2xl border' : ''}`}
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="shrink-0 px-5 pt-3">
+              {inPane && (
+                <div className="flex items-center justify-between gap-2">
+                  {accountPicker}
+                  <div className="flex shrink-0 items-center gap-1">{aiShortcuts}</div>
                 </div>
-              )
-            }
-          />
-          {showCc && (
-            <div className="border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+              )}
               <RecipientChipInput
-                label="Cc"
-                chips={ccChips}
-                input={ccInput}
-                placeholder="Add Cc…"
-                onChipsChange={setCcChips}
-                onInputChange={setCcInput}
+                label="To"
+                chips={toChips}
+                input={toInput}
+                placeholder="Add recipients…"
+                onChipsChange={setToChips}
+                onInputChange={setToInput}
+                externalInputRef={toInputRef}
+                rightSlot={
+                  (!showCc || !showBcc) && (
+                    <div className="flex items-center gap-1 text-[12.5px]">
+                      {!showCc && (
+                        <button
+                          type="button"
+                          onClick={() => setShowCc(true)}
+                          className="rounded-full px-2 py-0.5 transition hover:bg-[var(--bg-hover)]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          Cc
+                        </button>
+                      )}
+                      {!showBcc && (
+                        <button
+                          type="button"
+                          onClick={() => setShowBcc(true)}
+                          className="rounded-full px-2 py-0.5 transition hover:bg-[var(--bg-hover)]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          Bcc
+                        </button>
+                      )}
+                    </div>
+                  )
+                }
               />
+              {showCc && (
+                <RecipientChipInput
+                  label="Cc"
+                  chips={ccChips}
+                  input={ccInput}
+                  placeholder="Add Cc…"
+                  onChipsChange={setCcChips}
+                  onInputChange={setCcInput}
+                />
+              )}
+              {showBcc && (
+                <RecipientChipInput
+                  label="Bcc"
+                  chips={bccChips}
+                  input={bccInput}
+                  placeholder="Add Bcc…"
+                  onChipsChange={setBccChips}
+                  onInputChange={setBccInput}
+                />
+              )}
             </div>
-          )}
-          {showBcc && (
-            <div className="border-t" style={{ borderColor: 'var(--border-subtle)' }}>
-              <RecipientChipInput
-                label="Bcc"
-                chips={bccChips}
-                input={bccInput}
-                placeholder="Add Bcc…"
-                onChipsChange={setBccChips}
-                onInputChange={setBccInput}
-              />
-            </div>
-          )}
 
-          {/* Subject Line */}
-          <div className="border-t px-6 py-2.5" style={{ borderColor: 'var(--border-subtle)' }}>
             <input
               value={subject}
               onChange={(e) => setSubject(e.target.value)}
               onKeyDown={(e) => {
-                // On to the message; Shift+Tab from there reaches the AI line in between
+                // On to the message; Shift+Tab from there comes back
                 if (e.key !== 'Tab' || e.shiftKey || !editorRef.current) return
                 e.preventDefault()
                 editorRef.current.focus()
               }}
               placeholder="Subject"
               aria-label="Subject"
-              className="w-full bg-transparent text-[15.5px] font-semibold tracking-tight outline-none placeholder:font-normal placeholder:text-[var(--text-muted)]"
+              className={`quiet-focus bg-transparent font-semibold tracking-tight outline-none placeholder:font-normal placeholder:text-[var(--text-muted)] ${
+                inPane ? 'absolute inset-x-0 -top-11 h-8 w-full text-[20px]' : 'mt-1.5 shrink-0 px-5 py-1 text-[18px]'
+              }`}
             />
-          </div>
-        </div>
 
-        {/* Compact Single-Row AI Assist Bar (Option B) — shown only when AI is set up */}
-        {!aiUnconfigured && (
-        <div
-          className="shrink-0 border-b px-5 py-2"
-          style={{
-            borderColor: 'var(--border-subtle)',
-            background: 'color-mix(in srgb, var(--accent) 4%, var(--bg-main))'
-          }}
-        >
-          <form onSubmit={handleAIDraftSubmit} className="flex flex-wrap items-center gap-1.5">
             <div
-              className="flex min-w-[220px] flex-1 items-center gap-2 rounded-lg border px-2.5 py-1 transition focus-within:border-[var(--accent)]"
-              style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+              className="relative flex min-h-0 flex-1 flex-col overflow-y-auto"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) placeCaret(null)
+              }}
+            >
+              {hasHeldImages && (
+                <div
+                  className="mx-5 mt-3 flex flex-wrap items-center gap-2 self-start rounded-xl border px-3 py-1.5 text-[12px]"
+                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                >
+                  <ImageOff size={14} className="shrink-0" />
+                  <span>Images hidden. They stay in the message.</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      loadHeldImages(editorRef.current!)
+                      hasHeldImagesRef.current = false
+                      setHasHeldImages(false)
+                    }}
+                    className="shrink-0 rounded-lg px-2 py-0.5 font-semibold transition hover:opacity-80"
+                    style={{ color: 'var(--accent-text)' }}
+                  >
+                    Load images
+                  </button>
+                </div>
+              )}
+
+              <div
+                ref={editorRef}
+                contentEditable
+                suppressContentEditableWarning
+                role="textbox"
+                aria-multiline="true"
+                aria-label="Message body"
+                data-placeholder="Write your message…"
+                onInput={() => syncFromEditorDom()}
+                onKeyDown={handleEditorKeyDown}
+                onCompositionStart={() => {
+                  isComposingRef.current = true
+                }}
+                onCompositionEnd={() => {
+                  isComposingRef.current = false
+                }}
+                onKeyUp={refreshFormatState}
+                onMouseUp={refreshFormatState}
+                onPaste={(e) => {
+                  const html = e.clipboardData.getData('text/html')
+                  if (html) {
+                    e.preventDefault()
+                    document.execCommand('insertHTML', false, editorView(sanitizeInsertedHtml(html)))
+                    syncFromEditorDom({ checkHeldImages: true })
+                    return
+                  }
+                  const plain = e.clipboardData.getData('text/plain')
+                  if (plain && /\r?\n/.test(plain)) {
+                    e.preventDefault()
+                    const formatted = sanitizeInsertedHtml(plainTextToRichHtml(plain))
+                    document.execCommand('insertHTML', false, formatted)
+                    syncFromEditorDom()
+                  }
+                }}
+                onDragStart={() => {
+                  dragFromEditorRef.current = true
+                }}
+                onDragEnd={() => {
+                  dragFromEditorRef.current = false
+                }}
+                onDrop={(e) => {
+                  // HTML dropped from outside takes the same path as pasted HTML. Files, plain text and
+                  // text dragged within the editor keep the default behaviour.
+                  const html = e.dataTransfer.getData('text/html')
+                  if (!html || dragFromEditorRef.current) return
+                  e.preventDefault()
+                  editorRef.current?.focus()
+                  const range = document.caretRangeFromPoint(e.clientX, e.clientY)
+                  const sel = window.getSelection()
+                  if (range && sel) {
+                    sel.removeAllRanges()
+                    sel.addRange(range)
+                  }
+                  document.execCommand('insertHTML', false, editorView(sanitizeInsertedHtml(html)))
+                  syncFromEditorDom({ checkHeldImages: true })
+                }}
+                className={`composer-editor px-5 pb-3 pt-4 ${hasQuoted || sanitizedSignaturePreview ? 'min-h-[96px] shrink-0' : 'min-h-[160px] flex-1'}`}
+              />
+
+              {sanitizedSignaturePreview && (
+                <div data-testid="composer-signature-preview" className="mx-5 mb-4 flex shrink-0 items-start justify-between gap-4">
+                  {includeSignature ? (
+                    <div
+                      className="composer-editor min-w-0 flex-1"
+                      style={{ color: 'var(--text-secondary)' }}
+                      dangerouslySetInnerHTML={{ __html: sanitizedSignaturePreview }}
+                    />
+                  ) : (
+                    <span className="flex-1" />
+                  )}
+                  <label
+                    className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[11.5px]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={includeSignature}
+                      onChange={(e) => setIncludeSignature(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
+                    />
+                    Include signature
+                  </label>
+                </div>
+              )}
+
+              {(composer.quotedMessage || restoredQuotedHtml) && (
+                <div
+                  data-testid="composer-quoted-section"
+                  className="mx-5 mb-4 mt-2 flex flex-1 flex-col border-t"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <div
+                    className="flex items-center justify-between gap-2 py-2.5 text-[12px]"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setShowQuotedPreview((v) => !v)}
+                      className="flex min-w-0 items-center gap-1.5 font-medium transition hover:text-[var(--text-primary)]"
+                    >
+                      {showQuotedPreview ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                      <span className="truncate">
+                        {composer.quotedMessage ? (
+                          composer.quotedMessage.isForward ? (
+                            <>
+                              Forwarded message from{' '}
+                              <strong style={{ color: 'var(--text-primary)' }}>{composer.quotedMessage.fromName}</strong>
+                            </>
+                          ) : (
+                            <>
+                              On{' '}
+                              {new Date(composer.quotedMessage.date).toLocaleString(regionLocale(), {
+                                month: 'short',
+                                day: 'numeric',
+                                hour: 'numeric',
+                                minute: '2-digit'
+                              })}
+                              , <strong style={{ color: 'var(--text-primary)' }}>{composer.quotedMessage.fromName}</strong> wrote
+                            </>
+                          )
+                        ) : (
+                          'Quoted original message'
+                        )}
+                      </span>
+                    </button>
+                    <label
+                      className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[11.5px]"
+                      style={{ color: 'var(--text-muted)' }}
+                      title="Append the original email below your reply when sending"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={includeQuotedInSend}
+                        onChange={(e) => setIncludeQuotedInSend(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
+                      />
+                      Include original
+                    </label>
+                  </div>
+                  {showQuotedPreview && (
+                    <div
+                      className="mb-3 select-text border-l-2 pl-3.5 text-[12.5px]"
+                      style={{ borderColor: 'var(--border-strong)' }}
+                    >
+                      {composer.quotedMessage ? (
+                        <EmailHtmlBody
+                          html={composer.quotedMessage.bodyHtml}
+                          message={quotedPreviewMessage}
+                          scale={0.94}
+                        />
+                      ) : (
+                        <EmailHtmlBody html={restoredQuotedHtml} scale={0.94} />
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Inline Insert Link Popover */}
+              {showLinkPopover && (
+                <form
+                  onSubmit={insertLink}
+                  onClick={(e) => e.stopPropagation()}
+                  className="sticky bottom-3 left-5 z-20 mx-5 mb-2 flex w-[360px] max-w-[calc(100%-40px)] flex-col gap-2 rounded-xl border p-3 shadow-2xl"
+                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+                >
+                  <div className="flex items-center justify-between text-[11.5px] font-semibold">
+                    <span>Insert link</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowLinkPopover(false)}
+                      className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                      aria-label="Close insert link"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                  <input
+                    autoFocus
+                    value={linkUrl}
+                    onChange={(e) => setLinkUrl(e.target.value)}
+                    placeholder="https://example.com"
+                    className="rounded-lg border px-2.5 py-1.5 text-[12.5px] outline-none"
+                    style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
+                  />
+                  {!savedRangeRef.current?.toString() && (
+                    <input
+                      value={linkLabel}
+                      onChange={(e) => setLinkLabel(e.target.value)}
+                      placeholder="Display text (optional)"
+                      className="rounded-lg border px-2.5 py-1.5 text-[12.5px] outline-none"
+                      style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+                    />
+                  )}
+                  <div className="flex justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowLinkPopover(false)}
+                      className="rounded-lg px-2.5 py-1 text-[11.5px] hover:bg-[var(--bg-hover)]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="rounded-lg px-3 py-1 text-[11.5px] font-semibold text-white"
+                      style={{ background: 'var(--accent-btn)' }}
+                    >
+                      Insert
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+
+            {attachments.length > 0 && (
+              <div
+                className="flex shrink-0 flex-wrap items-center gap-2 px-5 pb-3 pt-1"
+              >
+                {attachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="inline-flex max-w-[290px] items-center gap-1 rounded-xl border transition hover:border-[var(--accent)]"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)'
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await window.glassmail.openAttachment({
+                          accountId: activeAccount?.id || accountId,
+                          filename: att.filename,
+                          localPath: att.localPath,
+                          remoteMessageId: att.remoteMessageId,
+                          remoteAttachmentId: att.remoteAttachmentId,
+                          forwardOf: att.forwardOf
+                        })
+                        if (!res.ok) {
+                          showToast(res.error || `Could not open ${displayFileName(att.filename)}`, undefined, 4000)
+                        }
+                      }}
+                      className="inline-flex min-w-0 items-center gap-1.5 py-1 pl-2.5 pr-1 text-left text-[12px] hover:underline"
+                      title={`Click to open ${displayFileName(att.filename)}`}
+                    >
+                      <Paperclip size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                      <span className="truncate font-medium">{displayFileName(att.filename)}</span>
+                      <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                        {att.size >= 1024 * 1024
+                          ? `${(att.size / (1024 * 1024)).toFixed(1)} MB`
+                          : `${Math.max(1, Math.round(att.size / 1024))} KB`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                      className="mr-1 rounded-full p-0.5 transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
+                      style={{ color: 'var(--text-muted)' }}
+                      title="Remove attachment"
+                      aria-label={`Remove ${displayFileName(att.filename)}`}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {inPane && <div className="shrink-0 px-3 pb-3 pt-1">{formatButtons}</div>}
+          </div>
+
+          {!aiUnconfigured && (
+            <form
+              onSubmit={handleAIDraftSubmit}
+              className={`flex shrink-0 flex-wrap items-center gap-1.5 rounded-[20px] border py-1 pl-3.5 pr-1.5 transition focus-within:border-[var(--accent)] ${
+                inPane ? 'mt-3' : 'mx-3 mb-3'
+              }`}
+              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
             >
               <Sparkles size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
               <input
@@ -2335,18 +2994,19 @@ const ComposerDialog: React.FC<{
                     : 'Draft in your voice…'
                 }
                 aria-label="AI drafting instruction"
-                className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:text-[var(--text-muted)]"
+                className="quiet-focus h-7 min-w-[150px] flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
               />
+              {(aiPrompt.trim() || aiLoading) && (
               <button
                 type="submit"
                 disabled={!aiPrompt.trim() || aiLoading}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold text-white transition hover:opacity-90 disabled:opacity-35"
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-3 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-35"
                 style={{ background: 'var(--accent-btn)' }}
               >
                 {aiLoading ? <RefreshCw size={10} className="animate-spin" /> : null}
                 {aiLoading ? 'Working…' : hasBodyText ? 'Revise' : 'Draft'}
               </button>
-            </div>
+              )}
 
             {quickChips.map((chip) => (
               <button
@@ -2360,628 +3020,38 @@ const ComposerDialog: React.FC<{
                     : chip.prompt
                   void runAIDraftInstruction(inst)
                 }}
-                className="shrink-0 rounded-full border px-2.5 py-1 text-[11px] font-medium transition hover:border-[var(--accent)] hover:text-[var(--accent-text)] disabled:opacity-40"
-                style={{
-                  background: 'var(--bg-main)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)'
-                }}
+                className="h-7 shrink-0 rounded-full px-3 text-[12px] font-medium transition hover:brightness-95 disabled:opacity-40"
+                style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
               >
                 {chip.label}
               </button>
             ))}
-
-            {aiProviderLabel && (
-              <span className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                {aiProviderLabel}
-              </span>
-            )}
-          </form>
-        </div>
-        )}
-
-        {/* True Rich-Text Writing Canvas + Quoted Thread */}
-        <div
-          className="relative flex min-h-0 flex-1 flex-col overflow-y-auto"
-          style={{ background: 'var(--bg-main)' }}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) editorRef.current?.focus()
-          }}
-        >
-          {hasHeldImages && (
-            <div
-              className="mx-6 mt-3 flex flex-wrap items-center gap-2 self-start rounded-xl border px-3 py-1.5 text-[12px]"
-              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-            >
-              <ImageOff size={14} className="shrink-0" />
-              <span>Images hidden. They stay in the message.</span>
-              <button
-                type="button"
-                onClick={() => {
-                  loadHeldImages(editorRef.current!)
-                  hasHeldImagesRef.current = false
-                  setHasHeldImages(false)
-                }}
-                className="shrink-0 rounded-lg px-2 py-0.5 font-semibold transition hover:opacity-80"
-                style={{ color: 'var(--accent-text)' }}
-              >
-                Load images
-              </button>
-            </div>
-          )}
-
-          <div
-            ref={editorRef}
-            contentEditable
-            suppressContentEditableWarning
-            role="textbox"
-            aria-multiline="true"
-            aria-label="Message body"
-            data-placeholder="Write your message…"
-            onInput={() => syncFromEditorDom()}
-            onKeyDown={handleEditorKeyDown}
-            onCompositionStart={() => {
-              isComposingRef.current = true
-            }}
-            onCompositionEnd={() => {
-              isComposingRef.current = false
-            }}
-            onKeyUp={refreshFormatState}
-            onMouseUp={refreshFormatState}
-            onPaste={(e) => {
-              const html = e.clipboardData.getData('text/html')
-              if (html) {
-                e.preventDefault()
-                document.execCommand('insertHTML', false, editorView(sanitizeInsertedHtml(html)))
-                syncFromEditorDom({ checkHeldImages: true })
-                return
-              }
-              const plain = e.clipboardData.getData('text/plain')
-              if (plain && /\r?\n/.test(plain)) {
-                e.preventDefault()
-                const formatted = sanitizeInsertedHtml(plainTextToRichHtml(plain))
-                document.execCommand('insertHTML', false, formatted)
-                syncFromEditorDom()
-              }
-            }}
-            onDragStart={() => {
-              dragFromEditorRef.current = true
-            }}
-            onDragEnd={() => {
-              dragFromEditorRef.current = false
-            }}
-            onDrop={(e) => {
-              // HTML dropped from outside takes the same path as pasted HTML. Files, plain text and
-              // text dragged within the editor keep the default behaviour.
-              const html = e.dataTransfer.getData('text/html')
-              if (!html || dragFromEditorRef.current) return
-              e.preventDefault()
-              editorRef.current?.focus()
-              const range = document.caretRangeFromPoint(e.clientX, e.clientY)
-              const sel = window.getSelection()
-              if (range && sel) {
-                sel.removeAllRanges()
-                sel.addRange(range)
-              }
-              document.execCommand('insertHTML', false, editorView(sanitizeInsertedHtml(html)))
-              syncFromEditorDom({ checkHeldImages: true })
-            }}
-            className={`composer-editor px-6 py-4 ${hasQuoted ? 'min-h-[120px] shrink-0' : 'min-h-[220px] flex-1'}`}
-          />
-
-          {sanitizedSignaturePreview && (
-            <div
-              data-testid="composer-signature-preview"
-              className="mx-6 mb-3 mt-1 rounded-xl border px-3.5 py-2.5"
-              style={{
-                borderColor: 'var(--border-subtle)',
-                background: 'var(--bg-elevated)',
-                opacity: includeSignature ? 1 : 0.55
-              }}
-            >
-              <div className="flex items-center justify-between gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                <span className="font-medium uppercase tracking-wider">Signature</span>
-                <label className="flex cursor-pointer items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={includeSignature}
-                    onChange={(e) => setIncludeSignature(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
-                  />
-                  Include signature
-                </label>
-              </div>
-              {includeSignature && (
-                <div
-                  className="composer-editor mt-1.5 text-[12.5px] leading-relaxed"
-                  style={{ color: 'var(--text-secondary)' }}
-                  dangerouslySetInnerHTML={{ __html: sanitizedSignaturePreview }}
-                />
+              {aiProviderLabel && (
+                <span className="px-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {aiProviderLabel}
+                </span>
               )}
-            </div>
-          )}
-
-          {(composer.quotedMessage || restoredQuotedHtml) && (
-            <div
-              data-testid="composer-quoted-section"
-              className="mx-6 mb-5 mt-2 flex flex-1 flex-col rounded-xl border"
-              style={{
-                borderColor: 'var(--border-subtle)',
-                background: 'var(--bg-elevated)'
-              }}
-            >
-              <div
-                className="flex items-center justify-between gap-2 px-3.5 py-2 text-[12px]"
-                style={{
-                  borderBottom: showQuotedPreview ? '1px solid var(--border-subtle)' : 'none',
-                  color: 'var(--text-secondary)'
-                }}
-              >
-                <button
-                  type="button"
-                  onClick={() => setShowQuotedPreview((v) => !v)}
-                  className="flex min-w-0 items-center gap-1.5 font-medium transition hover:text-[var(--text-primary)]"
-                >
-                  {showQuotedPreview ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  <span className="truncate">
-                    {composer.quotedMessage ? (
-                      composer.quotedMessage.isForward ? (
-                        <>
-                          Forwarded message from{' '}
-                          <strong style={{ color: 'var(--text-primary)' }}>{composer.quotedMessage.fromName}</strong>
-                        </>
-                      ) : (
-                        <>
-                          On{' '}
-                          {new Date(composer.quotedMessage.date).toLocaleString(regionLocale(), {
-                            month: 'short',
-                            day: 'numeric',
-                            hour: 'numeric',
-                            minute: '2-digit'
-                          })}
-                          , <strong style={{ color: 'var(--text-primary)' }}>{composer.quotedMessage.fromName}</strong> wrote
-                        </>
-                      )
-                    ) : (
-                      'Quoted original message'
-                    )}
-                  </span>
-                </button>
-                <label
-                  className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[11.5px]"
-                  style={{ color: 'var(--text-muted)' }}
-                  title="Append the original email below your reply when sending"
-                >
-                  <input
-                    type="checkbox"
-                    checked={includeQuotedInSend}
-                    onChange={(e) => setIncludeQuotedInSend(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
-                  />
-                  Include original
-                </label>
-              </div>
-              {showQuotedPreview && (
-                <div
-                  className="mx-3.5 my-3 select-text border-l-2 pl-3.5 text-[12.5px]"
-                  style={{ borderColor: 'var(--border-strong)' }}
-                >
-                  {composer.quotedMessage ? (
-                    <EmailHtmlBody
-                      html={composer.quotedMessage.bodyHtml}
-                      message={quotedPreviewMessage}
-                      scale={0.94}
-                    />
-                  ) : (
-                    <EmailHtmlBody html={restoredQuotedHtml} scale={0.94} />
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Inline Insert Link Popover */}
-          {showLinkPopover && (
-            <form
-              onSubmit={insertLink}
-              onClick={(e) => e.stopPropagation()}
-              className="sticky bottom-3 left-5 z-20 mx-5 mb-2 flex w-[360px] max-w-[calc(100%-40px)] flex-col gap-2 rounded-xl border p-3 shadow-2xl"
-              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-            >
-              <div className="flex items-center justify-between text-[11.5px] font-semibold">
-                <span>Insert link</span>
-                <button
-                  type="button"
-                  onClick={() => setShowLinkPopover(false)}
-                  className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
-                  aria-label="Close insert link"
-                >
-                  <X size={12} />
-                </button>
-              </div>
-              <input
-                autoFocus
-                value={linkUrl}
-                onChange={(e) => setLinkUrl(e.target.value)}
-                placeholder="https://example.com"
-                className="rounded-lg border px-2.5 py-1.5 text-[12.5px] outline-none"
-                style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
-              />
-              {!savedRangeRef.current?.toString() && (
-                <input
-                  value={linkLabel}
-                  onChange={(e) => setLinkLabel(e.target.value)}
-                  placeholder="Display text (optional)"
-                  className="rounded-lg border px-2.5 py-1.5 text-[12.5px] outline-none"
-                  style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
-                />
-              )}
-              <div className="flex justify-end gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setShowLinkPopover(false)}
-                  className="rounded-lg px-2.5 py-1 text-[11.5px] hover:bg-[var(--bg-hover)]"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="rounded-lg px-3 py-1 text-[11.5px] font-semibold text-white"
-                  style={{ background: 'var(--accent-btn)' }}
-                >
-                  Insert
-                </button>
-              </div>
             </form>
           )}
-
-          {/* Snippets Popover */}
-          {showSnippets && (
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="sticky bottom-3 left-5 z-20 mx-5 mb-2 w-80 rounded-xl border p-2 shadow-2xl"
-              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-            >
-              <div
-                className="mb-1.5 flex items-center justify-between px-2 text-[11px] font-semibold uppercase tracking-wider"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                <span>Snippets</span>
-                <button
-                  type="button"
-                  onClick={() => setShowSnippets(false)}
-                  className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
-                  aria-label="Close snippets"
-                >
-                  <X size={12} />
-                </button>
-              </div>
-              {snippets.length === 0 ? (
-                <div className="px-2 py-3 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                  No snippets yet — add reusable replies in Settings.
-                </div>
-              ) : (
-                <div className="max-h-56 space-y-0.5 overflow-y-auto">
-                  {snippets.map((s) => (
-                    <button
-                      key={s.id}
-                      type="button"
-                      onClick={() => {
-                        const currentHtml = readBodyHtml()
-                        const extra = sanitizeInsertedHtml(plainTextToRichHtml(s.body))
-                        setEditorHtml(currentHtml ? `${currentHtml}<p><br></p>${extra}` : extra)
-                        setShowSnippets(false)
-                      }}
-                      className="block w-full rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
-                    >
-                      <div className="text-[12.5px] font-medium">{s.title}</div>
-                      <div className="truncate text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                        {s.body}
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
         </div>
 
-        {/* Attachments Strip */}
-        {attachments.length > 0 && (
-          <div
-            className="flex shrink-0 flex-wrap items-center gap-2 border-t px-6 py-2.5"
-            style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-main)' }}
-          >
-            {attachments.map((att) => (
-              <div
-                key={att.id}
-                className="inline-flex max-w-[290px] items-center gap-1 rounded-xl border transition hover:border-[var(--accent)]"
-                style={{
-                  background: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-primary)'
-                }}
-              >
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const res = await window.glassmail.openAttachment({
-                      accountId: activeAccount?.id || accountId,
-                      filename: att.filename,
-                      localPath: att.localPath,
-                      remoteMessageId: att.remoteMessageId,
-                      remoteAttachmentId: att.remoteAttachmentId,
-                      forwardOf: att.forwardOf
-                    })
-                    if (!res.ok) {
-                      showToast(res.error || `Could not open ${displayFileName(att.filename)}`, undefined, 4000)
-                    }
-                  }}
-                  className="inline-flex min-w-0 items-center gap-1.5 py-1 pl-2.5 pr-1 text-left text-[12px] hover:underline"
-                  title={`Click to open ${displayFileName(att.filename)}`}
-                >
-                  <Paperclip size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
-                  <span className="truncate font-medium">{displayFileName(att.filename)}</span>
-                  <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                    {att.size >= 1024 * 1024
-                      ? `${(att.size / (1024 * 1024)).toFixed(1)} MB`
-                      : `${Math.max(1, Math.round(att.size / 1024))} KB`}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
-                  className="mr-1 rounded-full p-0.5 transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
-                  style={{ color: 'var(--text-muted)' }}
-                  title="Remove attachment"
-                  aria-label={`Remove ${displayFileName(att.filename)}`}
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            ))}
+        {showEmojiPicker && <EmojiPicker onSelect={insertEmoji} onClose={closeEmojiPickerAndFocusEditor} />}
+
+        {!inPane && (
+          <div className="relative z-20 flex shrink-0 items-center gap-2 px-4 py-3">
+            {formatButtons}
+            <div className={pillGroup} style={pillGroupStyle}>
+              {insertButtons}
+            </div>
+            <span className="min-w-0 flex-1" />
+            {saveStatusText}
+            {discardButton}
+            {saveDraftButton}
+            {sendButton}
           </div>
         )}
 
-        {/* Emoji Picker Popover (anchored to composer dialog above footer toolbar) */}
-        {showEmojiPicker && (
-          <EmojiPicker
-            onSelect={insertEmoji}
-            onClose={closeEmojiPickerAndFocusEditor}
-          />
-        )}
-
-        {/* Modern Footer Bar */}
-        <div
-          className="flex shrink-0 items-center justify-between gap-3 border-t px-5 py-3"
-          style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-elevated)' }}
-        >
-          {/* Left: True Rich-Text Formatting + Attach + Snippets */}
-          <div className="flex items-center gap-0.5">
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => applyRichFormat('bold')}
-              className="rounded-lg p-2 transition hover:bg-[var(--bg-hover)]"
-              style={{
-                background: fmtActive.bold ? 'var(--accent-soft)' : undefined,
-                color: fmtActive.bold ? 'var(--accent-text)' : 'var(--text-secondary)'
-              }}
-              title={`Bold (${modKeyPrefix}B)`}
-              aria-label="Bold"
-              aria-pressed={fmtActive.bold}
-            >
-              <Bold size={14} />
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => applyRichFormat('italic')}
-              className="rounded-lg p-2 transition hover:bg-[var(--bg-hover)]"
-              style={{
-                background: fmtActive.italic ? 'var(--accent-soft)' : undefined,
-                color: fmtActive.italic ? 'var(--accent-text)' : 'var(--text-secondary)'
-              }}
-              title={`Italic (${modKeyPrefix}I)`}
-              aria-label="Italic"
-              aria-pressed={fmtActive.italic}
-            >
-              <Italic size={14} />
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => applyRichFormat('list')}
-              className="rounded-lg p-2 transition hover:bg-[var(--bg-hover)]"
-              style={{
-                background: fmtActive.list ? 'var(--accent-soft)' : undefined,
-                color: fmtActive.list ? 'var(--accent-text)' : 'var(--text-secondary)'
-              }}
-              title="Bullet list"
-              aria-label="Bullet list"
-              aria-pressed={fmtActive.list}
-            >
-              <List size={14} />
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={openLinkEditor}
-              className="rounded-lg p-2 transition hover:bg-[var(--bg-hover)]"
-              style={{
-                background: showLinkPopover ? 'var(--accent-soft)' : undefined,
-                color: showLinkPopover ? 'var(--accent-text)' : 'var(--text-secondary)'
-              }}
-              title="Insert link"
-              aria-label="Insert link"
-            >
-              <Link2 size={14} />
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={(e) => {
-                e.stopPropagation()
-                toggleEmojiPicker()
-              }}
-              className="rounded-lg p-2 transition hover:bg-[var(--bg-hover)]"
-              style={{
-                background: showEmojiPicker ? 'var(--accent-soft)' : undefined,
-                color: showEmojiPicker ? 'var(--accent-text)' : 'var(--text-secondary)'
-              }}
-              title="Insert emoji"
-              aria-label="Insert emoji"
-              aria-expanded={showEmojiPicker}
-              aria-haspopup="dialog"
-            >
-              <Smile size={14} />
-            </button>
-
-            <div className="mx-1.5 h-4 w-px" style={{ background: 'var(--border-subtle)' }} />
-
-            <button
-              type="button"
-              onClick={async () => {
-                const picked = await window.glassmail.pickAttachmentFiles()
-                if (picked.length > 0) {
-                  setAttachments((prev) => [...prev, ...picked])
-                }
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
-              style={{ color: 'var(--text-secondary)' }}
-              title="Attach files"
-            >
-              <Paperclip size={13} />
-              <span>Attach</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setShowAccountMenu(false)
-                setShowSchedule(false)
-                setShowLinkPopover(false)
-                setShowEmojiPicker(false)
-                setShowSnippets((v) => !v)
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
-              style={{
-                background: showSnippets ? 'var(--bg-hover)' : 'transparent',
-                color: 'var(--text-secondary)'
-              }}
-              title={`Insert Snippet (${formatComboForDisplay(COMPOSER_SNIPPET_SHORTCUT)})`}
-            >
-              <BookOpen size={13} />
-              <span>Snippets</span>
-            </button>
-          </div>
-
-          {/* Right: Live Autosave Status · Discard · Save Draft · Split Send */}
-          <div className="relative flex items-center gap-2">
-            {saveStatus !== 'idle' && (
-              <span className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                {saveStatus === 'saving'
-                  ? 'Saving…'
-                  : saveStatus === 'restored'
-                    ? 'Draft restored'
-                    : 'Draft saved'}
-              </span>
-            )}
-
-            <button
-              type="button"
-              onClick={handleDiscardDraft}
-              className="rounded-xl p-2 transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
-              style={{ color: 'var(--text-muted)' }}
-              title="Discard draft"
-              aria-label="Discard draft"
-            >
-              <Trash2 size={15} />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => closeIntoDrafts(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
-              style={{ color: 'var(--text-secondary)' }}
-              title="Save to Drafts folder"
-            >
-              <FileText size={14} />
-              <span>Save draft</span>
-            </button>
-
-            {/* Split Primary Send + Schedule */}
-            <div className="inline-flex items-stretch overflow-hidden rounded-xl shadow-sm" style={{ background: 'var(--accent-btn)' }}>
-              <button
-                type="button"
-                onClick={() => initiateSend()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-[13px] font-semibold text-white transition hover:brightness-110"
-                title={`Send (${formatComboForDisplay(sendShortcut)})`}
-              >
-                <Send size={13} />
-                <span>Send</span>
-              </button>
-              <div className="my-1.5 w-px bg-white/25" />
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  setShowAccountMenu(false)
-                  setShowSnippets(false)
-                  setShowLinkPopover(false)
-                  setShowEmojiPicker(false)
-                  setShowSchedule((v) => !v)
-                }}
-                className="flex items-center justify-center px-2.5 text-white transition hover:brightness-110"
-                title="Schedule send"
-                aria-label="Schedule send"
-              >
-                <ChevronDown size={14} />
-              </button>
-            </div>
-
-            {showSchedule && (
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="absolute bottom-12 right-0 z-30 w-52 rounded-xl border p-1.5 shadow-2xl"
-                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-              >
-                <div className="flex items-center gap-1.5 px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                  <Clock size={11} /> Schedule send
-                </div>
-                <button
-                  type="button"
-                  onClick={() => initiateSend(Date.now() + 3 * 3600_000)}
-                  className="block w-full rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
-                >
-                  In 3 hours
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const d = new Date()
-                    d.setDate(d.getDate() + 1)
-                    d.setHours(8, 0, 0, 0)
-                    initiateSend(d.getTime())
-                  }}
-                  className="block w-full rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
-                >
-                  Tomorrow · {formatMinuteOfDay(8 * 60, regionLocale())}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => initiateSend(nextMondayMorning())}
-                  className="block w-full rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
-                >
-                  Monday · {formatMinuteOfDay(8 * 60, regionLocale())}
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Edge & corner resize handles */}
-        {!expanded && (
+        {!expanded && !inPane && (
           <>
             <div
               onMouseDown={(e) => startResize('n', e)}
@@ -3038,20 +3108,14 @@ const ComposerDialog: React.FC<{
           data-testid="composer-minimized-bar"
           role="region"
           aria-label={`Minimized draft: ${minimizedTitle}`}
-          className={`fixed right-5 ${minimizedBottomClass} z-40 flex w-[320px] max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-xl border shadow-2xl`}
+          className={`fixed right-5 ${minimizedBottomClass} z-40 flex w-[320px] max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-2xl border shadow-2xl`}
           style={{
             background: 'var(--bg-elevated)',
             borderColor: 'var(--border-strong)',
             boxShadow: '0 14px 36px -8px rgba(0, 0, 0, 0.30), 0 4px 12px rgba(0, 0, 0, 0.14)'
           }}
         >
-          <div className="h-[3px] w-full shrink-0" style={{ background: accColor }} />
-          <div
-            className="flex items-center gap-2 px-3 py-2"
-            style={{
-              background: `linear-gradient(90deg, color-mix(in srgb, ${accColor} 10%, var(--bg-elevated)) 0%, var(--bg-elevated) 60%)`
-            }}
-          >
+          <div className="flex items-center gap-2 px-3.5 py-2">
             <button
               type="button"
               onClick={handleRestore}

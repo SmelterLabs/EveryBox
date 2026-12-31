@@ -105,7 +105,7 @@ export const EmojiPicker: React.FC<EmojiPickerProps> = ({ onSelect, onClose }) =
       role="dialog"
       aria-label="Emoji picker"
       onClick={(e) => e.stopPropagation()}
-      className="absolute bottom-[58px] left-4 z-30 flex w-[336px] max-w-[calc(100%-32px)] max-h-[min(356px,calc(100%-74px))] flex-col overflow-hidden rounded-xl border shadow-2xl"
+      className="composer-emoji-picker absolute z-30 flex w-[336px] max-w-[calc(100%-32px)] max-h-[min(356px,calc(100%-74px))] flex-col overflow-hidden rounded-xl border shadow-2xl"
       style={{
         background: 'var(--bg-elevated)',
         borderColor: 'var(--border-strong)',

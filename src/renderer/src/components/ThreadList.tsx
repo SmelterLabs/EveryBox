@@ -46,6 +46,7 @@ import {
   LOCAL_ONLY_DRAFT_LABEL,
   LOCAL_ONLY_DRAFT_TOOLTIP
 } from '../utils/messageFolder'
+import { openThreadRow } from '../utils/savedDraft'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import { resolveRowActionTargets } from '../utils/threadSelection'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
@@ -1889,7 +1890,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                       }}
                         onDoubleClick={(e) => {
                           e.stopPropagation()
-                          void window.glassmail.openThreadWindow(t.id)
+                          void openThreadRow(t)
                         }}
                         onContextMenu={(e) => handleThreadContextMenu(e, t)}
                         className={`group relative flex cursor-pointer overflow-hidden transition ${

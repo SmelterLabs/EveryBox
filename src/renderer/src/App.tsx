@@ -17,6 +17,7 @@ import { useAppStore, type DataUpdatePayload } from './store/useAppStore'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { Sidebar } from './components/Sidebar'
 import { ThreadList } from './components/ThreadList'
+import { ReadingPane } from './components/ReadingPane'
 import { ThreadReader } from './components/ThreadReader'
 import { TodayBrief } from './components/TodayBrief'
 import { EmptyAccountsWelcome } from './components/EmptyAccountsWelcome'
@@ -1395,19 +1396,21 @@ export const App: React.FC = () => {
               <EmptyAccountsWelcome />
             </ErrorBoundary>
           ) : isSinglePaneMail ? (
-            selectedThreadId ? (
-              <ErrorBoundary paneName="Message Reader" resetKey={selectedThreadId}>
-                <ThreadReader />
-              </ErrorBoundary>
-            ) : (
-              <ErrorBoundary
-                paneName="Message List"
-                resetKey={`${activeMailbox}:${activeFolderName ?? ''}`}
-                fallbackClassName="flex h-full flex-1 items-center justify-center p-4"
-              >
-                <ThreadList width={viewportWidth} />
-              </ErrorBoundary>
-            )
+            <ReadingPane>
+              {selectedThreadId ? (
+                <ErrorBoundary paneName="Message Reader" resetKey={selectedThreadId}>
+                  <ThreadReader />
+                </ErrorBoundary>
+              ) : (
+                <ErrorBoundary
+                  paneName="Message List"
+                  resetKey={`${activeMailbox}:${activeFolderName ?? ''}`}
+                  fallbackClassName="flex h-full flex-1 items-center justify-center p-4"
+                >
+                  <ThreadList width={viewportWidth} />
+                </ErrorBoundary>
+              )}
+            </ReadingPane>
           ) : (
             <>
               <ErrorBoundary
@@ -1441,21 +1444,23 @@ export const App: React.FC = () => {
                 className="pane-splitter -ml-0.5"
                 title="Drag to resize message list (double-click to reset)"
               />
-              {selectedThreadId ? (
-                <ErrorBoundary paneName="Message Reader" resetKey={selectedThreadId}>
-                  <ThreadReader />
-                </ErrorBoundary>
-              ) : switchingMailbox && !inboxHomeRequested ? (
-                <div
-                  data-testid="mailbox-switch-placeholder"
-                  className="flex min-w-0 flex-1"
-                  style={{ background: 'var(--bg-main)' }}
-                />
-              ) : (
-                <ErrorBoundary paneName="Today Brief">
-                  <TodayBrief />
-                </ErrorBoundary>
-              )}
+              <ReadingPane>
+                {selectedThreadId ? (
+                  <ErrorBoundary paneName="Message Reader" resetKey={selectedThreadId}>
+                    <ThreadReader />
+                  </ErrorBoundary>
+                ) : switchingMailbox && !inboxHomeRequested ? (
+                  <div
+                    data-testid="mailbox-switch-placeholder"
+                    className="flex min-w-0 flex-1"
+                    style={{ background: 'var(--bg-main)' }}
+                  />
+                ) : (
+                  <ErrorBoundary paneName="Today Brief">
+                    <TodayBrief />
+                  </ErrorBoundary>
+                )}
+              </ReadingPane>
             </>
           )
         )}

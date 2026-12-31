@@ -350,7 +350,7 @@ EveryBox components are **restrained, tactile, and keyboard-transparent** — cr
    - Bottom-left translucent floating capsule (`overflow: hidden`, `12px` radius on Default/Gmail and `8px` on Outlook Classic, `92%` `--bg-elevated` with `backdrop-blur-md`, `1px` `--border-strong`, `role="status"` / `aria-live="polite"`).
    - When an action is reversible (Undo Send, Archive, Delete, Rule change), a `3px` progress bar along the bottom edge (`--accent` over a subtle `--border-strong` track) drains cleanly from right to left via `@keyframes undo-toast-countdown` (`transform: scaleX(1)` → `scaleX(0)`, `transform-origin: left center`, `will-change: transform`, `linear`, `animation-duration` matched to `toast.durationMs`, default `5000ms`), keeping animation strictly on Chromium's GPU compositor without main-thread style/paint passes and pausing under `prefers-reduced-motion: reduce`.
 
-3. **Floating Draggable Composer (`Composer.tsx`)**
+3. **Composer (`Composer.tsx`): over the reading pane like an open email (action pills on top, subject as heading, letter in a `16px` card), or a floating draggable window (`20px` corners, `--bg-sidebar` frame around a `14px` `--bg-main` sheet, actions below)**
    - `16px`-radius floating sheet crowned by a `3px` top hairline in the sending account's color and a soft `11%` account-tinted header gradient.
    - Drag header to reposition anywhere on screen (persisted to `localStorage`, viewport-clamped; double-click to re-center) over an unblurred `14%` scrim so users can read the underlying thread while replying. Includes compact 1-row AI Assist bar, live autosave status, and Split Send/Schedule button.
 

@@ -1,6 +1,7 @@
-import type { Message, ThreadDetail } from '../../../shared/types'
+import type { Message, ThreadDetail, ThreadSummary } from '../../../shared/types'
 import { draftSendKey, useAppStore } from '../store/useAppStore'
 import { isComposerBodyEmpty } from './composerHtml'
+import { isOpenDraft } from './messageFolder'
 import { messageToAnswer } from './replyHelper'
 import { plainTextToSafeHtml } from './sanitizeHtml'
 
@@ -90,4 +91,18 @@ export function sendSavedDraft(thread: ThreadDetail, draft: Message): void {
     return
   }
   send()
+}
+
+/** Double-click in a list: a draft opens for writing in its own window, any other conversation for reading. */
+export async function openThreadRow(row: ThreadSummary): Promise<void> {
+  // In Sent, a conversation that also holds a draft is there for what was sent
+  if (row.folderRole === 'drafts' && useAppStore.getState().activeMailbox !== 'sent') {
+    const thread = await window.glassmail.getThread(row.id)
+    const draft = thread && [...thread.messages].reverse().find(isOpenDraft)
+    if (thread && draft) {
+      useAppStore.getState().openComposer({ ...draftComposerState(thread, draft), popout: true })
+      return
+    }
+  }
+  void window.glassmail.openThreadWindow(row.id)
 }

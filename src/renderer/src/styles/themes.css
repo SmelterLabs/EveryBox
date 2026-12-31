@@ -286,6 +286,36 @@ textarea:focus-visible,
   outline-offset: 2px;
 }
 
+/* Text fields of the composer: the caret shows where you are, as in the message itself */
+.quiet-focus:focus-visible {
+  outline: none;
+}
+
+/* The composer covers the reading pane without being inside it, so moving to a window and back does not
+   rebuild the text being written. In a very narrow pane it reaches over the list to stay usable. */
+.reading-pane {
+  anchor-name: --reading-pane;
+}
+
+.composer-in-pane {
+  position: fixed;
+  position-anchor: --reading-pane;
+  top: anchor(top);
+  right: anchor(right);
+  bottom: anchor(bottom);
+  width: max(anchor-size(width), min(400px, 100vw));
+}
+
+.composer-format {
+  anchor-name: --composer-format;
+}
+
+.composer-emoji-picker {
+  position-anchor: --composer-format;
+  left: anchor(left);
+  bottom: calc(anchor(top) + 8px);
+}
+
 /* Composer WYSIWYG rich-text editor */
 .composer-editor {
   color: var(--text-primary);
@@ -398,6 +428,16 @@ textarea:focus-visible,
   overflow-x: auto;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 0.9em;
+}
+
+/* A plain-text email as mail sync stores it: ordinary writing that keeps its line breaks, not code */
+.composer-editor pre[style*='font-family: inherit'],
+.composer-editor pre[style*='font-family:inherit'] {
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: inherit;
 }
 
 .composer-editor code {
