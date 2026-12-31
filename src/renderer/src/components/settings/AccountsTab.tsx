@@ -163,8 +163,9 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
     onClearInitialEditAccountId?.()
   }
 
-  const openAccountEditor = (accountId: string) => {
+  const openAccountEditor = (accountId: string, onOpened?: () => void) => {
     if (editingAccountId === accountId) {
+      onOpened?.()
       useAddAccountDraft.getState().clearConnectionResult()
       requestAnimationFrame(() => {
         const el = editAccountRef.current
@@ -178,7 +179,10 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
       })
       return
     }
-    guardExit(() => openEditorNow(accountId))
+    guardExit(() => {
+      onOpened?.()
+      openEditorNow(accountId)
+    })
   }
 
   useEffect(() => {

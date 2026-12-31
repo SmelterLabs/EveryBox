@@ -84,6 +84,8 @@ export interface SyncImapCalendarsOptions {
   forceFull?: boolean
   /** Optional current-time override for deterministic tests. */
   nowMs?: number
+  /** Optional host-resolution override for deterministic tests. */
+  lookupHost?: (host: string) => Promise<HostLookupState>
 }
 
 function caldavSyncStateKey(accountId: string): string {
@@ -379,6 +381,37 @@ export function mailPasswordCalendarHost(imapHost: string | undefined, caldavUrl
     : null
 }
 
+interface ResolvedCalDavAccess {
+  normalizedUrl: string
+  server: URL
+  host: string
+  mailHost: string | undefined
+  canReuseMailPassword: boolean
+  password: string | null
+}
+
+// Single source of truth for whether a CalDAV URL is allowed, whether the mail password may
+// be reused for it, and which stored password (if any) will be used.
+function resolveCalDavAccess(account: Account, secrets: SecretStore): ResolvedCalDavAccess | null {
+  const normalizedUrl = normalizeCalDavUrl(account.caldavUrl)
+  if (!normalizedUrl || !isAllowedCalDavUrl(normalizedUrl)) return null
+  const server = new URL(normalizedUrl)
+  const host = server.hostname
+  // The mail password is reused only for a calendar server in the mail server's registrable domain
+  // (public-suffix-aware, so distinct tenants under e.g. *.co.uk never share credentials), or for the
+  // pinned Apple iCloud pair (which requires explicit native confirmation via mailPasswordCalendarHost).
+  const mailHost = account.imapHost?.trim().toLowerCase()
+  const canReuseMailPassword = Boolean(
+    mailHost &&
+      (isSameRegistrableDomain(mailHost, host) ||
+        CROSS_DOMAIN_PROVIDER_CALENDAR_HOSTS[mailHost] === host)
+  )
+  const password =
+    secrets.get(`caldav_pass:${account.id}`) ||
+    (canReuseMailPassword ? secrets.get(`imap_pass:${account.id}`) : null)
+  return { normalizedUrl, server, host, mailHost, canReuseMailPassword, password }
+}
+
 // Only hosts in the configured server's registrable domain are ever contacted, over the configured scheme
 // (providers send clients on to per-user hosts such as p12-caldav.example.com), so discovery and
 // collection URLs the server hands back cannot point the credentials anywhere else.
@@ -388,22 +421,9 @@ async function openCalDavClient(
   untilSignal?: AbortSignal,
   onStatus?: (status: number) => void
 ) {
-  const normalizedUrl = normalizeCalDavUrl(account.caldavUrl)
-  if (!normalizedUrl || !isAllowedCalDavUrl(normalizedUrl)) return null
-  const server = new URL(normalizedUrl)
-  // The mail password is reused only for a calendar server in the mail server's registrable domain
-  // (public-suffix-aware, so distinct tenants under e.g. *.co.uk never share credentials), or for the
-  // pinned Apple iCloud pair (which requires explicit native confirmation via mailPasswordCalendarHost).
-  const mailHost = account.imapHost?.trim().toLowerCase()
-  const canReuseMailPassword = Boolean(
-    mailHost &&
-      (isSameRegistrableDomain(mailHost, server.hostname) ||
-        CROSS_DOMAIN_PROVIDER_CALENDAR_HOSTS[mailHost] === server.hostname)
-  )
-  const password =
-    secrets.get(`caldav_pass:${account.id}`) ||
-    (canReuseMailPassword ? secrets.get(`imap_pass:${account.id}`) : null)
-  if (!password) return null
+  const access = resolveCalDavAccess(account, secrets)
+  if (!access || !access.password) return null
+  const { server, password } = access
   const createDAVClient = await getCreateDAVClient()
   return createDAVClient({
     serverUrl: server.href,
@@ -510,34 +530,32 @@ async function checkCalDavPreconditions(
   timeoutMs: number,
   lookupHost?: (host: string) => Promise<HostLookupState>
 ): Promise<{ ok: true; normalizedUrl: string; host: string } | { ok: false; error: string }> {
-  const normalizedUrl = normalizeCalDavUrl(account.caldavUrl)
-  if (!normalizedUrl || !isAllowedCalDavUrl(normalizedUrl)) {
+  const access = resolveCalDavAccess(account, secrets)
+  if (!access) {
     return { ok: false, error: 'Calendar address must be a secure web address (https://) or server name.' }
   }
-  const server = new URL(normalizedUrl)
-  const host = server.hostname
-  const mailHost = account.imapHost?.trim().toLowerCase()
-  const canReuseMailPassword = Boolean(
-    mailHost &&
-      (isSameRegistrableDomain(mailHost, host) ||
-        CROSS_DOMAIN_PROVIDER_CALENDAR_HOSTS[mailHost] === host)
-  )
-  const explicitCaldavPass = secrets.get(`caldav_pass:${account.id}`)
-  const effectivePass = explicitCaldavPass || (canReuseMailPassword ? secrets.get(`imap_pass:${account.id}`) : null)
+  const { normalizedUrl, host, mailHost, canReuseMailPassword, password } = access
+  const doLookup = (target: string): Promise<HostLookupState> =>
+    lookupHost ? lookupHost(target) : lookupCalendarHost(target, timeoutMs)
 
   // Always check whether the server name exists BEFORE asking for a separate calendar password
   // (never sends any password or HTTP request during this DNS check).
-  if (!effectivePass || lookupHost) {
-    const dnsState = lookupHost ? await lookupHost(host) : await lookupCalendarHost(host, timeoutMs)
+  // When the computer is offline, Windows reports ENOTFOUND for every host, so confirm the mail
+  // server still resolves before blaming the spelling of the calendar address.
+  if (!password || lookupHost) {
+    const dnsState = await doLookup(host)
     if (dnsState === 'not-found') {
-      return {
-        ok: false,
-        error: `The calendar server ${host} could not be found. Check the spelling of the calendar address.`
+      const mailDnsState = mailHost && mailHost !== host ? await doLookup(mailHost) : 'found'
+      if (mailDnsState === 'found') {
+        return {
+          ok: false,
+          error: `The calendar server ${host} could not be found. Check the spelling of the calendar address.`
+        }
       }
     }
   }
 
-  if (!effectivePass) {
+  if (!password) {
     if (!canReuseMailPassword && mailHost) {
       return {
         ok: false,
@@ -1202,7 +1220,7 @@ export async function syncImapAccountCalendars(
   // 1. Optional Two-Way CalDAV (require HTTPS unless loopback)
   if (account.caldavUrl) {
     try {
-      const pre = await checkCalDavPreconditions(account, secrets, DAV_SYNC_TIMEOUT_MS)
+      const pre = await checkCalDavPreconditions(account, secrets, DAV_SYNC_TIMEOUT_MS, options?.lookupHost)
       const client = pre.ok
         ? await openCalDavClient(
             { ...account, caldavUrl: pre.normalizedUrl },

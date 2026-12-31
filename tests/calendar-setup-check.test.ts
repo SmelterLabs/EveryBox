@@ -251,13 +251,28 @@ describe('calendar URL normalization, well-known discovery, and security rules',
     const typoRes = await testCalDavConnection(
       makeAccount({ imapHost: 'imap.fastmail.com', caldavUrl: 'caldav.fastmial.com' }),
       secrets,
-      { lookupHost: async () => 'not-found' }
+      { lookupHost: async (host) => (host === 'imap.fastmail.com' ? 'found' : 'not-found') }
     )
     expect(typoRes.ok).toBe(false)
     if (!typoRes.ok) {
       expect(typoRes.error).toContain('caldav.fastmial.com')
       expect(typoRes.error).toContain('could not be found')
       expect(typoRes.error).not.toContain('calendar password')
+    }
+    expect(httpFetch).not.toHaveBeenCalled()
+
+    // 2a-offline. When the computer is offline (both calendar and mail servers fail to resolve),
+    // do not falsely claim the calendar address is misspelled.
+    const offlineRes = await testCalDavConnection(
+      makeAccount({ imapHost: 'imap.example.com', caldavUrl: 'https://dav.other.net/' }),
+      secrets,
+      { lookupHost: async () => 'not-found' }
+    )
+    expect(offlineRes.ok).toBe(false)
+    if (!offlineRes.ok) {
+      expect(offlineRes.error).not.toContain('Check the spelling')
+      expect(offlineRes.error).toContain('different provider')
+      expect(offlineRes.error).toContain('calendar password')
     }
     expect(httpFetch).not.toHaveBeenCalled()
 
@@ -607,18 +622,34 @@ describe('UI: 3-check result list, Edit link on calendar failure, local calendar
     )
   })
 
-  it('syncImapAccountCalendars reports plain-English DNS/cross-provider errors instead of raw CalDAV credentials missing text', async () => {
+  it('syncImapAccountCalendars reports plain-English DNS/cross-provider errors without network lookups or raw CalDAV credentials missing text', async () => {
     const res = await syncImapAccountCalendars(
       makeAccount({
         imapHost: 'imap.example.com',
         caldavUrl: 'https://cal.definitely-does-not-exist.invalid/'
       }),
       makeSecrets({ 'imap_pass:imap-cal-1': 'mail-pw' }),
-      {} as never
+      {} as never,
+      { lookupHost: async (host) => (host === 'imap.example.com' ? 'found' : 'not-found') }
     )
     expect(res.errors).toHaveLength(1)
     expect(res.errors[0].error).toContain('cal.definitely-does-not-exist.invalid')
     expect(res.errors[0].error).toContain('could not be found')
     expect(res.errors[0].error).not.toContain('CalDAV credentials missing')
+
+    // Offline (mail host also fails DNS): do not blame spelling of a valid calendar host
+    const offline = await syncImapAccountCalendars(
+      makeAccount({
+        imapHost: 'imap.example.com',
+        caldavUrl: 'https://dav.other.net/'
+      }),
+      makeSecrets({ 'imap_pass:imap-cal-1': 'mail-pw' }),
+      {} as never,
+      { lookupHost: async () => 'not-found' }
+    )
+    expect(offline.errors).toHaveLength(1)
+    expect(offline.errors[0].error).not.toContain('Check the spelling')
+    expect(offline.errors[0].error).not.toContain('CalDAV credentials missing')
+    expect(offline.errors[0].error).toContain('different provider')
   })
 })

@@ -29,7 +29,7 @@ export interface AddAccountFormProps {
   initialSection?: 'add' | 'gmail' | 'microsoft' | 'imap' | 'outlook' | null
   onBeforeOAuth?: () => Promise<boolean>
   onOpenSelfSetup?: () => void
-  onEditExistingAccount?: (accountId: string) => void
+  onEditExistingAccount?: (accountId: string, onOpened?: () => void) => void
   onConnected?: (info: { accountId?: string; email?: string }) => void
   refreshAll: () => Promise<void>
   showToast: (message: string, undo?: () => Promise<void>, durationMs?: number) => void
@@ -175,16 +175,22 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
   }, [accounts, alreadyConnectedAccount, imapExistingAccount])
 
   const openExistingAccountSettings = (targetId: string) => {
-    if (draft.step !== 'email') {
-      skipNextStepFocusRef.current = true
+    const clearAddForm = () => {
+      if (useAddAccountDraft.getState().step !== 'email') {
+        skipNextStepFocusRef.current = true
+      }
+      setEmailError(null)
+      setAlreadyConnectedAccount(null)
+      setImapError(null)
+      setImapExistingAccount(null)
+      setOutlookError(null)
+      draft.reset()
     }
-    setEmailError(null)
-    setAlreadyConnectedAccount(null)
-    setImapError(null)
-    setImapExistingAccount(null)
-    setOutlookError(null)
-    draft.reset()
-    onEditExistingAccount?.(targetId)
+    if (!onEditExistingAccount) {
+      clearAddForm()
+      return
+    }
+    onEditExistingAccount(targetId, clearAddForm)
   }
 
   // Scan Classic Outlook stores automatically when entering the Outlook step

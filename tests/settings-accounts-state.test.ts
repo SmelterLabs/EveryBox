@@ -521,4 +521,73 @@ describe('Settings > Accounts truth after connecting, editing, removing, and swi
     expect(useAppStore.getState().settings?.uiTheme).toBe('everybox')
     expect(dialog().querySelector('h2')?.textContent).toBe('Appearance › Themes')
   })
+
+  it('keeps the add form and typed password intact when Open account settings is cancelled via Keep editing', async () => {
+    const accountA = makeAccount({ id: 'imap-a', name: 'Work', email: 'alex@example.com' })
+    const accountB = makeAccount({ id: 'imap-b', name: 'Personal', email: 'sam@example.com' })
+    installGlassmail()
+
+    await act(async () => {
+      useAppStore.setState({
+        settingsOpen: true,
+        settingsInitialTab: 'accounts',
+        settingsInitialSection: null,
+        settingsEditAccountId: null,
+        settings: makeSettings(),
+        accounts: [accountA, accountB],
+        snippets: [],
+        refreshAll: vi.fn().mockResolvedValue(undefined),
+        showToast: vi.fn()
+      })
+      root.render(React.createElement(SettingsModal))
+    })
+
+    // 1. Open Edit on account B and make an unsaved change
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Edit sam@example.com"]')!.click()
+    })
+    const editName = container.querySelector<HTMLInputElement>(
+      '[data-testid="edit-account-form"] input[aria-label="Display name"]'
+    )!
+    await act(async () => setInputValue(editName, 'Personal Edited'))
+
+    // 2. In the Add form, enter account A's email + password on the IMAP step so "already connected" appears
+    await act(async () => {
+      useAddAccountDraft.getState().patch({
+        step: 'imap',
+        email: 'alex@example.com',
+        password: 'typed-password-123',
+        imapHost: 'imap.example.com',
+        smtpHost: 'smtp.example.com'
+      })
+    })
+    const addForm =
+      container.querySelector<HTMLFormElement>('form[data-testid="add-account-form"]') ||
+      container.querySelector<HTMLFormElement>('[data-testid="add-account-form"] form')!
+    await act(async () => {
+      addForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    expect(container.textContent).toContain('alex@example.com is already connected.')
+
+    // 3. Click "Open account settings" -> unsaved-changes prompt for account B appears, add form NOT cleared yet
+    await act(async () => findButton(container, 'Open account settings')!.click())
+    expect(container.textContent).toContain('Save your changes to sam@example.com?')
+    expect(useAddAccountDraft.getState().password).toBe('typed-password-123')
+    expect(useAddAccountDraft.getState().email).toBe('alex@example.com')
+
+    // 4. Choose "Keep editing" -> account B stays open AND add form + password + notice stay untouched
+    await act(async () => findButton(container, 'Keep editing')!.click())
+    expect(container.querySelector<HTMLInputElement>('[data-testid="edit-account-form"] input[aria-label="Display name"]')?.value).toBe('Personal Edited')
+    expect(useAddAccountDraft.getState().step).toBe('imap')
+    expect(useAddAccountDraft.getState().password).toBe('typed-password-123')
+    expect(container.textContent).toContain('alex@example.com is already connected.')
+
+    // 5. Click "Open account settings" again and choose "Don't save" -> NOW add form clears and account A opens
+    await act(async () => findButton(container, 'Open account settings')!.click())
+    await act(async () => findButton(container, "Don't save")!.click())
+    expect(useAddAccountDraft.getState().step).toBe('email')
+    expect(useAddAccountDraft.getState().password).toBe('')
+    expect(useAddAccountDraft.getState().email).toBe('')
+    expect(container.querySelector<HTMLInputElement>('[data-testid="edit-account-form"] input[aria-label="Email address"]')?.value).toBe('alex@example.com')
+  })
 })
