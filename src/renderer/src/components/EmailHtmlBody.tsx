@@ -29,6 +29,7 @@ import {
   normalizeAnchorHttpHref
 } from '../utils/linkify'
 import { collapseQuotedReplies, containQuotes } from '../utils/quoteCollapse'
+import { findRepeatedSignature } from '../utils/repeatedSignature'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 
 /**
@@ -181,6 +182,9 @@ function buildEmailBaseStyles(forceLightCanvas: boolean, palette: DarkModePalett
           .eb-quote-content[hidden] {
             display: none !important;
           }
+          [data-eb-ending][hidden] {
+            display: none !important;
+          }
         }
       `
 }
@@ -223,6 +227,16 @@ interface EmailHtmlBodyProps {
   scrollRootRef?: React.RefObject<HTMLElement | null>
   /** Identifies the owning conversation so deferred work cancels cleanly on thread switch. */
   hydrationScopeKey?: string
+  /**
+   * For a message shown in brief: leaves out quoted mail and a repeated signature, and keeps the
+   * light/dark background button out of the way until the message is pointed at.
+   */
+  brief?: boolean
+  /** The sender's previous email. An ending both share is their signature. */
+  previousHtml?: string
+  /** Shows what `brief` leaves out. */
+  showEnding?: boolean
+  onEndingFound?: (found: boolean) => void
 }
 
 // If a message cannot be shown, only its own place says so: the list and the rest of the window
@@ -309,6 +323,10 @@ const EmailHtmlContent: React.FC<
   fontFamily = '"Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif',
   className = 'mt-4',
   onBodyContextMenu,
+  brief = false,
+  previousHtml,
+  showEnding = false,
+  onEndingFound,
   anchorTokenRef
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -319,6 +337,10 @@ const EmailHtmlContent: React.FC<
   const appliedPresentationKeyRef = useRef<string | null>(null)
   const contextMenuCbRef = useRef(onBodyContextMenu)
   contextMenuCbRef.current = onBodyContextMenu
+  const endingRef = useRef<HTMLElement[]>([])
+  const endingProps = useRef({ showEnding, onEndingFound })
+  endingProps.current = { showEnding, onEndingFound }
+  const hideEnding = (hidden: boolean): void => endingRef.current.forEach((el) => (el.hidden = hidden))
   const { settings, saveSettings } = useAppStore()
   // "Load images" is for this message as shown now, so it is remembered against its html
   const [loadedHtml, setLoadedHtml] = useState<string | null>(null)
@@ -441,10 +463,21 @@ const EmailHtmlContent: React.FC<
         }
       }
 
+      endingRef.current = brief
+        ? [
+            ...(previousHtml ? findRepeatedSignature(emailRoot, previousHtml) : []),
+            ...emailRoot.querySelectorAll<HTMLElement>('[data-eb-quote-collapse]')
+          ]
+        : []
+      endingRef.current.forEach((el) => el.setAttribute('data-eb-ending', ''))
+      endingProps.current.onEndingFound?.(endingRef.current.length > 0)
+
       containQuotes(emailRoot)
       if (palette) {
         normalizeEmailDarkMode(emailRoot, palette)
       }
+      // Last, since dark mode passes over what is hidden
+      hideEnding(!endingProps.current.showEnding)
     }
 
     appliedPresentationKeyRef.current = getPresentationKey(pres)
@@ -500,7 +533,9 @@ const EmailHtmlContent: React.FC<
       shadow.removeEventListener('auxclick', onClick)
       shadow.removeEventListener('contextmenu', onContextMenu)
     }
-  }, [sanitizedHtml, bodyAttrs])
+  }, [sanitizedHtml, bodyAttrs, brief, previousHtml])
+
+  useLayoutEffect(() => hideEnding(!showEnding), [showEnding])
 
   // Theme/presentation effect: updates shadow <style> and dark-mode overrides in place without
   // tearing down shadow.innerHTML, preserving expanded quotes, selection, and scroll position.
@@ -522,11 +557,13 @@ const EmailHtmlContent: React.FC<
       baseStyle.textContent = nextCss
     }
 
+    hideEnding(false)
     if (palette) {
       normalizeEmailDarkMode(emailRoot, palette)
     } else {
       clearEmailDarkModeOverrides(emailRoot)
     }
+    hideEnding(!endingProps.current.showEnding)
 
     appliedPresentationKeyRef.current = nextKey
   }, [fontFamily, resolvedTheme, uiTheme, darkMode, forceLightCanvas])
@@ -534,7 +571,13 @@ const EmailHtmlContent: React.FC<
   return (
     <div ref={containerRef} className={`${className} relative`}>
       {(remoteBlocked || darkMode) && (
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div
+          className={
+            brief && !remoteBlocked
+              ? 'absolute right-0 top-0 z-10 opacity-0 transition-opacity focus-within:opacity-100 group-hover/message:opacity-100'
+              : 'mb-3 flex flex-wrap items-center justify-between gap-2'
+          }
+        >
           {remoteBlocked && (
             <div
               className="flex min-w-0 flex-wrap items-center gap-2 rounded-xl border px-3 py-1.5 text-[12px]"

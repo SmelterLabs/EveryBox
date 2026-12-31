@@ -1,5 +1,6 @@
 // One implementation for desktop and phone lives in the shared package
 export {
+  arrangeConversation,
   folderDisplayName,
   getMessageFolderIndicator,
   isLocalOnlyDraft,

@@ -354,13 +354,18 @@ EveryBox components are **restrained, tactile, and keyboard-transparent** — cr
    - `16px`-radius floating sheet crowned by a `3px` top hairline in the sending account's color and a soft `11%` account-tinted header gradient.
    - Drag header to reposition anywhere on screen (persisted to `localStorage`, viewport-clamped; double-click to re-center) over an unblurred `14%` scrim so users can read the underlying thread while replying. Includes compact 1-row AI Assist bar, live autosave status, and Split Send/Schedule button.
 
-4. **Inline AI Draft Ready Card (`ThreadReader.tsx`)**
+4. **Conversation Cards (`ThreadReader.tsx`, `ConversationParts.tsx`)**
+   - Newest message first, in a `12px`-radius card whose header carries the account rail and wash (following the row style, and only with more than one account). The three before it are slimmer cards with an `--bg-elevated` header; the person's own have an `11%` `--accent` header.
+   - Older and trashed messages are layered tiles, two extra edges at most, that open into one-line rows.
+   - Avatars mix a per-person hue at `20%` into `--bg-main`, with the initials at `55%` into `--text-primary` (at least 4.5:1 in all five themes). Blue is kept for the person's own messages.
+
+5. **Inline AI Draft Ready Card (`ThreadReader.tsx`)**
    - Appears above thread messages with a `10%` `--accent` tinted header, segmented Voice Profile switcher pills, directly editable reply textarea, primary **Send** (wired through Undo Fuse), **Open in Composer**, **Always auto-draft** VIP toggle, and **Don't pre-draft for this sender** mute action.
 
-5. **Inline 2FA Sign-In Code Copy Pill (`ThreadList.tsx`, `TodayBrief.tsx`)**
+6. **Inline 2FA Sign-In Code Copy Pill (`ThreadList.tsx`, `TodayBrief.tsx`)**
    - Surfaces extracted verification codes directly in the thread row and Today Brief as a 1-click monospace pill (`--accent-soft` fill, `1px` `--accent` border, `--accent-text` code + `Copy` icon) so users never have to open the email.
 
-6. **Combined Calendar Merged Event Card (`CalendarView.tsx`)**
+7. **Combined Calendar Merged Event Card (`CalendarView.tsx`)**
    - `8px` (`rounded-lg`) timed block (`6px` all-day pill) on `--bg-main` with a `3px` left border in the primary account's color; when the same meeting appears across multiple accounts (`Merged` mode), renders a compact cluster of `6px` colored dots for each participating account.
 
 ## Do's and Don'ts

@@ -479,10 +479,10 @@ describe('Plan K Step 1: Deferred off-screen message bodies', () => {
       root!.render(React.createElement(ThreadReader))
     })
 
-    // Initially older read messages are collapsed; newest message is rendered immediately
-    expect(container.querySelectorAll('[data-deferred-email-body="true"]')).toHaveLength(0)
+    // The three before the newest are shown deferred, the oldest is in the Older pile
+    expect(container.querySelectorAll('[data-deferred-email-body="true"]')).toHaveLength(3)
 
-    // Click Expand all (5) -> older 4 messages mount deferred, newest stays immediate
+    // Click Expand all -> older 4 messages mount deferred, newest stays immediate
     const expandAllBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Expand all')
     )!
