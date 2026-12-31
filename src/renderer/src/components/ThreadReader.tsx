@@ -48,10 +48,10 @@ import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './Cont
 import { AccountBadge } from './AccountIcon'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from './AIDraftCard'
 import { AISetupCard, isAIUnconfigured } from './AISetupCard'
-import { isComposerBodyEmpty } from '../utils/composerHtml'
 import { AttachmentBar } from './AttachmentBar'
 import { MessageFolderPill } from './MessageFolderPill'
 import { isOpenDraft, latestMessageIndex } from '../utils/messageFolder'
+import { DraftSendControls } from './DraftSendControls'
 import { ThreadReaderSkeleton } from './Skeletons'
 import { buildReplyComposerState, messageToAnswer, replyRecipients } from '../utils/replyHelper'
 import type {
@@ -574,79 +574,6 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
 
   const latestDraftMsg = [...selectedThread.messages].reverse().find(isOpenDraft)
 
-  const buildDraftComposerState = (m: Message) => ({
-    mode: (selectedThread.messages.length > 1 ? 'reply' : 'new') as 'reply' | 'new',
-    accountId: selectedThread.accountId,
-    to: m.to.map((p) => p.email).filter(Boolean).join(', '),
-    cc: m.cc.map((p) => p.email).filter(Boolean).join(', '),
-    bcc: m.bcc.map((p) => p.email).filter(Boolean).join(', '),
-    subject: m.subject || selectedThread.subject,
-    body: m.bodyText || '',
-    bodyHtml: m.bodyHtml || undefined,
-    replyToThreadId: selectedThread.messages.length > 1 ? selectedThread.id : undefined,
-    replyToMessageId: selectedThread.messages.length > 1 ? messageToAnswer(selectedThread.messages)?.messageIdHeader : undefined,
-    draftThreadId: selectedThread.messages.length === 1 ? selectedThread.id : undefined,
-    draftRemoteId: m.remoteId,
-    attachments: m.attachments
-      .filter((a) => !a.isInline)
-      .map((a) => ({
-        id: a.id,
-        filename: a.filename,
-        mimeType: a.mimeType,
-        size: a.size,
-        localPath: a.localPath,
-        remoteMessageId: m.remoteId,
-        remoteAttachmentId: a.remoteAttachmentId
-      }))
-  })
-
-  const openDraftInComposer = (m: Message) => {
-    openComposer(buildDraftComposerState(m))
-  }
-
-  const sendDraftDirectly = (m: Message) => {
-    const to = m.to.map((p) => p.email.trim()).filter((e) => e.includes('@'))
-    if (to.length === 0) {
-      openDraftInComposer(m)
-      showToast('Add a recipient before sending', undefined, 3000)
-      return
-    }
-    const cc = m.cc.map((p) => p.email.trim()).filter((e) => e.includes('@'))
-    const bcc = m.bcc.map((p) => p.email.trim()).filter((e) => e.includes('@'))
-    const draftRestore = buildDraftComposerState(m)
-    const payload = {
-      accountId: selectedThread.accountId,
-      to,
-      cc,
-      bcc,
-      subject: m.subject || selectedThread.subject || '(No subject)',
-      bodyHtml: m.bodyHtml || plainTextToSafeHtml(m.bodyText || ''),
-      bodyText: m.bodyText || '',
-      threadId: selectedThread.messages.length > 1 ? selectedThread.id : undefined,
-      draftThreadId: selectedThread.messages.length === 1 ? selectedThread.id : undefined,
-      draftRemoteId: m.remoteId,
-      attachments: draftRestore.attachments
-    }
-    const isForwardDraft = /^\s*fwd:/i.test(payload.subject)
-    if (
-      isComposerBodyEmpty(m.bodyHtml, m.bodyText) &&
-      !isForwardDraft &&
-      draftRestore.attachments.length === 0
-    ) {
-      openConfirm({
-        title: 'Send this message without any text?',
-        description: 'You have not written anything in the message yet.',
-        confirmLabel: 'Send without text',
-        cancelLabel: 'Cancel',
-        onConfirm: () => {
-          queueSendWithUndo(payload, draftRestore, settings?.undoSendSeconds ?? 5)
-        }
-      })
-      return
-    }
-    queueSendWithUndo(payload, draftRestore, settings?.undoSendSeconds ?? 5)
-  }
-
   const allExpanded =
     selectedThread.messages.length > 1 && selectedThread.messages.every((m) => expandedMsgIds[m.id] !== false)
 
@@ -1076,31 +1003,26 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
           </button>
           {latestDraftMsg && (
             <div className="flex items-center gap-1.5">
-              {latestDraftMsg.to.some((p) => p.email?.includes('@')) && (
-                <button
-                  type="button"
-                  onClick={() => sendDraftDirectly(latestDraftMsg)}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold text-white transition hover:opacity-90"
-                  style={{ background: 'var(--accent-btn)' }}
-                  title="Send this draft now"
-                >
-                  <Send size={13} />
-                  <span>Send Draft</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => openDraftInComposer(latestDraftMsg)}
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
-                style={{
-                  borderColor: 'var(--border-strong)',
-                  background: 'var(--bg-elevated)',
-                  color: 'var(--text-primary)'
+              <DraftSendControls
+                thread={selectedThread}
+                draft={latestDraftMsg}
+                editLabel="Edit Draft"
+                iconSize={13}
+                primary={{
+                  className:
+                    'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold text-white transition hover:opacity-90',
+                  style: { background: 'var(--accent-btn)' }
                 }}
-                title="Open draft in composer to edit before sending"
-              >
-                <span>Edit Draft</span>
-              </button>
+                secondary={{
+                  className:
+                    'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]',
+                  style: {
+                    borderColor: 'var(--border-strong)',
+                    background: 'var(--bg-elevated)',
+                    color: 'var(--text-primary)'
+                  }
+                }}
+              />
             </div>
           )}
         </div>
@@ -1669,40 +1591,33 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                             </span>
                           </div>
                           {isOpenDraft(m) ? (
-                            <>
-                              <span
-                                className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
-                                style={{
+                            <DraftSendControls
+                              thread={selectedThread}
+                              draft={m}
+                              editLabel="Edit & Send"
+                              iconSize={10}
+                              pill={{
+                                className: 'rounded-full px-2 py-0.5 text-[11px] font-semibold',
+                                style: {
                                   background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
                                   color: 'var(--danger)'
-                                }}
-                              >
-                                Unsent Draft
-                              </span>
-                              {m.to.some((p) => p.email?.includes('@')) && (
-                                <button
-                                  type="button"
-                                  onClick={() => sendDraftDirectly(m)}
-                                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:opacity-90"
-                                  style={{ background: 'var(--accent-btn)' }}
-                                >
-                                  <Send size={10} />
-                                  Send Draft
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => openDraftInComposer(m)}
-                                className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition hover:bg-[var(--bg-hover)]"
-                                style={{
+                                }
+                              }}
+                              primary={{
+                                className:
+                                  'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:opacity-90',
+                                style: { background: 'var(--accent-btn)' }
+                              }}
+                              secondary={{
+                                className:
+                                  'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition hover:bg-[var(--bg-hover)]',
+                                style: {
                                   borderColor: 'var(--border-strong)',
                                   background: 'var(--bg-elevated)',
                                   color: 'var(--text-primary)'
-                                }}
-                              >
-                                Edit &amp; Send
-                              </button>
-                            </>
+                                }
+                              }}
+                            />
                           ) : (
                             isMulti &&
                             isLatest && (

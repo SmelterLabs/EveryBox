@@ -47,7 +47,8 @@ import {
   LOCAL_ONLY_DRAFT_LABEL,
   LOCAL_ONLY_DRAFT_TOOLTIP
 } from '../utils/messageFolder'
-import { buildReplyComposerState, messageToAnswer } from '../utils/replyHelper'
+import { buildReplyComposerState } from '../utils/replyHelper'
+import { draftComposerState } from '../utils/savedDraft'
 import { resolveRowActionTargets } from '../utils/threadSelection'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { showCursorPill } from './CursorFeedbackPill'
@@ -1891,32 +1892,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                             const msg =
                               [...(detail?.messages || [])].reverse().find(isOpenDraft)
                             if (detail && msg) {
-                              openComposer({
-                                mode: detail.messages.length > 1 ? 'reply' : 'new',
-                                accountId: detail.accountId,
-                                to: msg.to.map((p) => p.email).filter(Boolean).join(', '),
-                                cc: msg.cc.map((p) => p.email).filter(Boolean).join(', '),
-                                bcc: msg.bcc.map((p) => p.email).filter(Boolean).join(', '),
-                                subject: msg.subject || detail.subject,
-                                body: msg.bodyText || '',
-                                bodyHtml: msg.bodyHtml || undefined,
-                                replyToThreadId: detail.messages.length > 1 ? detail.id : undefined,
-                                replyToMessageId:
-                                  detail.messages.length > 1 ? messageToAnswer(detail.messages)?.messageIdHeader : undefined,
-                                draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
-                                draftRemoteId: msg.remoteId,
-                                attachments: msg.attachments
-                                  .filter((a) => !a.isInline)
-                                  .map((a) => ({
-                                    id: a.id,
-                                    filename: a.filename,
-                                    mimeType: a.mimeType,
-                                    size: a.size,
-                                    localPath: a.localPath,
-                                    remoteMessageId: msg.remoteId,
-                                    remoteAttachmentId: a.remoteAttachmentId
-                                  }))
-                              })
+                              openComposer(draftComposerState(detail, msg))
                               return
                             }
                           }
