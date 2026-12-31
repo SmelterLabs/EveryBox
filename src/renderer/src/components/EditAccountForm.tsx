@@ -211,7 +211,7 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
       if (scrollParent && scrollParent.scrollTop > 0) {
         scrollParent.scrollTop = 0
       }
-      formEl.scrollIntoView({ block: 'start' })
+      formEl.scrollIntoView?.({ block: 'start' })
       nameInputRef.current?.focus({ preventScroll: true })
     })
     return () => cancelAnimationFrame(raf)
@@ -353,8 +353,8 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
 
   const focusForm = useCallback(() => {
     requestAnimationFrame(() => {
-      formRef.current?.scrollIntoView({ block: 'nearest' })
-      footerRef.current?.scrollIntoView({ block: 'nearest' })
+      formRef.current?.scrollIntoView?.({ block: 'nearest' })
+      footerRef.current?.scrollIntoView?.({ block: 'nearest' })
     })
   }, [])
 
@@ -379,7 +379,7 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
   useEffect(() => {
     if (!errorResult) return
     requestAnimationFrame(() => {
-      footerRef.current?.scrollIntoView({ block: 'nearest' })
+      footerRef.current?.scrollIntoView?.({ block: 'nearest' })
     })
   }, [errorResult])
 
@@ -600,6 +600,8 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
               values={values}
               onChange={patchValues}
               isEditMode
+              hasSmtpPassword={Boolean(account.hasSmtpPassword)}
+              hasCaldavPassword={Boolean(account.hasCaldavPassword)}
             />
           </div>
         </div>

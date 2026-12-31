@@ -245,9 +245,13 @@ export interface Account {
   smtpSecure?: boolean
   smtpSeparateAuth?: boolean
   smtpUsername?: string
+  /** True when a separate sending password is stored in SecretStore (never the password itself). */
+  hasSmtpPassword?: boolean
   // Calendar config for IMAP (optional CalDAV or read-only ICS feed)
   caldavUrl?: string
   caldavUsername?: string
+  /** True when a separate calendar password is stored in SecretStore (never the password itself). */
+  hasCaldavPassword?: boolean
   icsFeedUrl?: string
   /** Optional opted-in Google Calendar IDs (in addition to primary) */
   googleCalendarIds?: string[]

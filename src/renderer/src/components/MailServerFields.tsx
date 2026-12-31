@@ -265,8 +265,12 @@ interface MailServerAdvancedFieldsProps {
   includeAccountName?: boolean
   /** Include server host inputs inside this group (used when hosts are collapsed on known presets). */
   includeServerHosts?: boolean
-  /** Edit mode shows "Leave empty to keep the current one" on optional password fields. */
+  /** Edit mode toggles test-ids and edit-specific field behavior. */
   isEditMode?: boolean
+  /** True only when a separate sending password is already stored in SecretStore. */
+  hasSmtpPassword?: boolean
+  /** True only when a separate calendar password is already stored in SecretStore. */
+  hasCaldavPassword?: boolean
 }
 
 /** Shared ports, security, separate sending credentials, calendar address (CalDAV), and calendar feed (ICS) fields. */
@@ -276,7 +280,9 @@ export const MailServerAdvancedFields: React.FC<MailServerAdvancedFieldsProps> =
   onChange,
   includeAccountName = false,
   includeServerHosts = false,
-  isEditMode = false
+  isEditMode = false,
+  hasSmtpPassword = false,
+  hasCaldavPassword = false
 }) => {
   const accountNameId = `${idPrefix}-account-name`
   const imapPortId = `${idPrefix}-imap-port`
@@ -458,7 +464,7 @@ export const MailServerAdvancedFields: React.FC<MailServerAdvancedFieldsProps> =
                 type="password"
                 value={values.smtpPassword}
                 onChange={(e) => onChange({ smtpPassword: e.target.value })}
-                placeholder={isEditMode ? 'Leave empty to keep the current one' : 'Sending password'}
+                placeholder={hasSmtpPassword ? 'Leave empty to keep the current one' : 'Sending password'}
                 aria-label="Sending password"
                 className={ACCOUNT_INPUT_CLASS}
                 style={ACCOUNT_INPUT_STYLE}
@@ -523,7 +529,7 @@ export const MailServerAdvancedFields: React.FC<MailServerAdvancedFieldsProps> =
               type="password"
               value={values.caldavPassword}
               onChange={(e) => onChange({ caldavPassword: e.target.value })}
-              placeholder={isEditMode ? 'Leave empty to keep the current one' : 'Same as mail if blank'}
+              placeholder={hasCaldavPassword ? 'Leave empty to keep the current one' : 'Same as mail if blank'}
               aria-label="Calendar password"
               className={ACCOUNT_INPUT_CLASS}
               style={ACCOUNT_INPUT_STYLE}

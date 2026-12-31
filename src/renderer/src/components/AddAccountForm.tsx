@@ -155,7 +155,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
       if (scrollParent && scrollParent.scrollTop > 0) {
         scrollParent.scrollTop = 0
       }
-      el.scrollIntoView({ block: 'start' })
+      el.scrollIntoView?.({ block: 'start' })
       el.focus({ preventScroll: true })
     })
     return () => cancelAnimationFrame(raf)
@@ -198,11 +198,16 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         }
       } else {
         setOutlookStores([])
-        setOutlookError(res.error || 'Classic Outlook was not found on this computer.')
+        setOutlookError(
+          res.error ||
+            'Classic Outlook is not installed on this computer. The new Outlook app from Microsoft cannot be read this way; sign in with Microsoft instead.'
+        )
       }
-    } catch (err) {
+    } catch {
       setOutlookStores([])
-      setOutlookError(err instanceof Error ? err.message : 'Could not check Classic Outlook on this computer.')
+      setOutlookError(
+        'Could not connect to Classic Outlook on this computer. Make sure Classic Outlook is installed and open, or sign in with Microsoft instead.'
+      )
     } finally {
       setScanningOutlook(false)
     }
@@ -508,10 +513,15 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         showToast(`Connected ${store.email}`)
         onConnected?.({ accountId: res.accountId, email: store.email })
       } else {
-        setOutlookError(res.error || 'Could not connect this Outlook mailbox.')
+        setOutlookError(
+          res.error ||
+            'Could not connect this Classic Outlook mailbox. Make sure Classic Outlook is open, or sign in with Microsoft instead.'
+        )
       }
-    } catch (err) {
-      setOutlookError(err instanceof Error ? err.message : 'Could not connect this Outlook mailbox.')
+    } catch {
+      setOutlookError(
+        'Could not connect this Classic Outlook mailbox. Make sure Classic Outlook is open, or sign in with Microsoft instead.'
+      )
     } finally {
       setConnectingOutlookEmail(null)
     }
@@ -1156,8 +1166,22 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         ) : null}
 
         {outlookError && (
-          <div role="alert" className="rounded-lg border px-3 py-2 text-[12px]" style={ACCOUNT_ALERT_STYLE}>
-            {outlookError}
+          <div role="alert" className="space-y-2.5 rounded-lg border px-3 py-2.5 text-[12px]" style={ACCOUNT_ALERT_STYLE}>
+            <p className="leading-relaxed">{outlookError}</p>
+            <div>
+              <button
+                type="button"
+                onClick={() => {
+                  setOutlookError(null)
+                  draft.patch({ step: 'microsoft', source: null })
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
+                style={{ background: 'var(--accent-btn)' }}
+              >
+                <Mail size={13} />
+                Sign in with Microsoft instead
+              </button>
+            </div>
           </div>
         )}
       </div>

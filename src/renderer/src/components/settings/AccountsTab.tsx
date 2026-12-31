@@ -154,7 +154,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
       if (scrollParent && scrollParent.scrollTop > 0) {
         scrollParent.scrollTop = 0
       }
-      el.scrollIntoView({ block: 'start' })
+      el.scrollIntoView?.({ block: 'start' })
     })
   }
 
@@ -173,7 +173,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
         if (scrollParent && scrollParent.scrollTop > 0) {
           scrollParent.scrollTop = 0
         }
-        el.scrollIntoView({ block: 'start' })
+        el.scrollIntoView?.({ block: 'start' })
         el.querySelector<HTMLInputElement>('input[aria-label="Display name"]')?.focus({ preventScroll: true })
       })
       return
@@ -184,7 +184,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   useEffect(() => {
     if (!lastEditResult) return
     requestAnimationFrame(() => {
-      lastEditResultRef.current?.scrollIntoView({ block: 'start' })
+      lastEditResultRef.current?.scrollIntoView?.({ block: 'start' })
     })
   }, [lastEditResult])
 
