@@ -185,6 +185,7 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
   const idPrefix = useId()
   const formRef = useRef<HTMLFormElement>(null)
   const footerRef = useRef<HTMLDivElement>(null)
+  const nameInputRef = useRef<HTMLInputElement>(null)
   const [values, setValues] = useState<MailServerValues>(() => buildInitialValues(account))
   const [password, setPassword] = useState('')
   const [outlookFocusedMode, setOutlookFocusedMode] = useState<OutlookFocusedMode>(
@@ -199,6 +200,21 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
     setPassword('')
     setOutlookFocusedMode(account.outlookFocusedMode || 'all')
     setErrorResult(null)
+  }, [account.id])
+
+  // Open at the top of the edit form with keyboard focus inside it
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      const formEl = formRef.current
+      if (!formEl) return
+      const scrollParent = formEl.closest('.overflow-y-auto') as HTMLElement | null
+      if (scrollParent && scrollParent.scrollTop > 0) {
+        scrollParent.scrollTop = 0
+      }
+      formEl.scrollIntoView({ block: 'start' })
+      nameInputRef.current?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(raf)
   }, [account.id])
 
   const patchValues = (partial: Partial<MailServerValues>) => {
@@ -448,6 +464,7 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
             Display name
           </label>
           <input
+            ref={nameInputRef}
             id={nameId}
             type="text"
             required

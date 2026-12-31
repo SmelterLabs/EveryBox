@@ -76,6 +76,8 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
   const imapHostInputRef = useRef<HTMLInputElement>(null)
   const manualEmailInputRef = useRef<HTMLInputElement>(null)
   const oauthButtonRef = useRef<HTMLButtonElement>(null)
+  const connectionResultRef = useRef<HTMLDivElement>(null)
+  const skipNextStepFocusRef = useRef(false)
   const appliedSectionRef = useRef<string | null>(null)
 
   const hasOwnGoogleClient = Boolean(
@@ -120,6 +122,10 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
   useEffect(() => {
     if (prevStepRef.current === draft.step) return
     prevStepRef.current = draft.step
+    if (skipNextStepFocusRef.current) {
+      skipNextStepFocusRef.current = false
+      return
+    }
     requestAnimationFrame(() => {
       if (draft.step === 'email') {
         emailInputRef.current?.focus()
@@ -135,6 +141,49 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
       }
     })
   }, [draft.step, draft.imapHost, showEmailOnCredentialsStep])
+
+  // Scroll the post-connect check result into view and focus it so it is seen and announced
+  const connectionResultKey = draft.connectionResult
+    ? `${draft.connectionResult.accountId}|${draft.connectionResult.email}`
+    : null
+  useEffect(() => {
+    if (!connectionResultKey) return
+    const raf = requestAnimationFrame(() => {
+      const el = connectionResultRef.current
+      if (!el) return
+      const scrollParent = el.closest('.overflow-y-auto') as HTMLElement | null
+      if (scrollParent && scrollParent.scrollTop > 0) {
+        scrollParent.scrollTop = 0
+      }
+      el.scrollIntoView({ block: 'start' })
+      el.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [connectionResultKey])
+
+  // Clear duplicate-account notices if that account is removed while this form is open
+  useEffect(() => {
+    if (alreadyConnectedAccount && !accounts.some((a) => !a.isDemo && a.id === alreadyConnectedAccount.id)) {
+      setAlreadyConnectedAccount(null)
+    }
+    if (imapExistingAccount && !accounts.some((a) => !a.isDemo && a.id === imapExistingAccount.id)) {
+      setImapExistingAccount(null)
+      setImapError(null)
+    }
+  }, [accounts, alreadyConnectedAccount, imapExistingAccount])
+
+  const openExistingAccountSettings = (targetId: string) => {
+    if (draft.step !== 'email') {
+      skipNextStepFocusRef.current = true
+    }
+    setEmailError(null)
+    setAlreadyConnectedAccount(null)
+    setImapError(null)
+    setImapExistingAccount(null)
+    setOutlookError(null)
+    draft.reset()
+    onEditExistingAccount?.(targetId)
+  }
 
   // Scan Classic Outlook stores automatically when entering the Outlook step
   const scanOutlookStores = async () => {
@@ -575,10 +624,13 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
     const hasProblem = result.checks.some((c) => c.status === 'error' || c.status === 'warning')
     return (
       <div
+        ref={connectionResultRef}
         data-testid="account-connection-result"
         role="status"
         aria-live="polite"
-        className="space-y-3.5 text-left"
+        aria-atomic="true"
+        tabIndex={-1}
+        className="space-y-3.5 text-left outline-none"
       >
         <div>
           <h3 className="text-[15px] font-semibold" style={{ color: 'var(--text-primary)' }}>
@@ -605,11 +657,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           {hasProblem && result.accountId && onEditExistingAccount && (
             <button
               type="button"
-              onClick={() => {
-                const targetId = result.accountId
-                draft.clearConnectionResult()
-                onEditExistingAccount(targetId)
-              }}
+              onClick={() => openExistingAccountSettings(result.accountId)}
               className="rounded-xl px-4 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90"
               style={{ background: 'var(--accent-btn)' }}
             >
@@ -636,7 +684,10 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           ) : (
             <button
               type="button"
-              onClick={() => draft.clearConnectionResult()}
+              onClick={() => {
+                draft.clearConnectionResult()
+                requestAnimationFrame(() => emailInputRef.current?.focus())
+              }}
               className={
                 hasProblem
                   ? 'rounded-xl border px-4 py-2 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]'
@@ -654,11 +705,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           {!hasProblem && result.accountId && onEditExistingAccount && (
             <button
               type="button"
-              onClick={() => {
-                const targetId = result.accountId
-                draft.clearConnectionResult()
-                onEditExistingAccount(targetId)
-              }}
+              onClick={() => openExistingAccountSettings(result.accountId)}
               className="rounded-xl border px-3.5 py-2 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
               style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
             >
@@ -729,12 +776,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
               {onEditExistingAccount && (
                 <button
                   type="button"
-                  onClick={() => {
-                    const targetId = alreadyConnectedAccount.id
-                    setAlreadyConnectedAccount(null)
-                    draft.reset()
-                    onEditExistingAccount(targetId)
-                  }}
+                  onClick={() => openExistingAccountSettings(alreadyConnectedAccount.id)}
                   className="rounded-lg px-2.5 py-1 text-[11.5px] font-semibold text-white transition hover:opacity-90"
                   style={{ background: 'var(--accent-btn)' }}
                 >
@@ -1088,7 +1130,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
                       {onEditExistingAccount && (
                         <button
                           type="button"
-                          onClick={() => onEditExistingAccount(existingAcc.id)}
+                          onClick={() => openExistingAccountSettings(existingAcc.id)}
                           className="rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
                           style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
                         >
@@ -1286,13 +1328,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           {imapExistingAccount && onEditExistingAccount && (
             <button
               type="button"
-              onClick={() => {
-                const targetId = imapExistingAccount.id
-                setImapExistingAccount(null)
-                setImapError(null)
-                draft.reset()
-                onEditExistingAccount(targetId)
-              }}
+              onClick={() => openExistingAccountSettings(imapExistingAccount.id)}
               className="rounded-lg px-2.5 py-1 text-[11.5px] font-semibold text-white transition hover:opacity-90"
               style={{ background: 'var(--accent-btn)' }}
             >

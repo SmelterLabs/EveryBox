@@ -5,6 +5,7 @@ import { AddAccountForm } from '../AddAccountForm'
 import { ConfirmModal } from '../ConfirmModal'
 import { EditAccountForm, useAccountEditGuard, type AccountEditSession } from '../EditAccountForm'
 import { AccountCheckList } from '../MailServerFields'
+import { useAddAccountDraft } from '../../store/addAccountDraft'
 import {
   extractPlainTextFromHtml,
   isAccountSignatureEnabled,
@@ -80,8 +81,10 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
 
   const addAccountRef = useRef<HTMLDivElement>(null)
   const editAccountRef = useRef<HTMLDivElement>(null)
+  const lastEditResultRef = useRef<HTMLDivElement>(null)
   const selfSetupRef = useRef<HTMLDivElement>(null)
   const appliedInitialEditIdRef = useRef<string | null>(initialEditAccountId ?? null)
+  const prevAccountsRef = useRef<Account[]>(accounts)
 
   // Contact autocomplete deep harvest
   const [contactCount, setContactCount] = useState<number | null>(null)
@@ -96,11 +99,62 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   const selectedSigAccount = accounts.find((a) => a.id === sigAccountId) || accounts[0] || null
   const editingAccount = editingAccountId ? accounts.find((a) => a.id === editingAccountId && !a.isDemo) || null : null
 
+  const clearRemovedAccountUi = (removed: { id?: string; email?: string }) => {
+    const removedEmail = removed.email?.trim().toLowerCase()
+    const conn = useAddAccountDraft.getState().connectionResult
+    if (
+      conn &&
+      ((removed.id && conn.accountId === removed.id) ||
+        (removedEmail && conn.email.trim().toLowerCase() === removedEmail))
+    ) {
+      useAddAccountDraft.getState().clearConnectionResult()
+    }
+    setPendingContactPrompt((prev) => {
+      if (!prev) return prev
+      if (
+        (removed.id && prev.accountId === removed.id) ||
+        (removedEmail && prev.email.trim().toLowerCase() === removedEmail)
+      ) {
+        return null
+      }
+      return prev
+    })
+    setLastEditResult((prev) => {
+      if (!prev) return prev
+      if (removedEmail && prev.email.trim().toLowerCase() === removedEmail) {
+        return null
+      }
+      return prev
+    })
+    if (removed.id && editingAccountId === removed.id) {
+      setEditingAccountId(null)
+      onClearInitialEditAccountId?.()
+    }
+  }
+
+  useEffect(() => {
+    const prev = prevAccountsRef.current
+    prevAccountsRef.current = accounts
+    const currentIds = new Set(accounts.map((a) => a.id))
+    for (const oldAcc of prev) {
+      if (!oldAcc.isDemo && !currentIds.has(oldAcc.id)) {
+        clearRemovedAccountUi(oldAcc)
+      }
+    }
+  }, [accounts])
+
   const openEditorNow = (accountId: string) => {
     setLastEditResult(null)
+    useAddAccountDraft.getState().clearConnectionResult()
     setEditingAccountId(accountId)
     requestAnimationFrame(() => {
-      editAccountRef.current?.scrollIntoView({ block: 'start' })
+      const el = editAccountRef.current
+      if (!el) return
+      const scrollParent = el.closest('.overflow-y-auto') as HTMLElement | null
+      if (scrollParent && scrollParent.scrollTop > 0) {
+        scrollParent.scrollTop = 0
+      }
+      el.scrollIntoView({ block: 'start' })
     })
   }
 
@@ -111,13 +165,28 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
 
   const openAccountEditor = (accountId: string) => {
     if (editingAccountId === accountId) {
+      useAddAccountDraft.getState().clearConnectionResult()
       requestAnimationFrame(() => {
-        editAccountRef.current?.scrollIntoView({ block: 'start' })
+        const el = editAccountRef.current
+        if (!el) return
+        const scrollParent = el.closest('.overflow-y-auto') as HTMLElement | null
+        if (scrollParent && scrollParent.scrollTop > 0) {
+          scrollParent.scrollTop = 0
+        }
+        el.scrollIntoView({ block: 'start' })
+        el.querySelector<HTMLInputElement>('input[aria-label="Display name"]')?.focus({ preventScroll: true })
       })
       return
     }
     guardExit(() => openEditorNow(accountId))
   }
+
+  useEffect(() => {
+    if (!lastEditResult) return
+    requestAnimationFrame(() => {
+      lastEditResultRef.current?.scrollIntoView({ block: 'start' })
+    })
+  }, [lastEditResult])
 
   useEffect(() => {
     if (!initialEditAccountId) {
@@ -148,6 +217,9 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
         selfSetupRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
       })
       return
+    }
+    if (initialSection === 'add') {
+      useAddAccountDraft.getState().clearConnectionResult()
     }
     requestAnimationFrame(() => {
       addAccountRef.current?.scrollIntoView({ block: 'start' })
@@ -255,6 +327,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
       {/* Confirmation checks shown right after saving an account edit */}
       {!editingAccount && lastEditResult && (
         <div
+          ref={lastEditResultRef}
           data-testid="edit-account-saved-checks"
           role="status"
           aria-live="polite"
@@ -515,6 +588,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
                     onClick={async () => {
                       const res = await window.glassmail.deleteAccount(a.id)
                       if (!res.ok) return
+                      clearRemovedAccountUi(a)
                       await refreshAll()
                       showToast(`Removed ${a.email}`)
                     }}

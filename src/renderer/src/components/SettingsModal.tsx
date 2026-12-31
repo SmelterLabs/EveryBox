@@ -17,6 +17,7 @@ import {
   X
 } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
+import { useAddAccountDraft } from '../store/addAccountDraft'
 import type { AppSettings, LocalAIStatus, UpdateChannel } from '../../../shared/types'
 import { ConfirmModal } from './ConfirmModal'
 import { useAccountEditGuard } from './EditAccountForm'
@@ -104,6 +105,9 @@ const SettingsModalContent: React.FC = () => {
         return
       }
       editGuard.guardExit(() => {
+        if (tab === 'accounts') {
+          useAddAccountDraft.getState().clearConnectionResult()
+        }
         setPendingEditAccountId(null)
         setTab(nextTab)
         after?.()
@@ -219,7 +223,9 @@ const SettingsModalContent: React.FC = () => {
 
   useEffect(() => {
     requestAnimationFrame(() => {
-      dialogRef.current?.focus()
+      if (dialogRef.current && !dialogRef.current.contains(document.activeElement)) {
+        dialogRef.current.focus()
+      }
     })
     void window.glassmail.getMcpConfig().then(setMcpConfigJson)
   }, [])

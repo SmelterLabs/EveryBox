@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **Account edits are never lost when closing Settings:** While editing an account in **Settings › Accounts**, **Save changes** and **Cancel** stay pinned in view without scrolling (alongside any failed connection check and **Save anyway**), **Done** steps back to a secondary button, and leaving with unsaved changes — via **Done**, **X**, **Esc**, clicking outside, switching Settings pages, **Back**, **Cancel**, or opening another account's **Edit** — asks whether to **Save**, **Don't save**, or **Keep editing**.
 - **Calendar address typing no longer shifts buttons:** Typing a calendar address or feed keeps the local-calendar note in place so the **Connect** and **Save changes** buttons stay put.
+- **Settings › Accounts stays up to date after connecting, editing, and removing:** Connecting an account in Settings now scrolls the connection checks into view and announces them; removing an account clears its **Connected** card, **Edit** button, saved-edit checks, and contact-import offer right away; the **Connected** card is shown once so opening **Add an account** later starts at the email address question; and clicking **Open account settings** on an already-connected message clears the message and add form while opening that account's settings at its top with focus inside it.
+- **Switching themes stays on Appearance › Themes:** Choosing EveryBox, Outlook Classic, or Gmail in **Settings › Appearance › Themes** no longer jumps back to **Accounts**.
 
 ### Changed
 - **A failed connection names the server:** The message says which server name could not be found or did not answer, and what to check, instead of only "The server name could not be found".
