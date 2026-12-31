@@ -305,8 +305,9 @@ describe('Loading skeletons, visual hierarchy, semantic tokens, and onboarding',
   })
 
   it('shows ThreadReaderSkeleton when selectedThreadId is loading, groups utility buttons, and toggles scroll hairline', async () => {
+    const baseSettings = makeSettings()
     useAppStore.setState({
-      settings: makeSettings(),
+      settings: makeSettings({ ai: { ...baseSettings.ai, provider: 'ollama', ollamaModel: 'llama3.2' } }),
       accounts: TEST_ACCOUNTS,
       selectedThreadId: 't-1',
       selectedThread: null

@@ -553,6 +553,12 @@ describe('Composer single-pass buildComposed, lazy typing, drag, and closed bail
 
   it('defers extractPlainTextFromHtml during typing while preserving AI revise, dirty checks, and send payloads', async () => {
     const extractSpy = vi.spyOn(composerHtmlModule, 'extractPlainTextFromHtml')
+    const baseSettings = makeSettings()
+    useAppStore.setState({
+      settings: makeSettings({
+        ai: { ...baseSettings.ai, provider: 'ollama', ollamaModel: 'llama3.2' }
+      })
+    })
 
     await act(async () => {
       root.render(React.createElement(Composer))

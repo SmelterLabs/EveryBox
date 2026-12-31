@@ -53,6 +53,7 @@ import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './Cont
 import { showCursorPill } from './CursorFeedbackPill'
 import { AccountBadge } from './AccountIcon'
 import { ThreadListSkeleton } from './Skeletons'
+import { isAIUnconfigured } from '../../../shared/ai-config'
 import { getArrivingAccounts, MailArrivingBanner, MailArrivingEmptyState } from './MailArrivingNotice'
 import type { InboxCategory, ListDensity, ThreadSummary } from '../../../shared/types'
 
@@ -162,6 +163,7 @@ type VirtualListItem =
 export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   const {
     showDateGroups,
+    aiUnconfigured,
     accountRowStyle,
     listDensity,
     settingsOpen,
@@ -222,6 +224,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   } = useAppStore(
     useShallow((s) => ({
       showDateGroups: s.settings?.showDateGroups !== false,
+      aiUnconfigured: isAIUnconfigured(s.settings?.ai),
       // Read so that a change in Settings redraws the list's dates
       dateFormat: s.settings?.dateFormat,
       firstDaySetting: s.settings?.firstDayOfWeek,
@@ -963,19 +966,21 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
           : t.latestFrom
       const senderEmail = correspondent.email
       const senderLabel = correspondent.name || senderEmail
-      items.push(
-        { type: 'separator' },
-        {
-          label: 'Draft reply with AI',
-          icon: <Sparkles size={13} />,
-          onClick: () => void requestDraftReply(t.id)
-        },
-        {
-          label: 'Summarize with AI',
-          icon: <Sparkles size={13} />,
-          onClick: () => void requestSummarizeThread(t.id)
-        }
-      )
+      if (!aiUnconfigured) {
+        items.push(
+          { type: 'separator' },
+          {
+            label: 'Draft reply with AI',
+            icon: <Sparkles size={13} />,
+            onClick: () => void requestDraftReply(t.id)
+          },
+          {
+            label: 'Summarize with AI',
+            icon: <Sparkles size={13} />,
+            onClick: () => void requestSummarizeThread(t.id)
+          }
+        )
+      }
       if (senderEmail) {
         const settings = useAppStore.getState().settings
         const lowerSender = senderEmail.toLowerCase()
@@ -2344,7 +2349,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                               }}
                             />
                           </button>
-                          {!isBulkHover && (
+                          {!isBulkHover && !aiUnconfigured && (
                             <button
                               type="button"
                               onClick={(e) => {

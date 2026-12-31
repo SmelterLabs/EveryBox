@@ -6,7 +6,7 @@ import { EmailHtmlBody } from './EmailHtmlBody'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import { deleteActionFor } from '../utils/gmailDelete'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from './AIDraftCard'
-import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
+import { AISetupCard, isAIUnconfigured } from './AISetupCard'
 import { TriageSkeleton } from './Skeletons'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import { formatSnoozeLabel, getTomorrowMorningTime } from '../utils/snoozeTime'
@@ -113,7 +113,7 @@ export const TriageView: React.FC = () => {
   const [showAiSetupCard, setShowAiSetupCard] = useState(false)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
 
-  const aiUnconfigured = isRendererAIUnconfigured(settings?.ai)
+  const aiUnconfigured = isAIUnconfigured(settings?.ai)
 
   const clampedIndex = threads.length > 0 ? Math.min(index, threads.length - 1) : 0
 
@@ -364,7 +364,7 @@ export const TriageView: React.FC = () => {
               <span className="inline-flex items-center gap-1" style={{ color: 'var(--accent-text)' }}>
                 <Sparkles size={12} /> {detail.accountEmail}
               </span>
-              {!(loadingDraft || activePreDraft) && (
+              {!aiUnconfigured && !(loadingDraft || activePreDraft) && (
                 <button
                   type="button"
                   onClick={() => void generateAIDraft()}

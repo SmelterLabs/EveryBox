@@ -43,6 +43,7 @@ import {
   HELD_IMAGE_SELECTOR,
   holdWebImages,
   isAccountSignatureEnabled,
+  isComposerBodyEmpty,
   loadHeldImages,
   plainTextToRichHtml,
   releaseWebImages,
@@ -51,6 +52,8 @@ import {
   splitDraftHtml
 } from '../utils/composerHtml'
 import { AccountBadge } from './AccountIcon'
+import { ConfirmModal, type ConfirmDialogState } from './ConfirmModal'
+import { isAIUnconfigured } from '../../../shared/ai-config'
 import {
   clearConfirmedAutosaveQuote,
   saveComposerAutosaveOptimized
@@ -572,6 +575,9 @@ const ComposerDialog: React.FC<{
     settings,
     saveSettings,
     openComposer,
+    openSettings,
+    settingsOpen,
+    confirmDialogOpen,
     minimizeComposer,
     restoreComposer,
     closeComposer,
@@ -586,6 +592,9 @@ const ComposerDialog: React.FC<{
       settings: s.settings,
       saveSettings: s.saveSettings,
       openComposer: s.openComposer,
+      openSettings: s.openSettings,
+      settingsOpen: s.settingsOpen,
+      confirmDialogOpen: Boolean(s.confirmDialog),
       minimizeComposer: s.minimizeComposer,
       restoreComposer: s.restoreComposer,
       closeComposer: s.closeComposer,
@@ -594,6 +603,8 @@ const ComposerDialog: React.FC<{
       queueSendWithUndo: s.queueSendWithUndo
     }))
   )
+
+  const aiUnconfigured = isAIUnconfigured(settings?.ai)
 
   const [accountId, setAccountId] = useState(composer.accountId)
   const [toChips, setToChips] = useState<string[]>([])
@@ -664,6 +675,7 @@ const ComposerDialog: React.FC<{
   const [aiPrompt, setAiPrompt] = useState('')
   const [aiLoading, setAiLoading] = useState(false)
   const [aiProviderLabel, setAiProviderLabel] = useState<string | null>(null)
+  const [sendConfirm, setSendConfirm] = useState<ConfirmDialogState | null>(null)
 
   // Quoted original message preview (for replies & reopened drafts) and per-message signature toggle
   const [showQuotedPreview, setShowQuotedPreview] = useState(true)
@@ -865,6 +877,7 @@ const ComposerDialog: React.FC<{
       setAttachments(finalAttachments)
       setAiPrompt('')
       setAiProviderLabel(null)
+      setSendConfirm(null)
       setShowAccountMenu(false)
       setShowSnippets(false)
       setShowSchedule(false)
@@ -1392,17 +1405,27 @@ const ComposerDialog: React.FC<{
     }
   }
 
-  const initiateSend = (scheduleAt?: number) => {
-    if (scheduleAt) {
-      setShowSchedule(false)
-      void executeScheduledSend(scheduleAt)
-      return
-    }
-    const recipients = mergeRecipients(toChips, toInput)
-    const ccList = mergeRecipients(ccChips, ccInput)
-    const bccList = mergeRecipients(bccChips, bccInput)
-    if (!validateRecipientsBeforeSend(recipients, ccList, bccList)) return
+  const moveAiTextIntoMessage = () => {
+    const moved = aiPrompt.trim()
+    if (!moved) return
+    setEditorHtml(plainTextToRichHtml(moved, { webImages: false }))
+    setAiPrompt('')
+    requestAnimationFrame(() => {
+      const el = editorRef.current
+      if (!el) return
+      el.focus()
+      const sel = window.getSelection()
+      if (sel) {
+        const range = document.createRange()
+        range.selectNodeContents(el)
+        range.collapse(false)
+        sel.removeAllRanges()
+        sel.addRange(range)
+      }
+    })
+  }
 
+  const dispatchImmediateSend = (recipients: string[], ccList: string[], bccList: string[]) => {
     clearPendingAutosaveTimer()
     const composed = buildComposed()
     const payload = {
@@ -1425,6 +1448,60 @@ const ComposerDialog: React.FC<{
     queueSendWithUndo(payload, draftRestore, secs, autosaveKey)
   }
 
+  const initiateSend = (scheduleAt?: number) => {
+    if (scheduleAt) {
+      setShowSchedule(false)
+    }
+    const recipients = mergeRecipients(toChips, toInput)
+    const ccList = mergeRecipients(ccChips, ccInput)
+    const bccList = mergeRecipients(bccChips, bccInput)
+    if (!validateRecipientsBeforeSend(recipients, ccList, bccList)) return
+
+    const proceed = () => {
+      if (scheduleAt) {
+        void executeScheduledSend(scheduleAt)
+      } else {
+        dispatchImmediateSend(recipients, ccList, bccList)
+      }
+    }
+
+    const bodyEmpty = isComposerBodyEmpty(readBodyHtml(), readBodyText())
+    const pendingAiText = !aiUnconfigured ? aiPrompt.trim() : ''
+
+    if (pendingAiText && bodyEmpty) {
+      const preview = pendingAiText.length > 180 ? `${pendingAiText.slice(0, 179)}…` : pendingAiText
+      setSendConfirm({
+        title: 'Your message is empty. Did you mean to write this in the message?',
+        description: `This text is in the AI drafting box, so it will not be sent:\n\n"${preview}"`,
+        confirmLabel: 'Move it into the message',
+        secondaryConfirmLabel: 'Send without text',
+        cancelLabel: 'Cancel',
+        onConfirm: () => {
+          moveAiTextIntoMessage()
+        },
+        onSecondaryConfirm: proceed
+      })
+      return
+    }
+
+    const isForward = composer.mode === 'forward'
+    const hasAttachments = attachments.length > 0
+    if (bodyEmpty && !isForward && !hasAttachments) {
+      setSendConfirm({
+        title: 'Send this message without any text?',
+        description: scheduleAt
+          ? 'You have not written anything in the message yet. It will be scheduled to send blank.'
+          : 'You have not written anything in the message yet.',
+        confirmLabel: scheduleAt ? 'Schedule without text' : 'Send without text',
+        cancelLabel: 'Cancel',
+        onConfirm: proceed
+      })
+      return
+    }
+
+    proceed()
+  }
+
   const sendShortcut = getEffectiveShortcut('send', settings?.shortcuts)
 
   // Always invoke the latest render's handlers from keydown so toggles like
@@ -1433,7 +1510,7 @@ const ComposerDialog: React.FC<{
   keyHandlersRef.current = { initiateSend, handleSafeClose }
 
   useEffect(() => {
-    if (isMinimized) return
+    if (isMinimized || sendConfirm || settingsOpen || confirmDialogOpen) return
     const onKey = (e: KeyboardEvent) => {
       if (matchesCombo(e, COMPOSER_SNIPPET_SHORTCUT)) {
         e.preventDefault()
@@ -1484,6 +1561,9 @@ const ComposerDialog: React.FC<{
     return () => window.removeEventListener('keydown', onKey)
   }, [
     isMinimized,
+    sendConfirm,
+    settingsOpen,
+    confirmDialogOpen,
     sendShortcut,
     showAccountMenu,
     showSnippets,
@@ -2055,7 +2135,7 @@ const ComposerDialog: React.FC<{
 
           <div className="flex items-center gap-1">
             {/* Autopilot VIP rule toggle moved cleanly out of the AI revise bar */}
-            {settings && targetEmail && isValidEmailAddress(targetEmail) && (
+            {!aiUnconfigured && settings && targetEmail && isValidEmailAddress(targetEmail) && (
               <button
                 type="button"
                 onClick={async () => {
@@ -2104,6 +2184,18 @@ const ComposerDialog: React.FC<{
               >
                 <Sparkles size={10} fill={isAlwaysAutoDraft ? 'currentColor' : 'none'} />
                 <span>{isAlwaysAutoDraft ? 'Auto-draft on' : 'Auto-draft'}</span>
+              </button>
+            )}
+            {aiUnconfigured && (
+              <button
+                type="button"
+                data-testid="composer-ai-settings-link"
+                onClick={() => openSettings('ai')}
+                className="mr-1 shrink-0 rounded-lg px-2 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                style={{ color: 'var(--text-muted)' }}
+                title="Open Settings › AI Providers to turn on AI writing help"
+              >
+                Set up AI
               </button>
             )}
             <button
@@ -2219,7 +2311,8 @@ const ComposerDialog: React.FC<{
           </div>
         </div>
 
-        {/* Compact Single-Row AI Assist Bar (Option B) */}
+        {/* Compact Single-Row AI Assist Bar (Option B) — shown only when AI is set up */}
+        {!aiUnconfigured && (
         <div
           className="shrink-0 border-b px-5 py-2"
           style={{
@@ -2285,6 +2378,7 @@ const ComposerDialog: React.FC<{
             )}
           </form>
         </div>
+        )}
 
         {/* True Rich-Text Writing Canvas + Quoted Thread */}
         <div
@@ -3010,6 +3104,7 @@ const ComposerDialog: React.FC<{
           </div>
         </div>
       )}
+      <ConfirmModal dialog={sendConfirm} onClose={() => setSendConfirm(null)} />
     </>
   )
 }

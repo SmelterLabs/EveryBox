@@ -14,7 +14,7 @@ import { TodayBriefSkeleton, TodayWaitingSkeleton } from './Skeletons'
 import {
   AgentCliStatusBanner,
   isAgentCliWithoutBackground,
-  isRendererAIUnconfigured
+  isAIUnconfigured
 } from './AISetupCard'
 import type { WaitingOnYouItem } from '../../../shared/types'
 import { meetingLinkHost, mergeDuplicateEvents, type RichCalendarEvent } from './calendar/eventUtils'
@@ -86,8 +86,9 @@ export const TodayBrief: React.FC = React.memo(function TodayBrief() {
     .toLocaleDateString(calendarLocale(), { weekday: 'long', day: 'numeric', month: 'long' })
     .toUpperCase()
 
+  const aiUnconfigured = isAIUnconfigured(settings?.ai)
   const canRunWaitingAI =
-    !isRendererAIUnconfigured(settings?.ai) && !isAgentCliWithoutBackground(settings?.ai)
+    !aiUnconfigured && !isAgentCliWithoutBackground(settings?.ai)
 
   const activeAccountIdsKey = activeAccountIds.join(',')
   const excludedSendersCount = settings?.autopilot?.preDraftExcludedSenders?.length ?? 0
@@ -462,11 +463,15 @@ export const TodayBrief: React.FC = React.memo(function TodayBrief() {
                             ]
                           : []),
                         { type: 'separator' as const },
-                        {
-                          label: 'Draft reply with AI',
-                          icon: <Sparkles size={13} />,
-                          onClick: () => void requestDraftReply(t.id)
-                        },
+                        ...(!aiUnconfigured
+                          ? [
+                              {
+                                label: 'Draft reply with AI',
+                                icon: <Sparkles size={13} />,
+                                onClick: () => void requestDraftReply(t.id)
+                              }
+                            ]
+                          : []),
                         {
                           label: 'Mark as read',
                           icon: <MailOpen size={13} />,

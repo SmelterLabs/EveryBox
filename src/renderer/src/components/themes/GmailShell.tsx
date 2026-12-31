@@ -58,7 +58,8 @@ import { DemoModeBanner } from '../DemoModeBanner'
 import { getArrivingAccounts, MailArrivingBanner, MailArrivingEmptyState } from '../MailArrivingNotice'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
 import { SearchBarInput } from '../SearchBarInput'
-import { AISetupCard, isRendererAIUnconfigured } from '../AISetupCard'
+import { AISetupCard, isAIUnconfigured } from '../AISetupCard'
+import { isComposerBodyEmpty } from '../../utils/composerHtml'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from '../AIDraftCard'
 import { AccountBadge } from '../AccountIcon'
 import { buildReplyComposerState, messageToAnswer } from '../../utils/replyHelper'
@@ -405,6 +406,7 @@ export const GmailShell: React.FC<{
     pendingDraftThreadId,
     clearPendingDraft,
     dismissPreDraft,
+    openConfirm,
     queueSendWithUndo
   } = useAppStore(
     useShallow((s) => ({
@@ -464,9 +466,12 @@ export const GmailShell: React.FC<{
       pendingDraftThreadId: s.pendingDraftThreadId,
       clearPendingDraft: s.clearPendingDraft,
       dismissPreDraft: s.dismissPreDraft,
+      openConfirm: s.openConfirm,
       queueSendWithUndo: s.queueSendWithUndo
     }))
   )
+
+  const aiUnconfigured = isAIUnconfigured(settings?.ai)
 
   const deleteActionOf = (ids: string[], row?: (typeof threads)[number]) =>
     deleteActionFor(row && ids.length === 1 ? [row] : threads.filter((x) => ids.includes(x.id)), accounts, activeMailbox)
@@ -566,7 +571,7 @@ export const GmailShell: React.FC<{
     if (!selectedThread) return
     setDraftError(null)
     setDraftStreamRequestId(null)
-    if (isRendererAIUnconfigured(settings?.ai)) {
+    if (aiUnconfigured) {
       setDraftUnconfigured(true)
       return
     }
@@ -658,24 +663,38 @@ export const GmailShell: React.FC<{
       return
     }
     const draftRestore = buildDraftComposerState(detail, msg)
-    queueSendWithUndo(
-      {
-        accountId: detail.accountId,
-        to,
-        cc: msg.cc.map((p) => p.email.trim()).filter((e) => e.includes('@')),
-        bcc: msg.bcc.map((p) => p.email.trim()).filter((e) => e.includes('@')),
-        subject: msg.subject || detail.subject || '(No subject)',
-        bodyHtml: msg.bodyHtml || plainTextToSafeHtml(msg.bodyText || ''),
-        bodyText: msg.bodyText || '',
-        threadId: detail.messages.length > 1 ? detail.id : undefined,
-        replyToMessageId: draftRestore.replyToMessageId,
-        draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
-        draftRemoteId: msg.remoteId,
-        attachments: draftRestore.attachments
-      },
-      draftRestore,
-      settings?.undoSendSeconds ?? 5
-    )
+    const payload = {
+      accountId: detail.accountId,
+      to,
+      cc: msg.cc.map((p) => p.email.trim()).filter((e) => e.includes('@')),
+      bcc: msg.bcc.map((p) => p.email.trim()).filter((e) => e.includes('@')),
+      subject: msg.subject || detail.subject || '(No subject)',
+      bodyHtml: msg.bodyHtml || plainTextToSafeHtml(msg.bodyText || ''),
+      bodyText: msg.bodyText || '',
+      threadId: detail.messages.length > 1 ? detail.id : undefined,
+      replyToMessageId: draftRestore.replyToMessageId,
+      draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
+      draftRemoteId: msg.remoteId,
+      attachments: draftRestore.attachments
+    }
+    const isForwardDraft = /^\s*fwd:/i.test(payload.subject)
+    if (
+      isComposerBodyEmpty(msg.bodyHtml, msg.bodyText) &&
+      !isForwardDraft &&
+      draftRestore.attachments.length === 0
+    ) {
+      openConfirm({
+        title: 'Send this message without any text?',
+        description: 'You have not written anything in the message yet.',
+        confirmLabel: 'Send without text',
+        cancelLabel: 'Cancel',
+        onConfirm: () => {
+          queueSendWithUndo(payload, draftRestore, settings?.undoSendSeconds ?? 5)
+        }
+      })
+      return
+    }
+    queueSendWithUndo(payload, draftRestore, settings?.undoSendSeconds ?? 5)
   }
 
   const startSplitResize = (e: React.MouseEvent) => {
@@ -1220,24 +1239,28 @@ export const GmailShell: React.FC<{
                     : `Expand all (${selectedThread.messages.length})`}
                 </button>
               )}
-              <button
-                onClick={() => void generateAIDraft()}
-                disabled={loadingDraft}
-                className="ml-auto inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
-                style={{ borderColor: g.border, color: g.blue }}
-              >
-                <Sparkles size={13} />
-                {loadingDraft ? 'Drafting…' : 'AI Draft'}
-              </button>
-              <button
-                onClick={() => void handleSummarize()}
-                disabled={loadingSummary}
-                className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
-                style={{ borderColor: g.border, color: g.blue }}
-              >
-                <Sparkles size={13} />
-                {loadingSummary ? 'Summarizing…' : 'Summarize'}
-              </button>
+              {!aiUnconfigured && (
+                <>
+                  <button
+                    onClick={() => void generateAIDraft()}
+                    disabled={loadingDraft}
+                    className="ml-auto inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: g.border, color: g.blue }}
+                  >
+                    <Sparkles size={13} />
+                    {loadingDraft ? 'Drafting…' : 'AI Draft'}
+                  </button>
+                  <button
+                    onClick={() => void handleSummarize()}
+                    disabled={loadingSummary}
+                    className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: g.border, color: g.blue }}
+                  >
+                    <Sparkles size={13} />
+                    {loadingSummary ? 'Summarizing…' : 'Summarize'}
+                  </button>
+                </>
+              )}
             </div>
 
             {draftUnconfigured ? (
