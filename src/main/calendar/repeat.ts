@@ -5,6 +5,12 @@ export interface Repeat {
   timeZone: string
 }
 
+/** Whether a calendar file describes a meeting with more than one date. Time zones have repeat rules of their own. */
+export function isSeries(ics: string | undefined): boolean {
+  const [, meeting = ''] = (ics || '').split(/^(?:BEGIN|END):VEVENT/im, 2)
+  return /^R(RULE|DATE)\b/im.test(meeting)
+}
+
 const LOCAL_ZONE = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
 /** How often a new event repeats, and on whose clock: 9 AM stays 9 AM when daylight saving time changes. */

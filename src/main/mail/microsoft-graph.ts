@@ -676,6 +676,7 @@ export async function runMicrosoftSignIn(
   const me = (await res.json()) as { displayName?: string; mail?: string; userPrincipalName?: string }
   const email = (me.mail || me.userPrincipalName || '').trim().toLowerCase()
   if (!email.includes('@')) throw new Error('Microsoft did not say which address this account has.')
+  if (cancel?.aborted) throw new Error('Microsoft sign-in was cancelled.')
   return {
     email,
     name: me.displayName?.trim() || email.split('@')[0],

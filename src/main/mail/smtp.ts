@@ -44,7 +44,13 @@ export async function createSmtpTransport(server: SmtpServer, pass: string, logg
       options: { host?: string; port?: number | string },
       callback: (err: Error | null, socket?: { connection: ReturnType<typeof connect> }) => void
     ) => {
-      const socket = connect({ host: options.host!, port: Number(options.port) })
+      let socket: ReturnType<typeof connect>
+      try {
+        socket = connect({ host: options.host!, port: Number(options.port) })
+      } catch (err) {
+        // Thrown, not reported, for a port that cannot exist
+        return callback(err as Error)
+      }
       const fail = (err: Error): void => {
         socket.destroy()
         callback(err)
@@ -53,6 +59,7 @@ export async function createSmtpTransport(server: SmtpServer, pass: string, logg
       socket.once('error', fail)
       socket.once('connect', () => {
         socket.setTimeout(0)
+        socket.removeAllListeners('timeout')
         socket.removeListener('error', fail)
         callback(null, { connection: socket })
       })

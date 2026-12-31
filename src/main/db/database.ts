@@ -5866,7 +5866,7 @@ export class GlassmailDB {
     if (parsed.from) {
       const pats = this.personPatterns(parsed.from, visiblePeopleFor(parsed.from))
       if (hiddenFolders) {
-        const cols = ['m.from_json', 'm.to_json']
+        const cols = ['m.from_json']
         where.push(`EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND ${anyLike(cols, pats)} AND ${visibleMessage})`)
         params.push(...likeParams(cols, pats))
       } else {

@@ -378,6 +378,10 @@ export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar
     setBusySyncAccountIds((prev) => ({ ...prev, [acc.id]: 'reconnect' }))
     try {
       const isMicrosoft = acc.provider === 'microsoft'
+      showToast('Finish signing in in your browser.', () => window.glassmail.cancelSignIn(), 600_000, {
+        actionLabel: 'Cancel',
+        selfToast: true
+      })
       const res = isMicrosoft ? await window.glassmail.connectMicrosoft(acc.email) : await window.glassmail.connectGmail()
       if (res.ok && isMicrosoft && res.accountId !== acc.id) {
         await refreshAll()

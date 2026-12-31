@@ -1274,11 +1274,23 @@ interface PendingUndoSendJob {
 }
 const pendingUndoSends = new Map<number, PendingUndoSendJob>()
 let nextUndoSendJobId = 1
-// Autosaves of messages now being sent, with the number of sends under way for each
+// Autosaves of messages now being sent or put in Drafts, with the number under way for each
 const autosavesBeingSent = new Map<string, number>()
 
-/** True while a message with this autosave is going out: its text is no longer unfinished work to restore. */
+/** True while a message with this autosave is going out or into Drafts: its text is no longer unfinished work to restore. */
 export const isAutosaveBeingSent = (autosaveKey: string): boolean => autosavesBeingSent.has(autosaveKey)
+
+/** Marks an autosave as belonging to a message on its way; call the result when it has arrived. */
+export function holdAutosave(autosaveKey: string | undefined): () => void {
+  if (!autosaveKey) return () => undefined
+  autosavesBeingSent.set(autosaveKey, (autosavesBeingSent.get(autosaveKey) ?? 0) + 1)
+  return () => {
+    const left = (autosavesBeingSent.get(autosaveKey) ?? 1) - 1
+    if (left > 0) autosavesBeingSent.set(autosaveKey, left)
+    else autosavesBeingSent.delete(autosaveKey)
+  }
+}
+
 let beforeUnloadUndoSendHooked = false
 
 const LEGACY_COMPOSER_DRAFT_PREFIX = 'everybox:composerDraft:'
@@ -4057,13 +4069,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const ms = Math.max(0, delaySeconds) * 1000
     const jobId = nextUndoSendJobId++
     const queuedAt = Date.now()
-    if (autosaveKey) autosavesBeingSent.set(autosaveKey, (autosavesBeingSent.get(autosaveKey) ?? 0) + 1)
-    const releaseAutosave = (): void => {
-      if (!autosaveKey) return
-      const left = (autosavesBeingSent.get(autosaveKey) ?? 1) - 1
-      if (left > 0) autosavesBeingSent.set(autosaveKey, left)
-      else autosavesBeingSent.delete(autosaveKey)
-    }
+    const releaseAutosave = holdAutosave(autosaveKey)
 
     if (!beforeUnloadUndoSendHooked && typeof window !== 'undefined') {
       beforeUnloadUndoSendHooked = true
@@ -4126,17 +4132,26 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (hasActiveDirtyComposer) {
           const saved = await window.glassmail.saveDraft(payload).catch(() => ({ ok: false as const, draftThreadId: undefined }))
           await get().refreshAll()
-          const failedMsg = res.maybeSent
-            ? `${res.error} A copy is in Drafts.`
-            : res.error
-              ? `Your message was not sent and is in Drafts. ${res.error}`
-              : 'Your message was not sent and is in Drafts.'
+          const outcome = res.maybeSent ? res.error : `Your message was not sent${saved.ok ? ' and is in Drafts' : ''}.`
+          const detail = res.maybeSent ? (saved.ok ? 'A copy is in Drafts.' : '') : res.error || ''
+          if (!saved.ok) {
+            // Nothing else holds the text now, so it stays within reach until it is opened
+            get().showToast(
+              `${outcome} ${detail}`.trim(),
+              async () => {
+                get().openComposer(draftRestore)
+              },
+              600_000,
+              { actionLabel: 'Open message', selfToast: true }
+            )
+            return
+          }
           get().showToast(
-            failedMsg,
+            `${outcome} ${detail}`.trim(),
             async () => {
               get().setActiveView('mail')
               await get().setActiveMailbox('drafts')
-              if (saved.ok && saved.draftThreadId) {
+              if (saved.draftThreadId) {
                 await get().selectThread(saved.draftThreadId)
               }
             },

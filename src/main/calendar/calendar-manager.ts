@@ -1,8 +1,9 @@
-import { repeatOf } from './repeat'
+import { isSeries } from './repeat'
 import { regionLocale } from '../../shared/region'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type {
+  Account,
   CalendarEvent,
   CalendarInvite,
   CalendarRsvpResult,
@@ -43,7 +44,8 @@ import {
   respondCalDavEvent,
   sendItipReplyEmail,
   syncImapAccountCalendars,
-  updateCalDavEvent
+  updateCalDavEvent,
+  updateCalDavMeeting
 } from './caldav-sync'
 import { createGraphClient } from '../mail/microsoft-graph'
 import {
@@ -337,8 +339,8 @@ export class CalendarManager {
     invite?: CalendarInvite
   ): Promise<{ ok: boolean; id?: string; error?: string }> {
     const res = await this.storeNewEvent(payload, invite)
-    // The provider keeps a repeated event as one entry; its dates come with the next sync, so that is now
-    if (res.ok && repeatOf(payload)) await this.syncAllCalendars()
+    // Without an id the event is only at the provider, as a series is: a sync brings its dates
+    if (res.ok && !res.id) await this.syncWhenFree()
     return res
   }
 
@@ -369,7 +371,9 @@ export class CalendarManager {
         meetingUrl,
         organizer: invite?.organizerEmail
           ? { name: invite.organizerName, email: invite.organizerEmail }
-          : { name: account.name || undefined, email: account.email },
+          : invite
+            ? undefined
+            : { name: account.name || undefined, email: account.email },
         startAt: payload.startAt,
         endAt: payload.endAt,
         allDay: payload.allDay,
@@ -403,7 +407,12 @@ export class CalendarManager {
 
   // A received invite is added to this user's calendar only: the event is built from the stored invite
   // and carries no guests, so nobody on the sender's list is invited from this user's account.
-  async addInvite(threadId: string, messageId: string): Promise<{ ok: boolean; id?: string; error?: string }> {
+  // `answered`: the person said yes, so the meeting's id is kept to match later changes, whoever passed it on.
+  async addInvite(
+    threadId: string,
+    messageId: string,
+    answered = false
+  ): Promise<{ ok: boolean; id?: string; error?: string }> {
     const message = this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
     const invite = message?.calendarInvite
     if (!message || !invite) return { ok: false, error: 'Invite not found.' }
@@ -421,12 +430,57 @@ export class CalendarManager {
         endAt: Date.parse(invite.endIso),
         allDay: Boolean(invite.allDay)
       },
-      fromOrganizer ? invite : undefined
+      fromOrganizer ? invite : answered ? { ...invite, organizerEmail: undefined, organizerName: undefined } : undefined
     )
     if (res.ok && res.id) {
       this.db.updateMessageInviteStatus(message.id, invite.status, res.id)
     }
     return res
+  }
+
+  /** Whether the organizer's newer invitation gives a single meeting another time than the calendar has. */
+  private hasNewTime(invite: CalendarInvite, event: CalendarEvent, message: Message): boolean {
+    if (/^RECURRENCE-ID/im.test(invite.rawIcs || '') || isSeries(invite.rawIcs)) return false
+    const sender = { email: invite.senderRefused ? undefined : message.from.email, folderRole: message.folderRole }
+    const apart = Math.abs(Date.parse(invite.startIso) - event.startAt) + Math.abs(Date.parse(invite.endIso) - event.endAt)
+    return isFromOrganizer(sender, event) && apart > 60_000
+  }
+
+  private async answerOrganizer(
+    account: Account,
+    invite: CalendarInvite,
+    senderEmail: string,
+    response: CalendarRsvpStatus
+  ): Promise<{ ok: boolean; error?: string }> {
+    const organizerEmail = (invite.organizerEmail || senderEmail || '').trim()
+    if (!organizerEmail) return { ok: false, error: 'Organizer email address is missing.' }
+    const parsedStart = Date.parse(invite.startIso)
+    const parsedEnd = Date.parse(invite.endIso)
+    const startAt = Number.isFinite(parsedStart) ? parsedStart : Date.now()
+    const icsContent = buildItipReplyIcs({
+      uid: invite.uid,
+      summary: invite.summary,
+      startAt,
+      endAt: Number.isFinite(parsedEnd) && parsedEnd > startAt ? parsedEnd : startAt + 3600_000,
+      allDay: Boolean(invite.allDay),
+      organizerEmail,
+      organizerName: invite.organizerName,
+      attendeeEmail: account.email,
+      attendeeName: account.name || undefined,
+      response
+    })
+    return sendItipReplyEmail(account, this.secrets, {
+      toEmail: organizerEmail,
+      summary: invite.summary,
+      response,
+      icsContent
+    })
+  }
+
+  // A sync that is already running may have read the calendar before the change
+  private async syncWhenFree(): Promise<void> {
+    for (let i = 0; this.syncing && i < 150; i++) await new Promise((resolve) => setTimeout(resolve, 200))
+    await this.syncAllCalendars()
   }
 
   private toInviteRsvpStatus(response: CalendarRsvpStatus): CalendarInvite['status'] {
@@ -658,9 +712,24 @@ export class CalendarManager {
     }
 
     if (invite.calendarEventId) {
+      const event = this.db.getCalendarEventById(invite.calendarEventId)
+      const isImap = account.provider === 'imap' && !account.isDemo
+      // The organizer moved the meeting: the copy on the calendar takes the new time along with the answer
+      if (isImap && event?.source === 'caldav' && response !== 'declined' && this.hasNewTime(invite, event, message)) {
+        const moved = await updateCalDavMeeting(account, this.secrets, event, invite, this.db).catch(
+          (err: Error): { ok: boolean; error?: string } => ({ ok: false, error: err.message })
+        )
+        if (!moved.ok) return { ok: false, error: moved.error }
+      }
       const res = await this.respondToEvent(invite.calendarEventId, response)
       if (res.ok) {
         this.db.updateMessageInviteStatus(message.id, inviteStatus, res.eventId)
+        // An invitation someone else passed on is stored without an organizer, so the answer above told nobody
+        const stored = isImap && event && !event.organizer?.email ? this.db.getStoredInvite(message.id) : null
+        if (stored) {
+          const sent = await this.answerOrganizer(account, stored, message.from.email, response)
+          if (!sent.ok) return { ok: false, error: sent.error }
+        }
       }
       return res
     }
@@ -710,41 +779,20 @@ export class CalendarManager {
       }
 
       if (account.provider === 'imap') {
-        const organizerEmail = (invite.organizerEmail || message.from.email || '').trim()
-        if (!organizerEmail) {
-          return { ok: false, error: 'Organizer email address is missing.' }
-        }
-        const startAt = Date.parse(invite.startIso)
-        const parsedEnd = Date.parse(invite.endIso)
-        const safeStart = Number.isFinite(startAt) ? startAt : Date.now()
-        const safeEnd = Number.isFinite(parsedEnd) && parsedEnd > safeStart ? parsedEnd : safeStart + 3600_000
-
-        const icsContent = buildItipReplyIcs({
-          uid: invite.uid,
-          summary: invite.summary,
-          startAt: safeStart,
-          endAt: safeEnd,
-          allDay: Boolean(invite.allDay),
-          organizerEmail,
-          organizerName: invite.organizerName,
-          attendeeEmail: account.email,
-          attendeeName: account.name || undefined,
-          response
-        })
-        const sendRes = await sendItipReplyEmail(account, this.secrets, {
-          toEmail: organizerEmail,
-          summary: invite.summary,
-          response,
-          icsContent
-        })
+        const sendRes = await this.answerOrganizer(account, invite, message.from.email, response)
         if (!sendRes.ok) {
           return { ok: false, error: sendRes.error || 'Failed to send RSVP reply.' }
         }
         this.db.updateMessageInviteStatus(message.id, inviteStatus)
         if (response === 'declined') return { ok: true }
         // Nothing else puts the meeting on this calendar: the answer only went to the organizer
-        const added = await this.addInvite(threadId, messageId)
-        return { ok: true, eventId: added.id, calendarError: added.ok ? undefined : added.error }
+        const added = await this.addInvite(threadId, messageId, true)
+        const calendarError = !added.ok
+          ? `It is not on your calendar: ${added.error}`
+          : !account.caldavUrl && isSeries(invite.rawIcs)
+            ? 'Only its first date is on your calendar, because a calendar kept on this computer cannot repeat events.'
+            : undefined
+        return { ok: true, eventId: added.id, calendarError }
       }
 
       return { ok: false, error: 'RSVP is not supported for this account type.' }

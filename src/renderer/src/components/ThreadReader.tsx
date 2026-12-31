@@ -580,6 +580,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     body: m.bodyText || '',
     bodyHtml: m.bodyHtml || undefined,
     replyToThreadId: selectedThread.messages.length > 1 ? selectedThread.id : undefined,
+    replyToMessageId: selectedThread.messages.length > 1 ? messageToAnswer(selectedThread.messages)?.messageIdHeader : undefined,
     draftThreadId: selectedThread.messages.length === 1 ? selectedThread.id : undefined,
     draftRemoteId: m.remoteId,
     attachments: m.attachments
@@ -1886,7 +1887,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                             : response === 'tentative'
                               ? 'Responded Maybe to invite'
                               : 'Declined invite'
-                        if (res.calendarError) showToast(`${label}, but it is not on your calendar: ${res.calendarError}`, undefined, 10_000)
+                        if (res.calendarError) showToast(`${label}. ${res.calendarError}`, undefined, 10_000)
                         else showToast(label, undefined, 3000)
                       } catch (err) {
                         showToast(

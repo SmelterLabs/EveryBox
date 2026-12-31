@@ -47,7 +47,7 @@ import {
   LOCAL_ONLY_DRAFT_LABEL,
   LOCAL_ONLY_DRAFT_TOOLTIP
 } from '../utils/messageFolder'
-import { buildReplyComposerState } from '../utils/replyHelper'
+import { buildReplyComposerState, messageToAnswer } from '../utils/replyHelper'
 import { resolveRowActionTargets } from '../utils/threadSelection'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { showCursorPill } from './CursorFeedbackPill'
@@ -451,7 +451,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0
     latestScrollTopRef.current = 0
     setScrollTop(0)
-  }, [activeMailbox, activeFolderName])
+  }, [activeMailbox, activeFolderName, activeCategory, activeAccountIds.join('|')])
 
   useEffect(() => {
     const el = scrollContainerRef.current
@@ -621,6 +621,14 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     () => computeVirtualWindow(virtualItemHeights, scrollTop, viewportHeight, 6),
     [virtualItemHeights, scrollTop, viewportHeight]
   )
+
+  // A filter that shortens the list moves it up without a scroll event; the rows shown must follow
+  useLayoutEffect(() => {
+    const top = scrollContainerRef.current?.scrollTop
+    if (top === undefined || top === latestScrollTopRef.current) return
+    latestScrollTopRef.current = top
+    setScrollTop(top)
+  }, [virtualItems])
 
   const hoverLayoutKey = useMemo(
     () => `${listDensity}:${virtualWindow.startIndex}:${virtualWindow.endIndex}:${visibleThreadIds.join(',')}`,
@@ -1872,6 +1880,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                 body: msg.bodyText || '',
                                 bodyHtml: msg.bodyHtml || undefined,
                                 replyToThreadId: detail.messages.length > 1 ? detail.id : undefined,
+                                replyToMessageId:
+                                  detail.messages.length > 1 ? messageToAnswer(detail.messages)?.messageIdHeader : undefined,
                                 draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
                                 draftRemoteId: msg.remoteId,
                                 attachments: msg.attachments

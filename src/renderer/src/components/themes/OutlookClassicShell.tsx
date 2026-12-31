@@ -53,7 +53,7 @@ import { SearchBarInput } from '../SearchBarInput'
 import { AISetupCard, isRendererAIUnconfigured } from '../AISetupCard'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from '../AIDraftCard'
 import { AccountBadge } from '../AccountIcon'
-import { buildReplyComposerState } from '../../utils/replyHelper'
+import { buildReplyComposerState, messageToAnswer } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHoverDom } from '../../hooks/useInstantRowHover'
 import { usePaneZoom } from '../../hooks/usePaneZoom'
@@ -629,6 +629,7 @@ export const OutlookClassicShell: React.FC<{
     body: msg.bodyText || '',
     bodyHtml: msg.bodyHtml || undefined,
     replyToThreadId: detail.messages.length > 1 ? detail.id : undefined,
+    replyToMessageId: detail.messages.length > 1 ? messageToAnswer(detail.messages)?.messageIdHeader : undefined,
     draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
     draftRemoteId: msg.remoteId,
     attachments: msg.attachments
@@ -666,6 +667,7 @@ export const OutlookClassicShell: React.FC<{
         bodyHtml: msg.bodyHtml || plainTextToSafeHtml(msg.bodyText || ''),
         bodyText: msg.bodyText || '',
         threadId: detail.messages.length > 1 ? detail.id : undefined,
+        replyToMessageId: draftRestore.replyToMessageId,
         draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
         draftRemoteId: msg.remoteId,
         attachments: draftRestore.attachments
@@ -1831,8 +1833,8 @@ export const OutlookClassicShell: React.FC<{
                 </div>
               </div>
 
-              {/* Scrollable Message Rows */}
-              <div className="flex-1 overflow-y-auto" {...listHoverContainerProps}>
+              {/* Scrollable Message Rows; the key opens another folder at its top */}
+              <div key={`${activeMailbox}|${activeFolderName ?? ''}`} className="flex-1 overflow-y-auto" {...listHoverContainerProps}>
                 {Object.keys(groupedThreads).length === 0 ? (
                   <div className="p-8 text-center text-[12.5px]" style={{ color: c.textMuted }}>
                     We didn&apos;t find anything to show here.

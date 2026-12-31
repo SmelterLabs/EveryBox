@@ -1170,10 +1170,12 @@ function registerIpc(): void {
         .then(() => broadcastDataUpdated(['calendar', 'accounts']))
       // Mail that arrives says nothing about sending, so the outgoing server is tried now, not at the first letter
       const transport = await createSmtpTransport(input, input.smtpPassword || input.password)
-      const sendError = await transport.verify().then(
+      const tooSlow = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Connection timeout')), 30_000))
+      const sendError = await Promise.race([transport.verify(), tooSlow]).then(
         () => undefined,
-        (err: Error) => connectionFailureMessage(err.message, input.imapHost)
+        (err: Error & { code?: string }) => connectionFailureMessage(err.message || err.code, input.imapHost)
       )
+      transport.close()
       return { ok: true, accountId: id, sendError }
     }
   )
@@ -1569,7 +1571,7 @@ function registerIpc(): void {
         if (!allowed) {
           return {
             ok: false,
-            error: `Blocked unauthorized attachment path: ${basename(att.filename || 'attachment')}`
+            error: `The attached file ${basename(att.filename || 'attachment')} is no longer where it was. Attach it again.`
           }
         }
         validated.push({ ...att, localPath: allowed })
@@ -1584,6 +1586,20 @@ function registerIpc(): void {
     resolveAttachmentToCache(source)
   )
   void forwardedFiles.sweep().catch(() => undefined)
+
+  // A draft is saved without a file that is gone, and says so: refusing it would lose the whole letter
+  const savableAttachments = async (
+    payload: Pick<SendEmailPayload, 'accountId' | 'attachments'>
+  ): Promise<{ attachments: ComposerAttachment[]; missingFiles: string[] }> => {
+    const attachments: ComposerAttachment[] = []
+    const missingFiles: string[] = []
+    for (const file of payload.attachments || []) {
+      const one = await outgoingAttachments({ ...payload, attachments: [file] } as SendEmailPayload).catch(() => null)
+      if (one?.ok) attachments.push(...one.attachments)
+      else missingFiles.push(basename(file.filename || 'attachment'))
+    }
+    return { attachments, missingFiles }
+  }
 
   // What a message that is sent or saved carries: approved paths, and forwarded files brought onto disk.
   // Sample accounts send nothing and their sample files do not exist.
@@ -1632,9 +1648,8 @@ function registerIpc(): void {
     const payload = parseSendEmailPayload(rawPayload)
     const acc = db.getAccount(payload.accountId)
     if (!acc) return { ok: false, error: 'Account not found' }
-    const attCheck = await outgoingAttachments(payload)
-    if (!attCheck.ok) return { ok: false, error: attCheck.error }
-    const safePayload: SendEmailPayload = { ...payload, attachments: attCheck.attachments }
+    const { attachments, missingFiles } = await savableAttachments(payload)
+    const safePayload: SendEmailPayload = { ...payload, attachments }
 
     const existingDraftDetail = payload.draftThreadId ? db.getThreadMetadata(payload.draftThreadId) : null
     const existingDraftMsg =
@@ -1797,7 +1812,14 @@ function registerIpc(): void {
       .filter((p): p is string => Boolean(p))
     db.replaceDraftAttachmentPaths(`draft:${draftThreadId}`, acc.id, draftLocalPaths)
     broadcastDataUpdated(['threads', 'counts'])
-    return { ok: true, draftId: draftMessageId, draftThreadId, draftRemoteId, localOnly: !acc.isDemo && isLocalOnlyDraft(draftRemoteId) }
+    return {
+      ok: true,
+      draftId: draftMessageId,
+      draftThreadId,
+      draftRemoteId,
+      localOnly: !acc.isDemo && isLocalOnlyDraft(draftRemoteId),
+      ...(missingFiles.length > 0 && { missingFiles })
+    }
   })
 
   ipcMain.handle('composer:autosave-get', (_, draftKey: string, accountId?: string) => {
@@ -1830,8 +1852,11 @@ function registerIpc(): void {
       if (!db.getAccount(input.accountId)) {
         return { ok: false, error: 'Account not found.' }
       }
-      const attCheck = await sanitizeOutgoingAttachments(input.attachments)
-      if (!attCheck.ok) return { ok: false, error: attCheck.error }
+      const attachments: ComposerAttachment[] = []
+      for (const file of input.attachments || []) {
+        const one = await sanitizeOutgoingAttachments([file])
+        if (one.ok) attachments.push(...one.attachments)
+      }
       const saved = db.upsertComposerAutosaveCompact({
         draftKey: input.draftKey,
         accountId: input.accountId,
@@ -1841,7 +1866,7 @@ function registerIpc(): void {
         subject: typeof input.subject === 'string' ? input.subject : '',
         bodyHtml: typeof input.bodyHtml === 'string' ? input.bodyHtml : '',
         bodyText: typeof input.bodyText === 'string' ? input.bodyText : '',
-        attachments: attCheck.attachments,
+        attachments,
         quotedMessageJson: typeof input.quotedMessageJson === 'string' ? input.quotedMessageJson : undefined,
         quotedMessageUnchanged: input.quotedMessageUnchanged === true,
         quotedMessageHash: typeof input.quotedMessageHash === 'string' ? input.quotedMessageHash : undefined
@@ -1849,7 +1874,7 @@ function registerIpc(): void {
       if (!saved.ok) {
         return { ok: false, needsFullQuote: saved.needsFullQuote }
       }
-      const localPaths = attCheck.attachments
+      const localPaths = attachments
         .map((a) => a.localPath)
         .filter((p): p is string => Boolean(p))
       db.replaceDraftAttachmentPaths(`autosave:${input.draftKey}`, input.accountId, localPaths)

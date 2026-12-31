@@ -25,7 +25,7 @@ import type {
   CreateCalendarEventPayload,
   UpdateCalendarEventPayload
 } from '../../shared/types'
-import { clockIn, repeatOf, zoneLines } from './repeat'
+import { clockIn, isSeries, repeatOf, zoneLines } from './repeat'
 import { extractIcsVEventDetails, extractMeetingUrl, normalizeAttendeeStatus, normalizeEventDescription } from './calendar-utils'
 
 export { extractMeetingUrl }
@@ -1057,7 +1057,7 @@ function buildCalDavVEventIcs(
     timeZone?: string
   },
   // The meeting this is the person's copy of. SCHEDULE-AGENT keeps the server from mailing the organizer itself
-  meeting?: { organizerEmail: string; organizerName?: string; own: string; partstat: string }
+  meeting?: { organizerEmail: string; organizerName?: string; own: string; partstat: string; isListed: boolean }
 ): string {
   const repeat = repeatOf(payload)
   const inZone = (ms: number): string => clockIn(ms, repeat!.timeZone).replace(/[-:]/g, '')
@@ -1077,7 +1077,7 @@ function buildCalDavVEventIcs(
   const attendeeLines: string[] = meeting
     ? [
         `ORGANIZER;SCHEDULE-AGENT=CLIENT${meeting.organizerName ? `;CN="${sanitizeIcsSingleLine(meeting.organizerName).replace(/"/g, '')}"` : ''}:mailto:${sanitizeIcsSingleLine(meeting.organizerEmail)}`,
-        `ATTENDEE;PARTSTAT=${meeting.partstat}:mailto:${sanitizeIcsSingleLine(meeting.own)}`
+        ...(meeting.isListed ? [`ATTENDEE;PARTSTAT=${meeting.partstat}:mailto:${sanitizeIcsSingleLine(meeting.own)}`] : [])
       ]
     : []
   const seen = new Set<string>()
@@ -1129,6 +1129,66 @@ function mergeCalDavAttendees(
   return merged
 }
 
+/**
+ * The person's own copy of a meeting, made from the organizer's calendar file so that repeats, skipped dates and
+ * time zones stay as they were sent. Other guests are left out: the server would invite them again.
+ * SCHEDULE-AGENT keeps the server from answering the organizer a second time.
+ */
+export function ownCopyOfInvite(invite: CalendarInvite, own: string): string | null {
+  const ical = getIcal()
+  try {
+    const comp = new ical.Component(ical.parse(invite.rawIcs))
+    comp.removeAllProperties('method')
+    for (const sub of comp.getAllSubcomponents()) {
+      if (sub.name === 'vtimezone') continue
+      if (sub.name !== 'vevent' || String(sub.getFirstPropertyValue('uid') || '').trim() !== invite.uid) {
+        comp.removeSubcomponent(sub)
+        continue
+      }
+      sub.removeAllSubcomponents('valarm')
+      for (const guest of sub.getAllProperties('attendee')) {
+        const isOwn = stripMailtoPrefix(String(guest.getFirstValue() || '')).toLowerCase() === own.trim().toLowerCase()
+        if (isOwn) guest.setParameter('partstat', invite.status || 'NEEDS-ACTION')
+        else sub.removeProperty(guest)
+      }
+      const organizer = sub.getFirstProperty('organizer')
+      if (organizer && invite.organizerEmail) organizer.setParameter('schedule-agent', 'CLIENT')
+      else sub.removeAllProperties('organizer')
+    }
+    const hasMain = comp.getAllSubcomponents('vevent').some((v) => !v.hasProperty('recurrence-id'))
+    return hasMain ? comp.toString() : null
+  } catch {
+    return null
+  }
+}
+
+const sequenceOf = (ics: string): number => Number(/^SEQUENCE:(\d+)/im.exec(ics)?.[1] ?? 0)
+
+/** Gives the stored copy of a meeting the organizer's new time. An older invitation than the stored one changes nothing. */
+export async function updateCalDavMeeting(
+  account: Account,
+  secrets: SecretStore,
+  existing: CalendarEvent,
+  invite: CalendarInvite,
+  db: GlassmailDB
+): Promise<{ ok: boolean; error?: string }> {
+  const copy = ownCopyOfInvite(invite, account.email)
+  const client = copy ? await openCalDavClient(account, secrets) : null
+  if (!copy || !client) return { ok: false, error: 'The calendar could not be reached.' }
+  const calendars = await client.fetchCalendars()
+  const target = calendars.find((c) => c.url === existing.calendarId)
+  const match = target && (await fetchTargetCalDavObject(client, target, invite.uid, existing.caldavObjectUrl))
+  if (!match) return { ok: false, error: 'The meeting was not found on the calendar.' }
+  if (sequenceOf(copy) < sequenceOf(String(match.data || ''))) return { ok: true }
+  const res = await client.updateCalendarObject({ calendarObject: { ...match, data: copy } })
+  if (res?.ok === false) return { ok: false, error: `The calendar refused the new time (HTTP ${res.status}).` }
+  db.upsertCalendarEvent({ ...existing, startAt: Date.parse(invite.startIso), endAt: Date.parse(invite.endIso) })
+  return { ok: true }
+}
+
+// A server also lists collections for tasks and notes
+const holdsEvents = (c: { components?: string[] }): boolean => !c.components?.length || c.components.includes('VEVENT')
+
 export async function createCalDavEvent(
   account: Account,
   secrets: SecretStore,
@@ -1140,7 +1200,7 @@ export async function createCalDavEvent(
   const client = await openCalDavClient(account, secrets)
   if (!client) return { ok: false, error: 'CalDAV credentials or server URL missing.' }
 
-  let calendars = await client.fetchCalendars()
+  let calendars = (await client.fetchCalendars()).filter(holdsEvents)
   // A new account at some providers has a calendar address but no calendar in it yet
   const home =
     calendars.length === 0
@@ -1148,7 +1208,7 @@ export async function createCalDavEvent(
       : undefined
   if (home) {
     await client.makeCalendar({ url: new URL('calendar/', home.endsWith('/') ? home : `${home}/`).href, props: { displayname: 'Calendar' } })
-    calendars = await client.fetchCalendars()
+    calendars = (await client.fetchCalendars()).filter(holdsEvents)
   }
   const target = calendars.find((c) => c.url === payload.calendarId) || calendars[0]
   if (!target?.url) {
@@ -1157,10 +1217,18 @@ export async function createCalDavEvent(
 
   const uid = invite?.uid || `everybox-${Date.now()}@local`
   const meeting = invite?.organizerEmail
-    ? { organizerEmail: invite.organizerEmail, organizerName: invite.organizerName, own: account.email, partstat: invite.status || 'NEEDS-ACTION' }
+    ? {
+        organizerEmail: invite.organizerEmail,
+        organizerName: invite.organizerName,
+        own: account.email,
+        partstat: invite.status || 'NEEDS-ACTION',
+        // Someone invited through a group address is not on the list; added to it, they would later seem taken off it
+        isListed: Boolean(invite.attendees?.some((a) => a.email.trim().toLowerCase() === account.email.trim().toLowerCase()))
+      }
     : undefined
   const filename = `${invite?.uid ? createHash('sha256').update(uid).digest('hex').slice(0, 40) : uid}.ics`
-  const iCalString = buildCalDavVEventIcs(uid, payload, meeting)
+  const ownCopy = invite ? ownCopyOfInvite(invite, account.email) : null
+  const iCalString = ownCopy || buildCalDavVEventIcs(uid, payload, meeting)
 
   const createRes = await client.createCalendarObject({
     calendar: target,
@@ -1168,10 +1236,19 @@ export async function createCalDavEvent(
     iCalString
   })
   if (createRes && !createRes.ok) {
-    return { ok: false, error: `CalDAV create failed (HTTP ${createRes.status})` }
+    // Many servers file an invitation themselves; then only the answer is missing
+    const there =
+      invite && [409, 412].includes(createRes.status) ? await fetchTargetCalDavObject(client, target, uid, undefined) : null
+    if (typeof there?.data !== 'string') return { ok: false, error: `CalDAV create failed (HTTP ${createRes.status})` }
+    if (meeting?.isListed && (invite!.status === 'ACCEPTED' || invite!.status === 'TENTATIVE')) {
+      const answer = invite!.status === 'ACCEPTED' ? 'accepted' : 'tentative'
+      const data = patchCalDavAttendeePartstat(there.data, uid, account.email, account.name || undefined, answer)
+      await client.updateCalendarObject({ calendarObject: { ...there, data } })
+    }
+    return { ok: true }
   }
   // The dates of a series are worked out when the calendar is read, which the next sync does
-  if (repeatOf(payload)) return { ok: true }
+  if (repeatOf(payload) || (ownCopy && isSeries(ownCopy))) return { ok: true }
 
   const baseCollectionUrl = target.url.endsWith('/') ? target.url : `${target.url}/`
   const caldavObjectUrl =
@@ -1180,7 +1257,7 @@ export async function createCalDavEvent(
 
   const id = `${account.id}|caldav|${target.url}|${uid}`
   const { description, descriptionHtml } = normalizeEventDescription(payload.description || '')
-  const meetingUrl = extractMeetingUrl(`${payload.location || ''}\n${description}`, descriptionHtml)
+  const meetingUrl = invite?.meetingUrl || extractMeetingUrl(`${payload.location || ''}\n${description}`, descriptionHtml)
   db.upsertCalendarEvent({
     id,
     accountId: account.id,
@@ -1194,11 +1271,13 @@ export async function createCalDavEvent(
     meetingUrl,
     organizer: meeting
       ? { name: meeting.organizerName, email: meeting.organizerEmail }
-      : { name: account.name || undefined, email: account.email },
+      : invite
+        ? undefined
+        : { name: account.name || undefined, email: account.email },
     startAt: payload.startAt,
     endAt: payload.endAt,
     allDay: payload.allDay,
-    attendees: meeting
+    attendees: meeting?.isListed
       ? [{ email: meeting.own, status: normalizeAttendeeStatus(meeting.partstat) }]
       : (payload.attendees || []).map((email) => ({ email })),
     status: 'confirmed',
