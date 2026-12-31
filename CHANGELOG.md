@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Calendar checks during account setup and editing:** EveryBox now checks your calendar address (CalDAV, including bare server names via `/.well-known/caldav` discovery) or calendar feed (ICS) side by side with outgoing mail during setup and editing, reporting a plain-English 3-check result list ("Mail arrives", "Sending works", "Calendar connected: …", or "Calendar is kept on this computer") and linking directly to **Edit account settings** if a calendar or sending check fails.
 
 ### Changed
+- **A failed connection names the server:** The message says which server name could not be found or did not answer, and what to check, instead of only "The server name could not be found".
 - **First launch opens on a welcome screen instead of sample mail:** A fresh profile now starts on the welcome screen across all three looks (EveryBox, Outlook Classic, and Gmail) with plain-English wording and **Look around with sample mail first** as an on-demand choice. When sample mail is loaded, a clear banner explains that the messages are made up and lets you connect your email or clear the samples back to the welcome screen. Existing profiles are unchanged, and newly connected accounts show live arrival progress while mail downloads.
 
 ## [0.7.1] - 2026-12-31

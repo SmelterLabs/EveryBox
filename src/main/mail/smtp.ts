@@ -85,7 +85,7 @@ export async function verifySmtpConnection(
     return { ok: true }
   } catch (err) {
     const e = err as Error & { code?: string }
-    return { ok: false, error: connectionFailureMessage(e?.message || e?.code, imapHostForError) }
+    return { ok: false, error: connectionFailureMessage(e?.message || e?.code, imapHostForError, server.smtpHost) }
   } finally {
     if (timer !== undefined) clearTimeout(timer)
     transport.close()

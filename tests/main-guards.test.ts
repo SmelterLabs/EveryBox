@@ -29,13 +29,15 @@ describe('local AI detection address', () => {
 
 describe('mail server connection errors shown to the page', () => {
   it('replaces the raw socket error or server banner with a short fixed message', () => {
-    expect(connectionFailureMessage('connect ECONNREFUSED 10.0.0.5:25')).toBe('The server refused the connection.')
-    expect(connectionFailureMessage('getaddrinfo ENOTFOUND fileserver')).toBe('The server name could not be found.')
+    expect(connectionFailureMessage('connect ECONNREFUSED 10.0.0.5:25')).toBe('The server refused the connection. Check its name and port.')
+    expect(connectionFailureMessage('getaddrinfo ENOTFOUND fileserver', 'imap.exmaple.com')).toMatch(/^The server imap\.exmaple\.com could not be found\. Check the spelling/)
+    // The outgoing server is named, not the incoming one
+    expect(connectionFailureMessage('getaddrinfo ENOTFOUND x', 'imap.example.com', 'smtp.exmaple.com')).toContain('smtp.exmaple.com')
     expect(connectionFailureMessage('Timed out while connecting')).toBe('The server did not answer in time.')
-    expect(connectionFailureMessage('self-signed certificate in chain')).toBe('The server certificate is not trusted.')
+    expect(connectionFailureMessage('self-signed certificate in chain')).toBe('The certificate of the server is not trusted.')
     expect(connectionFailureMessage('NO [AUTHENTICATIONFAILED] Invalid credentials')).toBe('The email address or password was not accepted.')
     expect(connectionFailureMessage('Command failed AUTHENTICATIONFAILED', 'imap.gmail.com')).toMatch(/App Password/)
-    expect(connectionFailureMessage('connect ECONNREFUSED 10.0.0.5:993', 'imap.gmail.com')).toBe('The server refused the connection.')
+    expect(connectionFailureMessage('connect ECONNREFUSED 10.0.0.5:993', 'imap.gmail.com')).toBe('The server imap.gmail.com refused the connection. Check its name and port.')
     expect(connectionFailureMessage('220 fileserver ESMTP internal-build-7 ready')).toBe('Could not connect to the mail server.')
   })
 })
