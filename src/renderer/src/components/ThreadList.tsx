@@ -43,12 +43,10 @@ import { isMac } from '../utils/platform'
 import {
   folderDisplayName,
   isLocalOnlyDraft,
-  isOpenDraft,
   LOCAL_ONLY_DRAFT_LABEL,
   LOCAL_ONLY_DRAFT_TOOLTIP
 } from '../utils/messageFolder'
 import { buildReplyComposerState } from '../utils/replyHelper'
-import { draftComposerState } from '../utils/savedDraft'
 import { resolveRowActionTargets } from '../utils/threadSelection'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { showCursorPill } from './CursorFeedbackPill'
@@ -1873,7 +1871,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                       onMouseDown={(e) => {
                         if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
                       }}
-                      onClick={async (e) => {
+                      onClick={(e) => {
                         if (e.shiftKey) {
                           e.preventDefault()
                           checkThreadRange(t.id, visibleThreadIds)
@@ -1887,17 +1885,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                         if (checkedThreadIds.length > 0) {
                           clearCheckedThreads()
                         }
-                          if (activeMailbox === 'drafts') {
-                            const detail = await window.glassmail.getThread(t.id)
-                            const msg =
-                              [...(detail?.messages || [])].reverse().find(isOpenDraft)
-                            if (detail && msg) {
-                              openComposer(draftComposerState(detail, msg))
-                              return
-                            }
-                          }
-                          void selectThread(t.id)
-                        }}
+                        void selectThread(t.id)
+                      }}
                         onDoubleClick={(e) => {
                           e.stopPropagation()
                           void window.glassmail.openThreadWindow(t.id)

@@ -40,7 +40,6 @@ import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { MessageFolderPill } from '../MessageFolderPill'
 import { isOpenDraft, latestMessageIndex } from '../../utils/messageFolder'
-import { draftComposerState } from '../../utils/savedDraft'
 import { DraftSendControls } from '../DraftSendControls'
 import { CalendarView } from '../CalendarView'
 import { ErrorBoundary } from '../ErrorBoundary'
@@ -799,7 +798,7 @@ export const OutlookClassicShell: React.FC<{
       e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
       e.dataTransfer.effectAllowed = 'move'
     },
-    onClick: async (e, t) => {
+    onClick: (e, t) => {
       if (e.shiftKey) {
         e.preventDefault()
         checkThreadRange(t.id, visibleThreadIds)
@@ -812,15 +811,6 @@ export const OutlookClassicShell: React.FC<{
       }
       if (checkedThreadIds.length > 0) {
         clearCheckedThreads()
-      }
-      if (activeMailbox === 'drafts') {
-        const detail = await window.glassmail.getThread(t.id)
-        const msg =
-          [...(detail?.messages || [])].reverse().find(isOpenDraft)
-        if (detail && msg) {
-          openComposer(draftComposerState(detail, msg))
-          return
-        }
       }
       void selectThread(t.id)
     },
