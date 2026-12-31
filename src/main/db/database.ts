@@ -5870,9 +5870,12 @@ export class GlassmailDB {
         where.push(`EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND ${anyLike(cols, pats)} AND ${visibleMessage})`)
         params.push(...likeParams(cols, pats))
       } else {
+        // The thread's own columns rule most threads out quickly, but they name recipients too
         const cols = ['t.latest_from_json', 't.participants_json']
         where.push(anyLike(cols, pats))
         params.push(...likeParams(cols, pats))
+        where.push(`EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND ${anyLike(['m.from_json'], pats)})`)
+        params.push(...likeParams(['m.from_json'], pats))
       }
     }
     if (parsed.to) {

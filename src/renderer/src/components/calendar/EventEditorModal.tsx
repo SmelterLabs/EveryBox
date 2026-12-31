@@ -161,6 +161,16 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
       ? editingItem.primary.accountColor
       : selectedAccount?.color || 'var(--accent)'
 
+  // Google, Microsoft and CalDAV keep the series; an event kept only on this computer is stored as one date
+  const canRepeat =
+    mode === 'edit' && editingItem
+      ? editingItem.primary.source !== 'local'
+      : Boolean(
+          selectedAccount &&
+            !selectedAccount.isDemo &&
+            (selectedAccount.provider === 'imap' ? selectedAccount.caldavUrl : selectedAccount.provider !== 'outlook-local')
+        )
+
   const formatOccurrenceLabel = useCallback(
     (occ: { accountId: string; calendarName: string; email: string }) => {
       const acc = accounts.find((a) => a.id === occ.accountId)
@@ -374,7 +384,7 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
         allDay,
         attendees: finalAttendees,
         sendUpdates: sendInvites ? 'all' : 'none',
-        recurrence: recurrence || undefined,
+        recurrence: (canRepeat && recurrence) || undefined,
         timeZone: allDay ? undefined : timeZone,
         targetEventIds
       })
@@ -837,8 +847,8 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                   </label>
                   <select
                     id="event-editor-recurrence"
-                    disabled={isReadOnly}
-                    value={recurrence}
+                    disabled={isReadOnly || !canRepeat}
+                    value={canRepeat ? recurrence : ''}
                     onChange={(e) => setRecurrence(e.target.value)}
                     className="w-full rounded-lg border px-3 py-1.5 text-[12.5px] outline-none transition focus:border-[var(--accent)] disabled:opacity-60"
                     style={{
@@ -856,6 +866,11 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                       <option value={recurrence}>Custom ({recurrence})</option>
                     )}
                   </select>
+                  {!isReadOnly && !canRepeat && (
+                    <p className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      Events kept only on this computer cannot repeat.
+                    </p>
+                  )}
                 </div>
 
                 {!allDay && (
@@ -1121,21 +1136,23 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
               />
             </div>
 
-            {submitError && (
-              <p
-                role="alert"
-                className="flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[12.5px] font-medium"
-                style={{
-                  borderColor: 'color-mix(in srgb, var(--danger) 40%, transparent)',
-                  background: 'color-mix(in srgb, var(--danger) 10%, transparent)',
-                  color: 'var(--danger)'
-                }}
-              >
-                <AlertCircle size={14} className="shrink-0" />
-                <span>{submitError}</span>
-              </p>
-            )}
           </div>
+
+          {/* Outside the scrolling part, so it is seen next to the button that caused it */}
+          {submitError && (
+            <p
+              role="alert"
+              className="mx-6 mb-3 flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[12.5px] font-medium"
+              style={{
+                borderColor: 'color-mix(in srgb, var(--danger) 40%, transparent)',
+                background: 'color-mix(in srgb, var(--danger) 10%, transparent)',
+                color: 'var(--danger)'
+              }}
+            >
+              <AlertCircle size={14} className="shrink-0" />
+              <span>{submitError}</span>
+            </p>
+          )}
 
           {/* Modal Footer */}
           <div

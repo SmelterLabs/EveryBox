@@ -1275,7 +1275,8 @@ const ComposerDialog: React.FC<{
       restoredQuotedHtml,
       savedAt: Date.now()
     }
-    persistAutosave(autosaveKey, snapshot)
+    const closedAutosaveKey = autosaveKey
+    persistAutosave(closedAutosaveKey, snapshot)
     const restoreState = makeDraftRestore()
     const composed = buildComposed()
     closeComposer()
@@ -1297,7 +1298,11 @@ const ComposerDialog: React.FC<{
         attachments
       })
       .then((res) => {
-        if (res.ok) void refreshAll()
+        if (res.ok) {
+          // The letter is in Drafts now; left here, the next new message would open with it
+          clearAutosave(closedAutosaveKey)
+          void refreshAll()
+        }
         if (res.localOnly) showToast(LOCAL_ONLY_SAVED, undefined, 8000)
       })
 
@@ -2268,6 +2273,7 @@ const ComposerDialog: React.FC<{
                     : 'Draft in your voice…'
                 }
                 aria-label="AI drafting instruction"
+                tabIndex={-1}
                 className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:text-[var(--text-muted)]"
               />
               <button

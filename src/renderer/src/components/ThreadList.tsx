@@ -1,5 +1,5 @@
 import { formatThreadListDate, regionLocale } from '../../../shared/region'
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import {
   AlignJustify,
@@ -445,6 +445,13 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     learnedBaseHeightRef.current = null
     setMeasureVersion((v) => v + 1)
   }, [listDensity, width, activeMailbox, activeFolderName])
+
+  // Another folder opens at its top; the old position would leave a gap where its newest mail belongs
+  useLayoutEffect(() => {
+    if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0
+    latestScrollTopRef.current = 0
+    setScrollTop(0)
+  }, [activeMailbox, activeFolderName])
 
   useEffect(() => {
     const el = scrollContainerRef.current

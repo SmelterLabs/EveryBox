@@ -194,7 +194,8 @@ export function getAuthorizedGoogleClient(
 
 export async function runGoogleOAuthLoopback(
   clientId: string,
-  clientSecret: string
+  clientSecret: string,
+  cancel?: AbortSignal
 ): Promise<{ email: string; name: string; tokens: GoogleTokens }> {
   return new Promise((resolve, reject) => {
     const server = createServer()
@@ -207,6 +208,14 @@ export async function runGoogleOAuthLoopback(
         reject(new Error('Google sign-in timed out after 10 minutes. Please try again.'))
       }
     }, 600_000)
+    cancel?.addEventListener('abort', () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      server.close()
+      server.closeAllConnections?.()
+      reject(new Error('Google sign-in was cancelled.'))
+    })
 
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address()

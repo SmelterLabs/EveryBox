@@ -1213,6 +1213,8 @@ export interface CalendarRsvpResult {
   ok: boolean
   eventId?: string
   error?: string
+  /** The answer was sent, but the meeting could not be put on the calendar */
+  calendarError?: string
 }
 
 export interface CreateCalendarEventPayload {

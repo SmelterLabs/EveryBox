@@ -157,7 +157,7 @@ describe('Step 4 Undo Send safety, failed-send recovery, legacy cleanup & Schedu
 
     // Actionable toast points directly to Drafts
     const toast = useAppStore.getState().toast
-    expect(toast?.message).toContain('saved to Drafts')
+    expect(toast?.message).toContain('is in Drafts')
     expect(toast?.actionLabel).toBe('Open Draft')
   })
 

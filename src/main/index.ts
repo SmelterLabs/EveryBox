@@ -41,6 +41,7 @@ import {
   sanitizeAttachmentFilename
 } from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
+import { createSmtpTransport } from './mail/smtp'
 import { planPermanentDelete } from './mail/threading'
 import { fetchGmailAttachment, upsertGmailDraft } from './mail/gmail-sync'
 import { resolveInlineCidImagesForThread } from './mail/inline-cid'
@@ -935,6 +936,14 @@ function registerIpc(): void {
     return { ok: true }
   })
 
+  // One browser sign-in at a time: starting another, or Cancel, ends the one that waits
+  let signIn: AbortController | null = null
+  const newSignIn = (): AbortSignal => {
+    signIn?.abort()
+    signIn = new AbortController()
+    return signIn.signal
+  }
+  ipcMain.handle('accounts:cancel-sign-in', () => signIn?.abort())
   ipcMain.handle('accounts:connect-gmail', async (event) => {
     const client = resolveGoogleClient(db.getSettings(), secrets)
     if (!client) {
@@ -944,7 +953,7 @@ function registerIpc(): void {
       }
     }
     try {
-      const { email, name, tokens } = await runGoogleOAuthLoopback(client.clientId, client.clientSecret)
+      const { email, name, tokens } = await runGoogleOAuthLoopback(client.clientId, client.clientSecret, newSignIn())
       // Remove demo accounts when user connects first real account
       db.clearDemoAccounts()
       const existing = db.listAccounts().find((a) => a.email.toLowerCase() === email.toLowerCase())
@@ -982,7 +991,7 @@ function registerIpc(): void {
     const clientId = microsoftClientId(db.getSettings())
     if (!clientId) return { ok: false, needsClientId: true, error: 'This version of EveryBox needs a Microsoft Client ID first.' }
     try {
-      const { email, name, tokens } = await runMicrosoftSignIn(clientId, typeof loginHint === 'string' ? loginHint : undefined)
+      const { email, name, tokens } = await runMicrosoftSignIn(clientId, typeof loginHint === 'string' ? loginHint : undefined, newSignIn())
       const existing = db.listAccounts().find((a) => !a.isDemo && a.email.toLowerCase() === email)
       if (existing && existing.provider !== 'microsoft') {
         return {
@@ -1091,6 +1100,10 @@ function registerIpc(): void {
         icsFeedUrl?: string
       }
     ) => {
+      const address = input.email.trim().toLowerCase()
+      if (db.listAccounts().some((a) => !a.isDemo && a.email.toLowerCase() === address)) {
+        return { ok: false, error: `${input.email.trim()} is already connected.` }
+      }
       const calendarHost = input.caldavPassword ? null : mailPasswordCalendarHost(input.imapHost, input.caldavUrl)
       if (
         calendarHost &&
@@ -1155,7 +1168,13 @@ function registerIpc(): void {
         .syncAccount(id)
         .then(() => calendarManager.syncAllCalendars({ forceFull: true }))
         .then(() => broadcastDataUpdated(['calendar', 'accounts']))
-      return { ok: true, accountId: id }
+      // Mail that arrives says nothing about sending, so the outgoing server is tried now, not at the first letter
+      const transport = await createSmtpTransport(input, input.smtpPassword || input.password)
+      const sendError = await transport.verify().then(
+        () => undefined,
+        (err: Error) => connectionFailureMessage(err.message, input.imapHost)
+      )
+      return { ok: true, accountId: id, sendError }
     }
   )
 

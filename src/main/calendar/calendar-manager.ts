@@ -383,7 +383,7 @@ export class CalendarManager {
       } else if (account.provider === 'microsoft') {
         return await createMicrosoftEvent(account, createGraphClient(account.id, this.secrets), payload, this.db)
       } else {
-        return await createCalDavEvent(account, this.secrets, payload, this.db)
+        return await createCalDavEvent(account, this.secrets, payload, this.db, invite?.uid)
       }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -730,7 +730,10 @@ export class CalendarManager {
           return { ok: false, error: sendRes.error || 'Failed to send RSVP reply.' }
         }
         this.db.updateMessageInviteStatus(message.id, inviteStatus)
-        return { ok: true }
+        if (response === 'declined') return { ok: true }
+        // Nothing else puts the meeting on this calendar: the answer only went to the organizer
+        const added = await this.addInvite(threadId, messageId)
+        return { ok: true, eventId: added.id, calendarError: added.ok ? undefined : added.error }
       }
 
       return { ok: false, error: 'RSVP is not supported for this account type.' }

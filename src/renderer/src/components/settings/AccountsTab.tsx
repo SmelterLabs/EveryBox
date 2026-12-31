@@ -3,6 +3,7 @@ import { Check, ChevronDown, ChevronRight, ExternalLink, Mail, Plus, RotateCcw, 
 import { AccountBadge, isCustomAccountIcon, resizeImageFileToIconDataUrl } from '../AccountIcon'
 import { detectPresetByEmail, MAIL_PROVIDER_PRESETS, type MailProviderPreset } from '../../utils/mailPresets'
 import { hasClassicOutlook } from '../../utils/platform'
+import { CancelSignIn } from '../CancelSignIn'
 import { GoogleReviewNote } from '../GoogleReviewNote'
 import { PresetHint } from '../PresetHint'
 import {
@@ -19,7 +20,7 @@ interface AccountsTabProps {
   draft: AppSettings
   setDraft: React.Dispatch<React.SetStateAction<AppSettings | null>>
   accounts: Account[]
-  initialSection?: 'gmail' | 'microsoft' | 'imap' | 'outlook' | null
+  initialSection?: 'add' | 'gmail' | 'microsoft' | 'imap' | 'outlook' | null
   settingsOpen: boolean
   updateAndSave: UpdateAndSaveFn
   refreshAll: () => Promise<void>
@@ -106,7 +107,9 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
       setShowImapForm(true)
     }
     requestAnimationFrame(() => {
-      if (initialSection === 'gmail') {
+      if (initialSection === 'add') {
+        gmailSectionRef.current?.scrollIntoView({ block: 'start' })
+      } else if (initialSection === 'gmail') {
         gmailSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
       } else if (initialSection === 'microsoft') {
         microsoftSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
@@ -177,8 +180,9 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
     } else {
       setCaldavUrl('')
     }
-    if (!imapName && preset.id !== 'custom') {
-      setImapName(preset.label)
+    // A name the person typed stays; one filled in by another provider's button does not
+    if (!imapName || MAIL_PROVIDER_PRESETS.some((p) => p.label === imapName)) {
+      setImapName(preset.id === 'custom' ? '' : preset.label)
     }
   }
 
@@ -291,7 +295,8 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
       })
       if (res.ok) {
         const connectedEmail = imapEmail
-        showToast(`Connected IMAP account ${connectedEmail}`)
+        if (res.sendError) showToast(`${connectedEmail} receives mail, but sending does not work yet. ${res.sendError}`, undefined, 20_000)
+        else showToast(`Connected ${connectedEmail}`)
         setImapName('')
         setImapEmail('')
         setImapPass('')
@@ -758,6 +763,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
             >
               <Plus size={14} /> {connectingGmail ? 'Waiting for Google sign-in…' : 'Sign in with Google'}
             </button>
+            {connectingGmail && <CancelSignIn />}
             <button
               type="button"
               onClick={() => void handleImportOAuthJson()}
@@ -976,6 +982,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
           >
             <Plus size={14} /> {connectingMicrosoft ? 'Waiting for Microsoft sign-in…' : 'Sign in with Microsoft'}
           </button>
+          {connectingMicrosoft && <CancelSignIn />}
           <button
             type="button"
             aria-expanded={showMicrosoftClientId}

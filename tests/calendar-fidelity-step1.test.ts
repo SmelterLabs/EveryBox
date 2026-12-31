@@ -327,7 +327,9 @@ describe('Step 1a: Real Google & CalDAV/SMTP RSVPs', () => {
     const manager = new CalendarManager(tmp.db, secretsWith({ 'imap_pass:acc-imap': 'pw' }))
     const res = await manager.respondToInvite('acc-imap|thread-1', 'acc-imap|msg-1', 'accepted')
 
-    expect(res).toEqual({ ok: true })
+    // Accepting also puts the meeting on the calendar; nothing else would
+    expect(res).toEqual({ ok: true, eventId: expect.any(String), calendarError: undefined })
+    expect(tmp.db.getCalendarEventById(res.eventId!)).toMatchObject({ title: makeInvite().summary, source: 'local' })
     expect(mockSendMail).toHaveBeenCalledTimes(1)
     const sent = mockSendMail.mock.calls[0][0] as {
       to: { address: string }

@@ -1637,7 +1637,7 @@ export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar
               Accounts
             </span>
             <button
-              onClick={() => openSettings('accounts')}
+              onClick={() => openSettings('accounts', 'add')}
               className="rounded p-1 transition hover:bg-[var(--bg-hover)]"
               style={{ color: 'var(--text-muted)' }}
               title="Add Gmail or IMAP account"

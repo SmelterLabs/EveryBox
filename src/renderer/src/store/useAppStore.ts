@@ -298,7 +298,7 @@ interface AppState {
   confirmDialog: ConfirmDialogState | null
   settingsOpen: boolean
   settingsInitialTab: 'accounts' | 'phone' | 'ai' | 'general' | 'themes' | 'shortcuts' | 'privacy' | 'snippets' | 'mcp' | 'updates'
-  settingsInitialSection: 'gmail' | 'microsoft' | 'imap' | 'outlook' | null
+  settingsInitialSection: 'add' | 'gmail' | 'microsoft' | 'imap' | 'outlook' | null
   composer: ComposerState
   toast: {
     id: number
@@ -4129,8 +4129,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           const failedMsg = res.maybeSent
             ? `${res.error} A copy is in Drafts.`
             : res.error
-              ? `Send failed (${res.error}) — saved to Drafts`
-              : 'Send failed — saved to Drafts'
+              ? `Your message was not sent and is in Drafts. ${res.error}`
+              : 'Your message was not sent and is in Drafts.'
           get().showToast(
             failedMsg,
             async () => {
@@ -4140,12 +4140,16 @@ export const useAppStore = create<AppState>((set, get) => ({
                 await get().selectThread(saved.draftThreadId)
               }
             },
-            res.maybeSent ? 20_000 : 8000,
+            20_000,
             { actionLabel: 'Open Draft', selfToast: true }
           )
         } else {
           get().openComposer(draftRestore)
-          get().showToast(res.error || 'Failed to send message', undefined, res.maybeSent ? 20_000 : 5000)
+          get().showToast(
+            res.maybeSent ? res.error! : `Your message was not sent. ${res.error || ''}`.trim(),
+            undefined,
+            20_000
+          )
         }
       }
     }

@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'crypto'
 import { lookup } from 'dns/promises'
 import type ICAL from 'ical.js'
-import type nodemailerNs from 'nodemailer'
 import type { createDAVClient as CreateDAVClientFn } from 'tsdav'
 import { getIcal, withinRecurLimits } from './ical-loader'
 
@@ -14,15 +13,8 @@ async function getCreateDAVClient(): Promise<typeof CreateDAVClientFn> {
   return cachedCreateDAVClient
 }
 
-let cachedNodemailer: typeof nodemailerNs | null = null
-async function getNodemailer(): Promise<typeof nodemailerNs> {
-  if (!cachedNodemailer) {
-    const mod = await import('nodemailer')
-    cachedNodemailer = mod.default ?? (mod as unknown as typeof nodemailerNs)
-  }
-  return cachedNodemailer
-}
 import type { GlassmailDB } from '../db/database'
+import { createSmtpTransport, smtpPassword } from '../mail/smtp'
 import type { SecretStore } from '../security/secrets'
 import type {
   Account,
@@ -1121,17 +1113,30 @@ export async function createCalDavEvent(
   account: Account,
   secrets: SecretStore,
   payload: CreateCalendarEventPayload,
-  db: GlassmailDB
+  db: GlassmailDB,
+  // The id of the meeting this is a copy of, so a server that files invites itself does not end up with two
+  inviteUid?: string
 ): Promise<{ ok: boolean; id?: string; error?: string }> {
   const client = await openCalDavClient(account, secrets)
   if (!client) return { ok: false, error: 'CalDAV credentials or server URL missing.' }
 
-  const calendars = await client.fetchCalendars()
+  let calendars = await client.fetchCalendars()
+  // A new account at some providers has a calendar address but no calendar in it yet
+  const home =
+    calendars.length === 0
+      ? (await client.createAccount({ account: { serverUrl: account.caldavUrl!.trim(), accountType: 'caldav' } })).homeUrl
+      : undefined
+  if (home) {
+    await client.makeCalendar({ url: new URL('calendar/', home.endsWith('/') ? home : `${home}/`).href, props: { displayname: 'Calendar' } })
+    calendars = await client.fetchCalendars()
+  }
   const target = calendars.find((c) => c.url === payload.calendarId) || calendars[0]
-  if (!target?.url) return { ok: false, error: 'No writable CalDAV calendar found.' }
+  if (!target?.url) {
+    return { ok: false, error: 'EveryBox found no calendar at the calendar address of this account, and could not create one there.' }
+  }
 
-  const uid = `everybox-${Date.now()}@local`
-  const filename = `${uid}.ics`
+  const uid = inviteUid || `everybox-${Date.now()}@local`
+  const filename = `${inviteUid ? createHash('sha256').update(inviteUid).digest('hex').slice(0, 40) : uid}.ics`
   const iCalString = buildCalDavVEventIcs(uid, payload)
 
   const createRes = await client.createCalendarObject({
@@ -1491,9 +1496,7 @@ export async function sendItipReplyEmail(
     icsContent: string
   }
 ): Promise<{ ok: boolean; error?: string }> {
-  const pass = account.smtpSeparateAuth
-    ? secrets.get(`smtp_pass:${account.id}`) || secrets.get(`imap_pass:${account.id}`)
-    : secrets.get(`imap_pass:${account.id}`)
+  const pass = smtpPassword(account, secrets)
   if (!pass || !account.smtpHost) {
     return { ok: false, error: 'Missing SMTP credentials or host.' }
   }
@@ -1504,20 +1507,7 @@ export async function sendItipReplyEmail(
 
   const label =
     input.response === 'accepted' ? 'Accepted' : input.response === 'tentative' ? 'Tentative' : 'Declined'
-  const isImplicitTls = account.smtpSecure !== false
-  const nodemailer = await getNodemailer()
-  const transporter = nodemailer.createTransport({
-    host: account.smtpHost,
-    port: account.smtpPort || 465,
-    secure: isImplicitTls,
-    requireTLS: !isImplicitTls,
-    disableUrlAccess: true,
-    disableFileAccess: true,
-    auth: {
-      user: account.smtpSeparateAuth && account.smtpUsername ? account.smtpUsername : account.email,
-      pass
-    }
-  })
+  const transporter = await createSmtpTransport(account, pass)
 
   await transporter.sendMail({
     from: { name: account.name, address: account.email },

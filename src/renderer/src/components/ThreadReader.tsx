@@ -1113,6 +1113,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
             <span>
               {selectedThread.participants
+                // The reader's own address, next to the other person's name, reads as if it were theirs
+                .filter((p, _i, all) => {
+                  const own = (email: string): boolean => accounts.some((a) => a.email.toLowerCase() === email.toLowerCase())
+                  return !own(p.email) || all.every((other) => own(other.email))
+                })
                 .map((p) => p.name || p.email)
                 .filter((v, i, a) => a.indexOf(v) === i)
                 .slice(0, 4)
@@ -1881,7 +1886,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                             : response === 'tentative'
                               ? 'Responded Maybe to invite'
                               : 'Declined invite'
-                        showToast(label, undefined, 3000)
+                        if (res.calendarError) showToast(`${label}, but it is not on your calendar: ${res.calendarError}`, undefined, 10_000)
+                        else showToast(label, undefined, 3000)
                       } catch (err) {
                         showToast(
                           err instanceof Error ? err.message : 'Could not send RSVP response',
