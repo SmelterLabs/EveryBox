@@ -2137,6 +2137,20 @@ export class GlassmailDB {
         .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:region_formats_v1', '1')")
         .run()
     }
+
+    // Early versions gave every new account the signature "Best, <account name>". The signature editor
+    // writes <br>, never <br/>, so this form is only ever ours and a signature a person saved stays.
+    const signatureFlag = this.db
+      .prepare("SELECT value FROM kv_settings WHERE key = 'migration:built_in_signature_v1'")
+      .get() as { value: string } | undefined
+    if (!signatureFlag) {
+      this.db
+        .prepare("UPDATE accounts SET signature_html = '' WHERE is_demo = 0 AND signature_html LIKE '<p>Best,<br/>%</p>'")
+        .run()
+      this.db
+        .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:built_in_signature_v1', '1')")
+        .run()
+    }
   }
 
   private preserveUpgradeRegionFormats(): void {
