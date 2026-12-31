@@ -217,6 +217,29 @@ describe('Composer minimize and restore', () => {
       expect(useAppStore.getState().composer).toMatchObject({ open: true, draftThreadId: 'acc-1|d1', draftRemoteId: 'd1' })
     })
 
+    it('discards a reply reopened with Undo without touching the conversation', async () => {
+      await act(async () => useAppStore.getState().closeComposer())
+      await act(async () =>
+        useAppStore.getState().openComposer({ mode: 'reply', accountId: TEST_ACCOUNT.id, to: 'dana@example.com', subject: 'Re: Tiles', replyToThreadId: 'acc-1|conversation' })
+      )
+      await act(async () => {
+        const editor = container.querySelector('[contenteditable="true"]') as HTMLElement
+        editor.innerHTML = '<p>Friday works</p>'
+        editor.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      glassmail.saveDraft.mockResolvedValueOnce({ ok: true, draftThreadId: 'acc-1|conversation', draftRemoteId: 'd1' })
+      const discardDraft = vi.fn(async () => ({ ok: true }))
+      const deleteThreadsPermanently = vi.fn(async () => ({ ok: true }))
+      Object.assign(glassmail, { discardDraft, deleteThreadsPermanently })
+      await escape()
+      await act(async () => useAppStore.getState().toast!.undo!())
+      expect(useAppStore.getState().composer).toMatchObject({ open: true, draftRemoteId: 'd1', draftThreadId: undefined })
+      const discard = Array.from(container.querySelectorAll('button')).find((b) => /discard/i.test(b.title || b.getAttribute('aria-label') || ''))!
+      await act(async () => discard.click())
+      expect(discardDraft).toHaveBeenCalledWith(TEST_ACCOUNT.id, 'd1')
+      expect(deleteThreadsPermanently).not.toHaveBeenCalled()
+    })
+
     it('names a file the draft was saved without', async () => {
       glassmail.saveDraft.mockResolvedValueOnce({ ok: true, missingFiles: ['report.pdf'] })
       await escape()

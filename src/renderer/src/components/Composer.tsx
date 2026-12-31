@@ -1253,7 +1253,8 @@ const ComposerDialog: React.FC<{
       const res = await saving
       openComposer({
         ...restoreState,
-        draftThreadId: res.draftThreadId ?? restoreState.draftThreadId,
+        // A saved reply lies in the conversation it answers, which is not the draft's to discard
+        draftThreadId: composer.replyToThreadId ? undefined : res.draftThreadId ?? restoreState.draftThreadId,
         draftRemoteId: res.draftRemoteId ?? restoreState.draftRemoteId
       })
     }
@@ -1321,12 +1322,18 @@ const ComposerDialog: React.FC<{
   const handleDiscardDraft = () => {
     clearPendingAutosaveTimer()
     const restoreState = { ...makeDraftRestore(), draftThreadId: undefined, draftRemoteId: undefined }
-    const existingDraftThreadId = composer.draftThreadId
-    const hadContent = computeIsDirty() || Boolean(existingDraftThreadId)
+    const { draftRemoteId, draftThreadId } = composer
+    const existingDraftThreadId = composer.replyToThreadId ? undefined : draftThreadId
+    const hadContent = computeIsDirty() || Boolean(draftThreadId || draftRemoteId)
     clearAutosave(autosaveKey)
     closeComposer()
     if (existingDraftThreadId) {
       void window.glassmail.deleteThreadsPermanently([existingDraftThreadId]).then(() => refreshAll())
+    } else if (draftRemoteId) {
+      void window.glassmail.discardDraft(composer.accountId || accountId, draftRemoteId).then((res) => {
+        if (!res.ok) showToast(res.error || 'The draft could not be removed.', undefined, 10_000)
+        void refreshAll()
+      })
     }
     if (hadContent) {
       showToast(

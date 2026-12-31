@@ -232,6 +232,9 @@ const api = {
   snoozeThreads: (threadIds: string[], untilMs: number | null): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('mail:snooze', threadIds, untilMs),
   /** Gmail conversations are not deleted; they are named in the answer, with the Gmail drafts it discarded. */
+  /** Removes one saved draft, and nothing else of its conversation. */
+  discardDraft: (accountId: string, draftRemoteId: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('mail:discard-draft', accountId, draftRemoteId),
   deleteThreadsPermanently: (
     threadIds: string[]
   ): Promise<{ ok: boolean; gmailToTrash?: string[]; gmailInTrash?: string[]; gmailDrafts?: string[] }> =>

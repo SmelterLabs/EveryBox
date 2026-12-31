@@ -4,6 +4,23 @@ import { getIcal } from '../src/main/calendar/ical-loader'
 
 const HOUR = 3600_000
 
+describe('a zone whose clock changes follow no yearly rule', () => {
+  it.each(['Africa/Casablanca', 'Asia/Jerusalem', 'America/Santiago', 'Africa/Cairo', 'America/Chicago', 'Asia/Kolkata'])('%s is right for ten years', (zone) => {
+    const ICAL = getIcal()
+    const start = Date.UTC(2027, 0, 5, 12)
+    const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', ...zoneLines(start, zone), 'END:VCALENDAR'].join('\r\n')
+    const tz = new ICAL.Timezone(new ICAL.Component(ICAL.parse(ics)).getFirstSubcomponent('vtimezone')!)
+    const wrong: string[] = []
+    for (let day = 0; day < 3650; day++) {
+      const clock = clockIn(start + day * 24 * HOUR, zone)
+      const time = ICAL.Time.fromDateTimeString(clock)
+      time.zone = tz
+      if (time.toUnixTime() * 1000 !== start + day * 24 * HOUR) wrong.push(clock)
+    }
+    expect(wrong).toEqual([])
+  })
+})
+
 describe('a repeated event', () => {
   it('reads only the rules the editor offers', () => {
     expect(repeatOf({ recurrence: 'FREQ=WEEKLY', timeZone: 'America/Chicago' })).toEqual({ freq: 'WEEKLY', timeZone: 'America/Chicago' })

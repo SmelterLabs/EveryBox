@@ -1190,44 +1190,19 @@ export class SyncManager {
         if (!auth) throw new Error('Gmail auth token missing.')
         const remoteThreadId = payload.threadId?.includes('|') ? payload.threadId.split('|')[1] : undefined
         await deliver(() => sendGmailMessage(account, auth, payload, remoteThreadId))
-        if (draftRemoteId) {
-          // The message is out: a draft that could not be removed must not report it as unsent
-          await deleteGmailDraftByMessageId(auth, draftRemoteId).catch(() => undefined)
-        }
       } else if (account.provider === 'outlook-local') {
         await deliver(async () => {
           const res = await sendOrSaveOutlookComMessage(account, payload, 'send')
           if (!res.ok) throw new Error(res.error || 'Could not send via Classic Outlook.')
         })
-        if (draftRemoteId) {
-          await mutateOutlookComMessages(account, {
-            entryIds: [draftRemoteId],
-            action: 'deleteDraft'
-          }).catch(() => undefined)
-        }
       } else if (account.provider === 'microsoft') {
         const graph = createGraphClient(account.id, this.secrets)
         await deliver(() => sendMicrosoftMessage(graph, payload))
-        if (draftRemoteId && !draftRemoteId.startsWith('local-draft-')) {
-          await deleteMicrosoftDraft(graph, draftRemoteId).catch(() => undefined)
-        }
       } else {
         await deliver(() => sendImapSmtpMessage(account, this.secrets, payload, this.db))
-        if (draftRemoteId) {
-          const uid = Number(draftRemoteId)
-          if (Number.isFinite(uid) && uid > 0) {
-            await mutateImapMessages(account, this.secrets, {
-              uids: [uid],
-              // Some programs save a draft without marking it as one; then it is known by these
-              messageIdHeaders: [this.db.getOwnDraftMessageId(account.id, draftRemoteId)],
-              senders: [account.email],
-              sourceRole: 'drafts',
-              action: 'delete',
-              db: this.db
-            }).catch(() => undefined)
-          }
-        }
       }
+      // The message is out: a draft that could not be removed must not report it as unsent
+      if (draftRemoteId) await this.deleteRemoteDraft(account, draftRemoteId).catch(() => undefined)
       // The page names this conversation too: it goes only when it is this account's and holds nothing but drafts
       const draftThread = payload.draftThreadId ? this.db.getThreadMetadata(payload.draftThreadId, { includeDuplicates: true }) : null
       if (draftThread?.accountId === account.id && draftThread.messages.every((m) => m.isDraft)) {
@@ -1257,6 +1232,45 @@ export class SyncManager {
         }
       }
     }
+  }
+
+  private async deleteRemoteDraft(account: Account, draftRemoteId: string): Promise<void> {
+    if (draftRemoteId.startsWith('local-draft-')) return
+    if (account.provider === 'gmail') {
+      const auth = getAuthorizedGoogleClient(account.id, this.db.getSettings(), this.secrets)
+      if (!auth) throw new Error('Gmail auth token missing.')
+      await deleteGmailDraftByMessageId(auth, draftRemoteId)
+    } else if (account.provider === 'outlook-local') {
+      await mutateOutlookComMessages(account, { entryIds: [draftRemoteId], action: 'deleteDraft' })
+    } else if (account.provider === 'microsoft') {
+      await deleteMicrosoftDraft(createGraphClient(account.id, this.secrets), draftRemoteId)
+    } else {
+      const uid = Number(draftRemoteId)
+      if (!(Number.isFinite(uid) && uid > 0)) return
+      await mutateImapMessages(account, this.secrets, {
+        uids: [uid],
+        // Some programs save a draft without marking it as one; then it is known by these
+        messageIdHeaders: [this.db.getOwnDraftMessageId(account.id, draftRemoteId)],
+        senders: [account.email],
+        sourceRole: 'drafts',
+        action: 'delete',
+        db: this.db
+      })
+    }
+  }
+
+  /** Removes one saved draft and nothing else of the conversation it answers. */
+  async discardDraft(accountId: string, draftRemoteId: string): Promise<{ ok: boolean; error?: string }> {
+    const account = this.db.getAccount(accountId)
+    if (!account || !this.db.hasDraftMessage(accountId, draftRemoteId)) return { ok: false, error: 'The draft was not found.' }
+    try {
+      if (!account.isDemo) await this.deleteRemoteDraft(account, draftRemoteId)
+    } catch (err) {
+      return { ok: false, error: `The draft is still in Drafts. ${err instanceof Error ? err.message : String(err)}` }
+    }
+    this.db.removeLocalMessagesByRemoteIds(accountId, [draftRemoteId], 'drafts')
+    this.onSyncUpdate(['threads', 'counts'])
+    return { ok: true }
   }
 
   async syncFolder(folderName: string, accountIds?: string[]): Promise<{ ok: boolean; synced: number; changed?: boolean }> {

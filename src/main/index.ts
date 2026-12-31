@@ -41,6 +41,7 @@ import {
   sanitizeAttachmentFilename
 } from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
+import { inviteDateOf } from './calendar/caldav-sync'
 import { createSmtpTransport } from './mail/smtp'
 import { planPermanentDelete } from './mail/threading'
 import { fetchGmailAttachment, upsertGmailDraft } from './mail/gmail-sync'
@@ -1587,15 +1588,17 @@ function registerIpc(): void {
   )
   void forwardedFiles.sweep().catch(() => undefined)
 
-  // A draft is saved without a file that is gone, and says so: refusing it would lose the whole letter
+  // A draft is saved without a file that is gone, and says so: refusing it would lose the whole letter.
+  // A forwarded file that cannot be fetched now is not gone, so then the letter stays open instead.
   const savableAttachments = async (
     payload: Pick<SendEmailPayload, 'accountId' | 'attachments'>
-  ): Promise<{ attachments: ComposerAttachment[]; missingFiles: string[] }> => {
+  ): Promise<{ attachments: ComposerAttachment[]; missingFiles: string[] } | { error: string }> => {
     const attachments: ComposerAttachment[] = []
     const missingFiles: string[] = []
     for (const file of payload.attachments || []) {
       const one = await outgoingAttachments({ ...payload, attachments: [file] } as SendEmailPayload).catch(() => null)
       if (one?.ok) attachments.push(...one.attachments)
+      else if (one && file.forwardOf && !file.localPath) return { error: one.error }
       else missingFiles.push(basename(file.filename || 'attachment'))
     }
     return { attachments, missingFiles }
@@ -1644,11 +1647,16 @@ function registerIpc(): void {
     }
     return res
   })
+  ipcMain.handle('mail:discard-draft', (_, accountId: string, draftRemoteId: string) =>
+    syncManager.discardDraft(String(accountId), String(draftRemoteId))
+  )
   ipcMain.handle('mail:save-draft', async (_, rawPayload: unknown) => {
     const payload = parseSendEmailPayload(rawPayload)
     const acc = db.getAccount(payload.accountId)
     if (!acc) return { ok: false, error: 'Account not found' }
-    const { attachments, missingFiles } = await savableAttachments(payload)
+    const files = await savableAttachments(payload)
+    if ('error' in files) return { ok: false, error: files.error }
+    const { attachments, missingFiles } = files
     const safePayload: SendEmailPayload = { ...payload, attachments }
 
     const existingDraftDetail = payload.draftThreadId ? db.getThreadMetadata(payload.draftThreadId) : null
@@ -2352,7 +2360,7 @@ function registerIpc(): void {
         invite,
         account,
         storedEvent,
-        caldavSeriesCount: countCalDavSeries(storedEvent)
+        caldavSeriesCount: inviteDateOf(invite.rawIcs) === undefined ? countCalDavSeries(storedEvent) : 0
       })
       if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
         return { ok: false, error: 'Removing was not confirmed.' }

@@ -537,7 +537,8 @@ describe('Step 1a: CalDAV in-place patching, ICS local dates, PSL domain check &
     expect(patched).toContain('SUMMARY:New Title')
     expect(patched).toContain('LOCATION:Room B')
     expect(patched).toContain('DESCRIPTION:Updated notes')
-    expect(patched).toContain('SEQUENCE:3')
+    // Someone else organizes it: the count of their changes is theirs
+    expect(patched).toContain('SEQUENCE:2')
     expect(patched).toContain('RRULE:FREQ=WEEKLY;COUNT=10')
     expect(patched).toContain('EXDATE:20261225T160000Z')
     expect(patched).toContain('ORGANIZER;CN=Lead:mailto:lead@example.com')

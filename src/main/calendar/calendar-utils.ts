@@ -22,6 +22,9 @@ const MAX_ATTENDEES = 500
 const MAX_ATTACHMENTS = 50
 // An id is stored twice with every occurrence; a longer one is kept as its hash
 const MAX_UID_CHARS = 512
+
+/** The id a meeting is stored under. */
+export const storedUid = (uid: string): string => (uid.length > MAX_UID_CHARS ? createHash('sha256').update(uid).digest('hex') : uid)
 const MAX_MISSING_LINKS = 20
 // ical.js walks a duration month by month, so one longer than this (ten years) is not used
 const MAX_DURATION_SECONDS = 10 * 366 * 24 * 3600
@@ -267,7 +270,7 @@ export function extractIcsVEventDetails(
   const { event: ev, startAt, rawEndAt, recurrenceIdMs } = times
   const endAt = rawEndAt > startAt ? rawEndAt : startAt + 3600_000
   const fullUid = ev.uid || `${startAt}-${ev.summary || 'event'}`
-  const uid = fullUid.length > MAX_UID_CHARS ? createHash('sha256').update(fullUid).digest('hex') : fullUid
+  const uid = storedUid(fullUid)
 
   // Description + X-ALT-DESC (HTML)
   const altDescProp = vevent.getFirstProperty('x-alt-desc')

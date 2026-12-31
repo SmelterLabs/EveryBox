@@ -35,6 +35,7 @@ import {
 import {
   buildItipCounterIcs,
   buildItipReplyIcs,
+  inviteDateOf,
   createCalDavEvent,
   deleteCalDavEvent,
   deleteCalDavSeriesDate,
@@ -45,6 +46,7 @@ import {
   respondCalDavEvent,
   sendItipReplyEmail,
   syncImapAccountCalendars,
+  seriesDateId,
   seriesDateOf,
   updateCalDavEvent,
   updateCalDavMeeting
@@ -440,14 +442,6 @@ export class CalendarManager {
     return res
   }
 
-  /** Whether the organizer's newer invitation gives a single meeting another time than the calendar has. */
-  private hasNewTime(invite: CalendarInvite, event: CalendarEvent, message: Message): boolean {
-    if (/^RECURRENCE-ID/im.test(invite.rawIcs || '') || isSeries(invite.rawIcs)) return false
-    const sender = { email: invite.senderRefused ? undefined : message.from.email, folderRole: message.folderRole }
-    const apart = Math.abs(Date.parse(invite.startIso) - event.startAt) + Math.abs(Date.parse(invite.endIso) - event.endAt)
-    return isFromOrganizer(sender, event) && apart > 60_000
-  }
-
   private async answerOrganizer(
     account: Account,
     invite: CalendarInvite,
@@ -469,7 +463,8 @@ export class CalendarManager {
       organizerName: invite.organizerName,
       attendeeEmail: account.email,
       attendeeName: account.name || undefined,
-      response
+      response,
+      seriesDate: inviteDateOf(invite.rawIcs)
     })
     return sendItipReplyEmail(account, this.secrets, {
       toEmail: organizerEmail,
@@ -496,8 +491,10 @@ export class CalendarManager {
    * - Google Calendar: patches attendees[].responseStatus with sendUpdates: 'all'
    * - CalDAV: patches ATTENDEE PARTSTAT in-place via ical.js (and sends iTIP REPLY over SMTP if configured)
    * - Local/demo: updates local attendee status (and sends iTIP REPLY over SMTP if configured for non-demo IMAP)
+   * One date of a CalDAV series is answered on its own. `invited` is for an answer to an email, which says itself
+   * whether it is about one date or the whole meeting.
    */
-  async respondToEvent(eventId: string, response: CalendarRsvpStatus): Promise<CalendarRsvpResult> {
+  async respondToEvent(eventId: string, response: CalendarRsvpStatus, invited?: { seriesDate?: number }): Promise<CalendarRsvpResult> {
     if (response !== 'accepted' && response !== 'tentative' && response !== 'declined') {
       return { ok: false, error: 'Invalid RSVP response.' }
     }
@@ -562,7 +559,8 @@ export class CalendarManager {
       }
 
       if (ev.source === 'caldav') {
-        const caldavRes = await respondCalDavEvent(account, this.secrets, ev, response, this.db)
+        const seriesDate = invited ? invited.seriesDate : seriesDateOf(ev)
+        const caldavRes = await respondCalDavEvent(account, this.secrets, ev, response, this.db, seriesDate)
         if (!caldavRes.ok) return caldavRes
         const organizerEmail = ev.organizer?.email?.trim()
         if (
@@ -581,7 +579,8 @@ export class CalendarManager {
               organizerName: ev.organizer?.name,
               attendeeEmail: account.email,
               attendeeName: account.name || undefined,
-              response
+              response,
+              seriesDate
             })
             await sendItipReplyEmail(account, this.secrets, {
               toEmail: organizerEmail,
@@ -593,6 +592,8 @@ export class CalendarManager {
             // CalDAV server already accepted the updated PARTSTAT; SMTP iTIP is best-effort
           }
         }
+        // Every date of the series is one file on the server, which has just changed
+        if (seriesDateOf(ev) !== undefined) await this.syncWhenFree()
         return caldavRes
       }
 
@@ -609,7 +610,8 @@ export class CalendarManager {
             organizerName: ev.organizer?.name,
             attendeeEmail: account.email,
             attendeeName: account.name || undefined,
-            response
+            response,
+            seriesDate: invited?.seriesDate
           })
           const sendRes = await sendItipReplyEmail(account, this.secrets, {
             toEmail: organizerEmail,
@@ -714,16 +716,20 @@ export class CalendarManager {
     }
 
     if (invite.calendarEventId) {
-      const event = this.db.getCalendarEventById(invite.calendarEventId)
+      const seriesDate = inviteDateOf(invite.rawIcs)
+      const matched = this.db.getCalendarEventById(invite.calendarEventId)
+      // An invitation is matched by its time, which for a moved date may be nearer to another date of the series
+      const event = (seriesDate !== undefined && matched && this.db.getCalendarEventById(seriesDateId(matched, seriesDate))) || matched
       const isImap = account.provider === 'imap' && !account.isDemo
+      const sender = { email: invite.senderRefused ? undefined : message.from.email, folderRole: message.folderRole }
       // The organizer moved the meeting: the copy on the calendar takes the new time along with the answer
-      if (isImap && event?.source === 'caldav' && response !== 'declined' && this.hasNewTime(invite, event, message)) {
+      if (isImap && event?.source === 'caldav' && response !== 'declined' && isFromOrganizer(sender, event)) {
         const moved = await updateCalDavMeeting(account, this.secrets, event, invite, this.db).catch(
           (err: Error): { ok: boolean; error?: string } => ({ ok: false, error: err.message })
         )
         if (!moved.ok) return { ok: false, error: moved.error }
       }
-      const res = await this.respondToEvent(invite.calendarEventId, response)
+      const res = await this.respondToEvent(event?.id ?? invite.calendarEventId, response, { seriesDate })
       if (res.ok) {
         this.db.updateMessageInviteStatus(message.id, inviteStatus, res.eventId)
         // An invitation someone else passed on is stored without an organizer, so the answer above told nobody
@@ -1111,7 +1117,12 @@ export class CalendarManager {
         error: 'Refusing to remove calendar event because the sender does not match the event organizer.'
       }
     }
-    const res = await this.deleteEvent(invite.calendarEventId)
+    const seriesDate = inviteDateOf(invite.rawIcs)
+    // One cancelled date leaves the others where they are
+    const isOneDate = seriesDate !== undefined && stored.source === 'caldav' && seriesDateOf(stored) !== undefined
+    const cancelled = isOneDate ? this.db.getCalendarEventById(seriesDateId(stored, seriesDate)) : stored
+    if (!cancelled) return { ok: false, error: 'That date was not found on your calendar. Sync calendars and try again.' }
+    const res = await this.deleteEvent(cancelled.id, isOneDate)
     if (res.ok) this.db.markMessageInviteRemoved(message.id)
     return res
   }
@@ -1247,7 +1258,7 @@ export class CalendarManager {
         }
       } else if (ev.source === 'caldav') {
         try {
-          if (onlyThisDate) {
+          if (onlyThisDate && seriesDateOf(ev) !== undefined) {
             await deleteCalDavSeriesDate(account, this.secrets, ev)
             this.db.deleteCalendarEvent(eventId)
             await this.syncWhenFree()

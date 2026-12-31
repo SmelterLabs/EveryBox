@@ -1543,12 +1543,12 @@ export const CalendarView: React.FC = () => {
         openConfirm({
           title: `Delete "${ev.title}"?`,
           description:
-            `This event appears on ${writableOccurrences.length} writable accounts:\n• ${allLabels.join('\n• ')}\n\nChoose whether to remove only the primary copy (${primaryLabel}) or all ${writableOccurrences.length} writable copies. You can undo within 5 seconds.${recurringNote}${readOnlyNote}`,
+            `This event appears on ${writableOccurrences.length} writable accounts:\n• ${allLabels.join('\n• ')}\n\nChoose whether to remove only the primary copy (${primaryLabel}) or all ${writableOccurrences.length} writable copies. You can undo within 5 seconds.${isRecurringCalDav ? '\n\nThis event repeats. Only this date is deleted.' : ''}${readOnlyNote}`,
           cancelLabel: 'Cancel',
           secondaryConfirmLabel: 'Delete primary copy',
           secondaryDanger: true,
           onSecondaryConfirm: () => {
-            scheduleEventDeletion(item, [primaryOcc.eventId], primaryLabel)
+            scheduleEventDeletion(item, [primaryOcc.eventId], primaryLabel, true)
           },
           confirmLabel: `Delete all ${writableOccurrences.length} copies`,
           danger: true,
@@ -1556,7 +1556,8 @@ export const CalendarView: React.FC = () => {
             scheduleEventDeletion(
               item,
               writableOccurrences.map((o) => o.eventId),
-              ''
+              '',
+              true
             )
           }
         })

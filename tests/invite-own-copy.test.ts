@@ -10,6 +10,7 @@ const server = vi.hoisted(() => ({
   objects: new Map<string, { url: string; data: string; etag: string }>(),
   calendars: [] as { url: string; displayName: string; ctag?: string; components?: string[] }[],
   refuseCreate: 0,
+  refuseUpdate: 0,
   version: 0
 }))
 const mails = vi.hoisted(() => [] as { to: { address: string }; subject: string; alternatives: { content: string }[] }[])
@@ -25,6 +26,7 @@ vi.mock('tsdav', () => ({
       return { ok: true, status: 201, url, headers: new Headers() }
     },
     updateCalendarObject: async ({ calendarObject: o }: { calendarObject: { url: string; data: string } }) => {
+      if (server.refuseUpdate) return { ok: false, status: server.refuseUpdate }
       server.objects.set(o.url, { ...o, etag: String(++server.version) })
       return { ok: true, status: 204, headers: new Headers() }
     },
@@ -60,18 +62,19 @@ function connect(caldavUrl: string | undefined): void {
   } as Account)
 }
 
-function receive(id: string, over: { start?: number; rule?: string; from?: string; sequence?: number } = {}): void {
+function receive(id: string, over: { start?: number; rule?: string; from?: string; sequence?: number; date?: number; cancel?: boolean; uid?: string } = {}): void {
   const start = over.start ?? START
   const rawIcs = [
-    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//x//EN', 'METHOD:REQUEST', 'BEGIN:VEVENT', 'UID:review-1@example.org',
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//x//EN', `METHOD:${over.cancel ? 'CANCEL' : 'REQUEST'}`, 'BEGIN:VEVENT', `UID:${over.uid ?? 'review-1@example.org'}`,
+    ...(over.date ? [`RECURRENCE-ID:${stamp(over.date)}`] : []),
     `SEQUENCE:${over.sequence ?? 0}`, `DTSTAMP:${stamp(Date.now())}`, `DTSTART:${stamp(start)}`, `DTEND:${stamp(start + 3600_000)}`,
     ...(over.rule ? [over.rule] : []), 'SUMMARY:Review', `ORGANIZER;CN=Jordan:mailto:${HOST}`,
     `ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:${ME}`, 'ATTENDEE:mailto:guest@example.net', 'END:VEVENT', 'END:VCALENDAR'
   ].join('\r\n')
   const invite: CalendarInvite = {
-    uid: 'review-1@example.org', summary: 'Review', startIso: new Date(start).toISOString(), endIso: new Date(start + 3600_000).toISOString(),
-    organizerEmail: HOST, organizerName: 'Jordan', attendees: [{ email: ME }, { email: 'guest@example.net' }], method: 'REQUEST',
-    status: 'NEEDS-ACTION', rawIcs
+    uid: over.uid ?? 'review-1@example.org', summary: 'Review', startIso: new Date(start).toISOString(), endIso: new Date(start + 3600_000).toISOString(),
+    organizerEmail: HOST, organizerName: 'Jordan', attendees: [{ email: ME }, { email: 'guest@example.net' }], method: over.cancel ? 'CANCEL' : 'REQUEST',
+    status: over.cancel ? 'CANCELLED' : 'NEEDS-ACTION', rawIcs
   }
   db.upsertMessageAndThread(
     {
@@ -95,6 +98,7 @@ beforeEach(() => {
   server.objects.clear()
   server.calendars = [{ url: HOME, displayName: 'Calendar' }]
   server.refuseCreate = 0
+  server.refuseUpdate = 0
   mails.length = 0
   connect('https://dav.example.com/')
 })
@@ -162,6 +166,96 @@ describe('an accepted invitation on a calendar server', () => {
   })
 })
 
+describe('a repeating meeting someone else organizes', () => {
+  const dates = () => events().map((e) => (e.startAt - START) / DAY)
+  const answers = () => events().map((e) => e.attendees.find((a) => a.email === ME)?.status)
+  const ics = () => [...server.objects.values()][0].data
+  const lastReply = () => mails.at(-1)!.alternatives[0].content
+
+  beforeEach(async () => {
+    receive('m1', { rule: 'RRULE:FREQ=WEEKLY;COUNT=4' })
+    await answer('m1', 'accepted')
+    expect(dates()).toEqual([0, 7, 14, 21])
+  })
+
+  it('loses only the date the organizer cancels', async () => {
+    receive('c1', { cancel: true, date: START + 7 * DAY, start: START + 7 * DAY, sequence: 1 })
+    expect(await manager.removeCancelledInvite('a|t-c1', 'a|c1')).toEqual({ ok: true })
+    await manager.syncAllCalendars({ forceFull: true })
+    expect(dates()).toEqual([0, 14, 21])
+  })
+
+  it('is declined for one date from the calendar, and the organizer is told which', async () => {
+    expect((await manager.respondToEvent(events()[1].id, 'declined')).ok).toBe(true)
+    await manager.syncAllCalendars({ forceFull: true })
+    expect(answers()).toEqual(['accepted', 'declined', 'accepted', 'accepted'])
+    expect(lastReply()).toContain(`RECURRENCE-ID:${stamp(START + 7 * DAY)}`)
+  })
+
+  it('is declined as a whole from its invitation, and one date from the invitation for that date', async () => {
+    receive('m2', { date: START + 7 * DAY, start: START + 7 * DAY, sequence: 1 })
+    expect((await answer('m2', 'tentative')).ok).toBe(true)
+    expect(lastReply()).toContain('RECURRENCE-ID')
+    await manager.syncAllCalendars({ forceFull: true })
+    expect(answers()).toEqual(['accepted', 'tentative', 'accepted', 'accepted'])
+    expect((await answer('m1', 'declined')).ok).toBe(true)
+    expect(lastReply()).not.toContain('RECURRENCE-ID')
+    await manager.syncAllCalendars({ forceFull: true })
+    expect(answers()).toEqual(['declined', 'tentative', 'declined', 'declined'])
+  })
+
+  it('takes new times for one date, and later for all of them', async () => {
+    receive('m2', { date: START + 7 * DAY, start: START + 8 * DAY, sequence: 1 })
+    expect((await answer('m2', 'accepted')).ok).toBe(true)
+    expect(dates()).toEqual([0, 8, 14, 21])
+    receive('m3', { rule: 'RRULE:FREQ=WEEKLY;COUNT=3', start: START + DAY, sequence: 2 })
+    expect((await answer('m3', 'accepted')).ok).toBe(true)
+    await manager.syncAllCalendars({ forceFull: true })
+    expect(dates()).toEqual([1, 8, 15])
+  })
+
+  it('keeps a date the person took out, their own title and their reminder when the place changes', async () => {
+    await manager.deleteEvent(events()[2].id, true)
+    const url = [...server.objects.keys()][0]
+    const data = ics().replace('SUMMARY:Review', 'SUMMARY:Review\r\nDESCRIPTION:my notes').replace('END:VEVENT', 'BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT')
+    server.objects.set(url, { url, data, etag: String(++server.version) })
+    receive('m2', { rule: 'RRULE:FREQ=WEEKLY;COUNT=4\r\nLOCATION:Room 9', sequence: 1 })
+    expect((await answer('m2', 'accepted')).ok).toBe(true)
+    await manager.syncAllCalendars({ forceFull: true })
+    expect(dates()).toEqual([0, 7, 21])
+    expect(ics()).toMatch(/LOCATION:Room 9/)
+    expect(ics()).toMatch(/my notes/)
+    expect(ics()).toMatch(/TRIGGER:-PT15M/)
+  })
+})
+
+it('takes the organizer’s new time after the person edited their own copy twice', async () => {
+  receive('m1')
+  await answer('m1', 'accepted')
+  for (const title of ['Review', 'Review']) {
+    const e = events()[0]
+    expect((await manager.updateEvent({ eventId: e.id, title, description: 'notes', startAt: e.startAt, endAt: e.endAt, allDay: false })).ok).toBe(true)
+  }
+  receive('m2', { start: START + 2 * 3600_000, sequence: 1 })
+  expect((await answer('m2', 'accepted')).ok).toBe(true)
+  await manager.syncAllCalendars({ forceFull: true })
+  expect(events().map((e) => e.startAt)).toEqual([START + 2 * 3600_000])
+})
+
+it('finds a meeting the server filed under a long id written over several lines, and says when it refuses the answer', async () => {
+  const uid = `${'0'.repeat(150)}@example.org`
+  receive('m1', { uid })
+  const url = `${HOME}filed.ics`
+  const folded = card('m1').rawIcs.replace('METHOD:REQUEST\r\n', '').replace(`UID:${uid}`, `UID:${uid.slice(0, 70)}\r\n ${uid.slice(70)}`)
+  server.objects.set(url, { url, data: folded, etag: '1' })
+  server.refuseCreate = 412
+  server.refuseUpdate = 403
+  expect((await answer('m1', 'accepted')).calendarError).toMatch(/refused your answer/)
+  server.refuseUpdate = 0
+  expect((await answer('m1', 'accepted')).calendarError).toBeUndefined()
+  expect(server.objects.get(url)!.data).toMatch(/PARTSTAT=ACCEPTED/)
+})
+
 describe('an invitation someone passed on for the organizer', () => {
   it.each([['a calendar server', 'https://dav.example.com/'], ['this computer', undefined]])(
     'answers the organizer each time, with the calendar on %s',
@@ -220,6 +314,35 @@ describe('one date of a repeating event on a calendar server', () => {
     expect(await manager.deleteEvent(all()[0].id)).toEqual({ ok: true })
     expect(server.objects.size).toBe(0)
     expect(all()).toEqual([])
+  })
+
+  it('is refused when the series was moved or lost that date somewhere else', async () => {
+    await manager.createEvent({ accountId: 'a', title: 'Weekly', startAt: START, endAt: START + 3600_000, allDay: false, recurrence: 'FREQ=WEEKLY', timeZone: 'UTC' })
+    const date = all()[2]
+    const [url, file] = [...server.objects.entries()][0]
+    const moved = file.data.replace(/DTSTART;TZID=UTC:(\d+)T\d+/, 'DTSTART;TZID=UTC:$1T180000').replace(/DTEND;TZID=UTC:(\d+)T\d+/, 'DTEND;TZID=UTC:$1T190000')
+    const without = file.data.replace('RRULE:FREQ=WEEKLY', `RRULE:FREQ=WEEKLY\r\nEXDATE;TZID=UTC:${stamp(date.startAt).slice(0, -1)}`)
+    for (const data of [moved, without]) {
+      expect(data).not.toBe(file.data)
+      server.objects.set(url, { ...file, data })
+      expect((await change(date, 'New')).error).toMatch(/no longer in the series/)
+      expect((await manager.deleteEvent(date.id, true)).error).toMatch(/no longer in the series/)
+      expect(server.objects.get(url)!.data).toBe(data)
+    }
+  })
+
+  it('changes the right one of two series in one file', async () => {
+    const series = (uid: string, title: string) =>
+      ['BEGIN:VEVENT', `UID:${uid}`, `DTSTART:${stamp(START)}`, `DTEND:${stamp(START + 3600_000)}`, 'RRULE:FREQ=WEEKLY;COUNT=3', `SUMMARY:${title}`, 'END:VEVENT'].join('\r\n')
+    const url = `${HOME}two.ics`
+    server.objects.set(url, { url, data: `BEGIN:VCALENDAR\r\nVERSION:2.0\r\n${series('alpha', 'Alpha')}\r\n${series('beta', 'Beta')}\r\nEND:VCALENDAR`, etag: '1' })
+    server.version++
+    await manager.syncAllCalendars({ forceFull: true })
+    const beta = all().filter((e) => e.title === 'Beta')
+    expect(beta).toHaveLength(3)
+    expect(await manager.deleteEvent(beta[1].id, true)).toEqual({ ok: true })
+    await manager.syncAllCalendars({ forceFull: true })
+    expect(['Alpha', 'Beta'].map((t) => all().filter((e) => e.title === t).length)).toEqual([3, 2])
   })
 
   it('is refused, and the series kept, when the server no longer has it', async () => {
