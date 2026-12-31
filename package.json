@@ -1,6 +1,6 @@
 {
   "name": "everybox",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "EveryBox — every inbox and calendar in one calm place, with private local AI",
   "homepage": "https://github.com/SmelterLabs/EveryBox",
   "main": "./out/main/index.js",

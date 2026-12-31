@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-30
+
 ### Added
 - **Updates install from inside EveryBox on Linux:** **Update available** now downloads the new version, checks it, asks for your password in the system's own window and restarts EveryBox. It used to open the GitHub release page. Version 0.6.0 and earlier cannot do this yet, so install this version's `.deb` by hand once.
 
