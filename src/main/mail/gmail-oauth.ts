@@ -29,6 +29,13 @@ export const GMAIL_AND_CALENDAR_SCOPES = [
   'https://www.googleapis.com/auth/userinfo.profile'
 ]
 
+/** Google lets people leave permissions unticked, and may not tick them by default. */
+export function missingGooglePermissions(granted: string | null | undefined): boolean {
+  if (!granted) return false
+  const have = new Set(granted.split(' '))
+  return GMAIL_AND_CALENDAR_SCOPES.some((scope) => !have.has(scope))
+}
+
 export interface GoogleTokens {
   access_token?: string | null
   refresh_token?: string | null
@@ -197,9 +204,9 @@ export async function runGoogleOAuthLoopback(
       if (!settled) {
         settled = true
         server.close()
-        reject(new Error('Google sign-in timed out after 3 minutes. Please try again.'))
+        reject(new Error('Google sign-in timed out after 10 minutes. Please try again.'))
       }
-    }, 180_000)
+    }, 600_000)
 
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address()
@@ -269,12 +276,26 @@ export async function runGoogleOAuthLoopback(
               clearTimeout(timeout)
               server.close()
               server.closeAllConnections?.()
-              reject(new Error(error || 'No authorization code returned.'))
+              reject(new Error(error === 'access_denied' ? 'Google sign-in was cancelled.' : error || 'No authorization code returned.'))
             }
             return
           }
 
           const { tokens } = await oauth2.getToken({ code, codeVerifier })
+          if (missingGooglePermissions(tokens.scope)) {
+            res.writeHead(200, callbackHeaders)
+            res.end(
+              '<html><body style="font-family:Segoe UI,sans-serif;background:#171615;color:#eee;padding:40px;text-align:center;"><h2>Some permissions were not ticked</h2><p>EveryBox needs all of them for your mail and calendar. Go back to EveryBox, sign in again, and click <b>Select all</b> on Google\'s last page.</p></body></html>'
+            )
+            if (!settled) {
+              settled = true
+              clearTimeout(timeout)
+              server.close()
+              server.closeAllConnections?.()
+              reject(new Error('Google did not give EveryBox all the permissions it needs. Sign in again and click Select all on Google\'s last page.'))
+            }
+            return
+          }
           oauth2.setCredentials(tokens)
 
           const oauth2Api = createOAuth2ApiClient(oauth2)
