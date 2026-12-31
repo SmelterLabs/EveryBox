@@ -47,15 +47,19 @@ export function isGmailHost(host: string): boolean {
 }
 
 // A failed mail server test reports only the kind of failure, never the raw socket error
-// or server banner, so the page cannot use it to read other services.
-export function connectionFailureMessage(raw: string | undefined, host = ''): string {
+// or server banner, so the page cannot use it to read other services. `server` is the name as the
+// person entered it, so that with two servers on the form they see which one to correct.
+export function connectionFailureMessage(raw: string | undefined, imapHost = '', server = imapHost): string {
   const e = raw || ''
-  if (/ECONNREFUSED/i.test(e)) return 'The server refused the connection.'
-  if (/ENOTFOUND|EAI_AGAIN/i.test(e)) return 'The server name could not be found.'
-  if (/timed? ?out|ETIMEDOUT/i.test(e)) return 'The server did not answer in time.'
-  if (/certificate|self[- ]signed|\btls\b|\bssl\b/i.test(e)) return 'The server certificate is not trusted.'
+  const the = server.trim() ? `The server ${server.trim()}` : 'The server'
+  if (/ECONNREFUSED/i.test(e)) return `${the} refused the connection. Check its name and port.`
+  if (/ENOTFOUND|EAI_AGAIN/i.test(e)) {
+    return `${the} could not be found. Check the spelling, or ask your mail provider for the right name.`
+  }
+  if (/timed? ?out|ETIMEDOUT/i.test(e)) return `${the} did not answer in time.`
+  if (/certificate|self[- ]signed|\btls\b|\bssl\b/i.test(e)) return `The certificate of ${the.replace('The', 'the')} is not trusted.`
   if (/auth|credential|login|password/i.test(e)) {
-    return isGmailHost(host)
+    return isGmailHost(imapHost)
       ? 'Google did not accept this password. Your normal Gmail password does not work here: create an App Password in your Google Account and enter that instead.'
       : 'The email address or password was not accepted.'
   }
