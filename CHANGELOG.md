@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-31
+
 ### Added
 - **Cancel a Google or Microsoft sign-in:** If you close the sign-in page in your browser, **Cancel** lets you start again at once. The button used to stay on "Waiting" for up to ten minutes.
 - **Connecting an account also checks sending:** EveryBox tries the outgoing server right away and tells you if mail arrives but cannot be sent.
