@@ -19,12 +19,14 @@ import type { SecretStore } from '../security/secrets'
 import type {
   Account,
   CalendarEvent,
+  CalendarInvite,
   CalendarRsvpResult,
   CalendarRsvpStatus,
   CreateCalendarEventPayload,
   UpdateCalendarEventPayload
 } from '../../shared/types'
-import { extractIcsVEventDetails, extractMeetingUrl, normalizeEventDescription } from './calendar-utils'
+import { clockIn, repeatOf, zoneLines } from './repeat'
+import { extractIcsVEventDetails, extractMeetingUrl, normalizeAttendeeStatus, normalizeEventDescription } from './calendar-utils'
 
 export { extractMeetingUrl }
 
@@ -1051,17 +1053,33 @@ function buildCalDavVEventIcs(
     endAt: number
     allDay: boolean
     attendees?: string[]
-  }
+    recurrence?: string
+    timeZone?: string
+  },
+  // The meeting this is the person's copy of. SCHEDULE-AGENT keeps the server from mailing the organizer itself
+  meeting?: { organizerEmail: string; organizerName?: string; own: string; partstat: string }
 ): string {
+  const repeat = repeatOf(payload)
+  const inZone = (ms: number): string => clockIn(ms, repeat!.timeZone).replace(/[-:]/g, '')
   const fmtUtc = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z'
   const dateLines = payload.allDay
     ? [
         `DTSTART;VALUE=DATE:${formatLocalIcsDate(payload.startAt)}`,
         `DTEND;VALUE=DATE:${formatLocalIcsDate(Math.max(payload.endAt, payload.startAt + 86_400_000))}`
       ]
-    : [`DTSTART:${fmtUtc(payload.startAt)}`, `DTEND:${fmtUtc(payload.endAt)}`]
+    : repeat
+      ? [
+          `DTSTART;TZID=${repeat.timeZone}:${inZone(payload.startAt)}`,
+          `DTEND;TZID=${repeat.timeZone}:${inZone(payload.endAt)}`
+        ]
+      : [`DTSTART:${fmtUtc(payload.startAt)}`, `DTEND:${fmtUtc(payload.endAt)}`]
 
-  const attendeeLines: string[] = []
+  const attendeeLines: string[] = meeting
+    ? [
+        `ORGANIZER;SCHEDULE-AGENT=CLIENT${meeting.organizerName ? `;CN="${sanitizeIcsSingleLine(meeting.organizerName).replace(/"/g, '')}"` : ''}:mailto:${sanitizeIcsSingleLine(meeting.organizerEmail)}`,
+        `ATTENDEE;PARTSTAT=${meeting.partstat}:mailto:${sanitizeIcsSingleLine(meeting.own)}`
+      ]
+    : []
   const seen = new Set<string>()
   for (const raw of payload.attendees || []) {
     const email = sanitizeIcsSingleLine(raw)
@@ -1076,10 +1094,12 @@ function buildCalDavVEventIcs(
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
     'PRODID:-//EveryBox//Calendar//EN',
+    ...(repeat && !payload.allDay ? zoneLines(payload.startAt, repeat.timeZone) : []),
     'BEGIN:VEVENT',
     `UID:${sanitizeIcsSingleLine(uid)}`,
     `DTSTAMP:${fmtUtc(Date.now())}`,
     ...dateLines,
+    ...(repeat ? [`RRULE:FREQ=${repeat.freq}`] : []),
     `SUMMARY:${escapeIcsText(payload.title)}`,
     ...(payload.location ? [`LOCATION:${escapeIcsText(payload.location)}`] : []),
     ...(payload.description ? [`DESCRIPTION:${escapeIcsText(payload.description)}`] : []),
@@ -1114,8 +1134,8 @@ export async function createCalDavEvent(
   secrets: SecretStore,
   payload: CreateCalendarEventPayload,
   db: GlassmailDB,
-  // The id of the meeting this is a copy of, so a server that files invites itself does not end up with two
-  inviteUid?: string
+  // The meeting this is a copy of. Its id is kept, so a server that files invites itself does not end up with two
+  invite?: CalendarInvite
 ): Promise<{ ok: boolean; id?: string; error?: string }> {
   const client = await openCalDavClient(account, secrets)
   if (!client) return { ok: false, error: 'CalDAV credentials or server URL missing.' }
@@ -1135,9 +1155,12 @@ export async function createCalDavEvent(
     return { ok: false, error: 'EveryBox found no calendar at the calendar address of this account, and could not create one there.' }
   }
 
-  const uid = inviteUid || `everybox-${Date.now()}@local`
-  const filename = `${inviteUid ? createHash('sha256').update(inviteUid).digest('hex').slice(0, 40) : uid}.ics`
-  const iCalString = buildCalDavVEventIcs(uid, payload)
+  const uid = invite?.uid || `everybox-${Date.now()}@local`
+  const meeting = invite?.organizerEmail
+    ? { organizerEmail: invite.organizerEmail, organizerName: invite.organizerName, own: account.email, partstat: invite.status || 'NEEDS-ACTION' }
+    : undefined
+  const filename = `${invite?.uid ? createHash('sha256').update(uid).digest('hex').slice(0, 40) : uid}.ics`
+  const iCalString = buildCalDavVEventIcs(uid, payload, meeting)
 
   const createRes = await client.createCalendarObject({
     calendar: target,
@@ -1147,6 +1170,8 @@ export async function createCalDavEvent(
   if (createRes && !createRes.ok) {
     return { ok: false, error: `CalDAV create failed (HTTP ${createRes.status})` }
   }
+  // The dates of a series are worked out when the calendar is read, which the next sync does
+  if (repeatOf(payload)) return { ok: true }
 
   const baseCollectionUrl = target.url.endsWith('/') ? target.url : `${target.url}/`
   const caldavObjectUrl =
@@ -1167,11 +1192,15 @@ export async function createCalDavEvent(
     descriptionHtml,
     location: payload.location || '',
     meetingUrl,
-    organizer: { name: account.name || undefined, email: account.email },
+    organizer: meeting
+      ? { name: meeting.organizerName, email: meeting.organizerEmail }
+      : { name: account.name || undefined, email: account.email },
     startAt: payload.startAt,
     endAt: payload.endAt,
     allDay: payload.allDay,
-    attendees: (payload.attendees || []).map((email) => ({ email })),
+    attendees: meeting
+      ? [{ email: meeting.own, status: normalizeAttendeeStatus(meeting.partstat) }]
+      : (payload.attendees || []).map((email) => ({ email })),
     status: 'confirmed',
     source: 'caldav',
     readOnly: false,

@@ -162,14 +162,12 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
       : selectedAccount?.color || 'var(--accent)'
 
   // Google, Microsoft and CalDAV keep the series; an event kept only on this computer is stored as one date
-  const canRepeat =
-    mode === 'edit' && editingItem
-      ? editingItem.primary.source !== 'local'
-      : Boolean(
-          selectedAccount &&
-            !selectedAccount.isDemo &&
-            (selectedAccount.provider === 'imap' ? selectedAccount.caldavUrl : selectedAccount.provider !== 'outlook-local')
-        )
+  const canRepeat = Boolean(
+    mode === 'create' &&
+      selectedAccount &&
+      !selectedAccount.isDemo &&
+      (selectedAccount.provider === 'imap' ? selectedAccount.caldavUrl : selectedAccount.provider !== 'outlook-local')
+  )
 
   const formatOccurrenceLabel = useCallback(
     (occ: { accountId: string; calendarName: string; email: string }) => {
@@ -868,7 +866,9 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                   </select>
                   {!isReadOnly && !canRepeat && (
                     <p className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      Events kept only on this computer cannot repeat.
+                      {mode === 'edit'
+                        ? 'Repeating is chosen when an event is created.'
+                        : 'Events kept only on this computer cannot repeat.'}
                     </p>
                   )}
                 </div>

@@ -1228,6 +1228,10 @@ export interface CreateCalendarEventPayload {
   allDay: boolean
   attendees?: string[]
   sendUpdates?: 'all' | 'none'
+  /** An iCalendar rule without its name, such as FREQ=WEEKLY */
+  recurrence?: string
+  /** The zone whose clock a repeated event follows, such as America/Chicago */
+  timeZone?: string
 }
 
 export interface UpdateCalendarEventPayload {

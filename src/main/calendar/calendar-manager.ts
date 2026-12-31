@@ -1,3 +1,4 @@
+import { repeatOf } from './repeat'
 import { regionLocale } from '../../shared/region'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
@@ -330,8 +331,18 @@ export class CalendarManager {
     return this.db.findCalendarEventForInvite(accountId, uid, startAt, title)
   }
 
-  /** `invite` is the meeting an event on a calendar of this computer is the person's copy of. */
+  /** `invite` is the meeting the new event is the person's copy of. */
   async createEvent(
+    payload: CreateCalendarEventPayload,
+    invite?: CalendarInvite
+  ): Promise<{ ok: boolean; id?: string; error?: string }> {
+    const res = await this.storeNewEvent(payload, invite)
+    // The provider keeps a repeated event as one entry; its dates come with the next sync, so that is now
+    if (res.ok && repeatOf(payload)) await this.syncAllCalendars()
+    return res
+  }
+
+  private async storeNewEvent(
     payload: CreateCalendarEventPayload,
     invite?: CalendarInvite
   ): Promise<{ ok: boolean; id?: string; error?: string }> {
@@ -383,7 +394,7 @@ export class CalendarManager {
       } else if (account.provider === 'microsoft') {
         return await createMicrosoftEvent(account, createGraphClient(account.id, this.secrets), payload, this.db)
       } else {
-        return await createCalDavEvent(account, this.secrets, payload, this.db, invite?.uid)
+        return await createCalDavEvent(account, this.secrets, payload, this.db, invite)
       }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
