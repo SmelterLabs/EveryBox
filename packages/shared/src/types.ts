@@ -174,6 +174,35 @@ export type MailDiscoveryResult =
   | { kind: 'imap'; domain: string; servers: DiscoveredMailServers }
   | { kind: 'manual'; domain: string }
 
+export interface EditAccountInput {
+  accountId: string
+  name: string
+  password?: string
+  imapHost?: string
+  imapPort?: number
+  imapSecure?: boolean
+  smtpHost?: string
+  smtpPort?: number
+  smtpSecure?: boolean
+  smtpSeparateAuth?: boolean
+  smtpUsername?: string
+  smtpPassword?: string
+  caldavUrl?: string
+  caldavUsername?: string
+  caldavPassword?: string
+  icsFeedUrl?: string
+  outlookFocusedMode?: OutlookFocusedMode
+  allowOutgoingOrCalendarFailure?: boolean
+}
+
+export interface EditAccountResult {
+  ok: boolean
+  error?: string
+  failedPart?: 'incoming' | 'outgoing' | 'calendar' | 'confirmation' | 'other'
+  canSaveAnyway?: boolean
+  saveAnywayWarning?: string
+}
+
 export interface Account {
   id: string
   provider: AccountProvider

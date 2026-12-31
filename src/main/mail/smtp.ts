@@ -1,6 +1,7 @@
 import { connect } from 'net'
 import type nodemailerNs from 'nodemailer'
 import type { Account } from '../../shared/types'
+import { connectionFailureMessage } from '../security/guards'
 import type { SecretStore } from '../security/secrets'
 
 let cachedNodemailer: typeof nodemailerNs | null = null
@@ -65,4 +66,28 @@ export async function createSmtpTransport(server: SmtpServer, pass: string, logg
       })
     }
   } as Parameters<typeof nodemailer.createTransport>[0])
+}
+
+/** Verifies outgoing SMTP connectivity and credentials with a bounded timeout. */
+export async function verifySmtpConnection(
+  server: SmtpServer,
+  pass: string,
+  imapHostForError = '',
+  timeoutMs = 30_000
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const transport = await createSmtpTransport(server, pass)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const tooSlow = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Connection timeout')), timeoutMs)
+  })
+  try {
+    await Promise.race([transport.verify(), tooSlow])
+    return { ok: true }
+  } catch (err) {
+    const e = err as Error & { code?: string }
+    return { ok: false, error: connectionFailureMessage(e?.message || e?.code, imapHostForError) }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    transport.close()
+  }
 }

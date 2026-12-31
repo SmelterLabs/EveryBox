@@ -30,6 +30,8 @@ import type {
   DecisionAISettings,
   DecisionProviderTestResult,
   DeletedThreadFolder,
+  EditAccountInput,
+  EditAccountResult,
   Folder,
   FolderCreateInput,
   FolderCrudIpcAPI,
@@ -147,6 +149,8 @@ const api = {
   }> => ipcRenderer.invoke('accounts:import-google-oauth-json'),
   deleteAccount: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('accounts:delete', id),
   updateAccount: (account: Account): Promise<{ ok: boolean }> => ipcRenderer.invoke('accounts:update', account),
+  editAccount: (input: EditAccountInput): Promise<EditAccountResult> =>
+    ipcRenderer.invoke('accounts:edit', input),
   reorderAccounts: (accountIds: string[]): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('accounts:reorder', accountIds),
   discoverMailAccount: (emailOrDomain: string): Promise<MailDiscoveryResult> =>

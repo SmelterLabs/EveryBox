@@ -504,6 +504,8 @@ describe('Loading skeletons, visual hierarchy, semantic tokens, and onboarding',
       'src/renderer/src/components/DemoModeBanner.tsx',
       'src/renderer/src/components/EmptyAccountsWelcome.tsx',
       'src/renderer/src/components/AddAccountForm.tsx',
+      'src/renderer/src/components/EditAccountForm.tsx',
+      'src/renderer/src/components/MailServerFields.tsx',
       'src/renderer/src/components/MailArrivingNotice.tsx'
     ]
     const forbidden = [

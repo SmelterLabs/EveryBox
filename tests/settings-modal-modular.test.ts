@@ -342,6 +342,8 @@ describe('SettingsModal modular tabs, palette swatches, switches, and semantic t
     const filesToCheck = [
       'src/renderer/src/components/SettingsModal.tsx',
       'src/renderer/src/components/AddAccountForm.tsx',
+      'src/renderer/src/components/EditAccountForm.tsx',
+      'src/renderer/src/components/MailServerFields.tsx',
       'src/renderer/src/components/settings/AccountsTab.tsx',
       'src/renderer/src/components/settings/AIProvidersTab.tsx',
       'src/renderer/src/components/settings/PrivacyTab.tsx',

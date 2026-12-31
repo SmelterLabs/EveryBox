@@ -373,6 +373,83 @@ async function openCalDavClient(account: Account, secrets: SecretStore, untilSig
   })
 }
 
+const CALDAV_TEST_TIMEOUT_MS = 20_000
+
+/** Tests a CalDAV server address and credentials without modifying saved calendar events. */
+export async function testCalDavConnection(
+  account: Account,
+  secrets: SecretStore
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!account.caldavUrl?.trim()) return { ok: true }
+  if (!isAllowedCalDavUrl(account.caldavUrl)) {
+    return { ok: false, error: 'Calendar address must start with https://.' }
+  }
+  try {
+    const client = await openCalDavClient(account, secrets, AbortSignal.timeout(CALDAV_TEST_TIMEOUT_MS))
+    if (!client) {
+      return {
+        ok: false,
+        error:
+          'Enter a calendar password, or use a calendar address on the same provider domain as your mail server.'
+      }
+    }
+    await client.fetchCalendars()
+    return { ok: true }
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err)
+    if (/401|403|unauthori|auth|credential/i.test(raw)) {
+      return { ok: false, error: 'The calendar username or password was not accepted.' }
+    }
+    if (/timed? ?out|abort/i.test(raw)) {
+      return { ok: false, error: 'The calendar server did not answer in time.' }
+    }
+    return { ok: false, error: 'Could not connect to the calendar server.' }
+  }
+}
+
+/** Tests a read-only ICS calendar feed URL using the same public-HTTPS and redirect checks as sync. */
+export async function testIcsFeedConnection(
+  rawFeedUrl: string
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const trimmed = rawFeedUrl.trim()
+  if (!trimmed) return { ok: true }
+  if (!/^(?:https|webcal):\/\//i.test(trimmed)) {
+    return { ok: false, error: 'Calendar feed address must start with https:// or webcal://.' }
+  }
+  const feedUrl = trimmed.replace(/^webcal:/i, 'https:')
+  if (!URL.canParse(feedUrl)) {
+    return { ok: false, error: 'Calendar feed address is not a valid web address.' }
+  }
+  try {
+    const feedHost = new URL(feedUrl).hostname
+    const res = await fetchChecked(
+      feedUrl,
+      { signal: AbortSignal.timeout(ICS_FETCH_TIMEOUT_MS) },
+      async (url) => isPublicHttps(url) && (url.hostname === feedHost || (await resolvesPublicly(url.hostname)))
+    )
+    if (!res.ok) {
+      return { ok: false, error: `Calendar feed returned HTTP ${res.status}.` }
+    }
+    const body = await readCapped(res, MAX_ICS_BYTES)
+    if (!body) {
+      return { ok: false, error: 'Calendar feed is too large to read.' }
+    }
+    if (!/BEGIN:VCALENDAR/i.test(body.toString('utf8'))) {
+      return { ok: false, error: 'This web address did not return a calendar (.ics) file.' }
+    }
+    return { ok: true }
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err)
+    if (/timed? ?out|abort/i.test(raw)) {
+      return { ok: false, error: 'The calendar feed did not answer in time.' }
+    }
+    if (/refused|redirect/i.test(raw)) {
+      return { ok: false, error: 'This calendar feed address is not allowed.' }
+    }
+    return { ok: false, error: 'Could not read the calendar feed.' }
+  }
+}
+
 type CalendarRow = Omit<CalendarEvent, 'accountColor' | 'accountEmail'>
 
 // What the objects of one server still have between them

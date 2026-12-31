@@ -4487,8 +4487,8 @@ export class GlassmailDB {
 
     return rows.filter((r) => {
       if (liveSet.has(r.remote_id)) return false
-      // Never wipe unsynced local-only drafts during remote folder reconciliation
-      if (r.remote_id.startsWith('local-draft-')) return false
+      // Never wipe unsynced local-only drafts or mail retained from a previous incoming server
+      if (r.remote_id.startsWith('local-draft-') || r.remote_id.startsWith('prior-')) return false
       // Don't strip out a message that was just moved into this folder locally before remote sync completes
       const guard = this.getActiveMutation(r.thread_id)
       if (guard && guard.folderRole === folderRole) return false

@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, ExternalLink, RotateCcw, Trash2, Upload } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, ExternalLink, Pencil, RotateCcw, Trash2, Upload } from 'lucide-react'
 import { AccountBadge, isCustomAccountIcon, resizeImageFileToIconDataUrl } from '../AccountIcon'
 import { AddAccountForm } from '../AddAccountForm'
+import { EditAccountForm } from '../EditAccountForm'
 import {
   extractPlainTextFromHtml,
   isAccountSignatureEnabled,
@@ -17,6 +18,7 @@ interface AccountsTabProps {
   setDraft: React.Dispatch<React.SetStateAction<AppSettings | null>>
   accounts: Account[]
   initialSection?: 'add' | 'gmail' | 'microsoft' | 'imap' | 'outlook' | 'developer' | null
+  initialEditAccountId?: string | null
   settingsOpen: boolean
   updateAndSave: UpdateAndSaveFn
   refreshAll: () => Promise<void>
@@ -37,11 +39,13 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   setDraft,
   accounts,
   initialSection,
+  initialEditAccountId,
   settingsOpen,
   updateAndSave,
   refreshAll,
   showToast
 }) => {
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(initialEditAccountId ?? null)
   // Developer self-setup disclosure (always closed by default unless explicitly requested)
   const [showSelfSetup, setShowSelfSetup] = useState(initialSection === 'developer')
   const [importingOAuthJson, setImportingOAuthJson] = useState(false)
@@ -51,6 +55,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   )
 
   const addAccountRef = useRef<HTMLDivElement>(null)
+  const editAccountRef = useRef<HTMLDivElement>(null)
   const selfSetupRef = useRef<HTMLDivElement>(null)
 
   // Contact autocomplete deep harvest
@@ -64,6 +69,22 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   const [savingSig, setSavingSig] = useState(false)
 
   const selectedSigAccount = accounts.find((a) => a.id === sigAccountId) || accounts[0] || null
+  const editingAccount = editingAccountId ? accounts.find((a) => a.id === editingAccountId && !a.isDemo) || null : null
+
+  const openAccountEditor = (accountId: string) => {
+    setEditingAccountId(accountId)
+    requestAnimationFrame(() => {
+      editAccountRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+  }
+
+  useEffect(() => {
+    if (!initialEditAccountId) return
+    setEditingAccountId(initialEditAccountId)
+    requestAnimationFrame(() => {
+      editAccountRef.current?.scrollIntoView({ block: 'start' })
+    })
+  }, [initialEditAccountId])
 
   const openSelfSetupSection = () => {
     setShowSelfSetup(true)
@@ -162,6 +183,20 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Inline Edit Account Panel when editing a connected account */}
+      {editingAccount && (
+        <div ref={editAccountRef}>
+          <EditAccountForm
+            account={editingAccount}
+            settings={draft}
+            onBeforeOAuth={() => updateAndSave(draft)}
+            onClose={() => setEditingAccountId(null)}
+            refreshAll={refreshAll}
+            showToast={showToast}
+          />
+        </div>
+      )}
+
       {/* Add an account — always first */}
       <div
         ref={addAccountRef}
@@ -182,6 +217,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
           initialSection={initialSection === 'developer' ? null : initialSection}
           onBeforeOAuth={() => updateAndSave(draft)}
           onOpenSelfSetup={openSelfSetupSection}
+          onEditExistingAccount={openAccountEditor}
           onConnected={(info) => {
             if (info.email) {
               setPendingContactPrompt({ accountId: info.accountId, email: info.email })
@@ -305,6 +341,23 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5">
+                  {!a.isDemo && (
+                    <button
+                      type="button"
+                      onClick={() => openAccountEditor(a.id)}
+                      aria-label={`Edit ${a.email}`}
+                      className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+                      style={{
+                        borderColor: editingAccountId === a.id ? 'var(--accent)' : 'var(--border-strong)',
+                        background: editingAccountId === a.id ? 'var(--accent-soft)' : 'transparent',
+                        color: editingAccountId === a.id ? 'var(--accent-text)' : 'var(--text-primary)'
+                      }}
+                      title="Edit server, password or account settings"
+                    >
+                      <Pencil size={11} />
+                      Edit
+                    </button>
+                  )}
                   {!a.isDemo && (
                     <button
                       type="button"

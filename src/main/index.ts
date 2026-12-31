@@ -41,9 +41,10 @@ import {
   sanitizeAttachmentFilename
 } from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
+import { editConnectedAccount } from './mail/account-edit'
 import { discoverMailAccount } from './mail/mail-discovery'
 import { inviteDateOf } from './calendar/caldav-sync'
-import { createSmtpTransport } from './mail/smtp'
+import { verifySmtpConnection } from './mail/smtp'
 import { planPermanentDelete } from './mail/threading'
 import { fetchGmailAttachment, upsertGmailDraft } from './mail/gmail-sync'
 import { resolveInlineCidImagesForThread } from './mail/inline-cid'
@@ -932,6 +933,27 @@ function registerIpc(): void {
     broadcastDataUpdated(['accounts'])
     return { ok: true }
   })
+  ipcMain.handle('accounts:edit', async (event, rawInput: unknown) =>
+    editConnectedAccount(rawInput, {
+      db,
+      secrets,
+      confirm: (opts) => confirmInMainProcess(event.sender, opts),
+      onUpdated: ({ account, incomingChanged, calendarChanged, outlookModeChanged }) => {
+        companionBridge?.invalidateSyncCache()
+        broadcastDataUpdated(['accounts', 'folders'])
+        if (incomingChanged || outlookModeChanged) {
+          void syncManager
+            .syncAccount(account.id, { ignoreGenericBackoff: true, ignoreRateLimit: true })
+            .then(() => (calendarChanged ? calendarManager.syncAllCalendars({ forceFull: true }) : undefined))
+            .then(() => broadcastDataUpdated(['accounts', 'calendar']))
+        } else if (calendarChanged) {
+          void calendarManager
+            .syncAllCalendars({ forceFull: true })
+            .then(() => broadcastDataUpdated(['calendar', 'accounts']))
+        }
+      }
+    })
+  )
   ipcMain.handle('accounts:reorder', (_, accountIds: string[]) => {
     db.reorderAccounts(accountIds)
     broadcastDataUpdated(['accounts'])
@@ -1180,16 +1202,12 @@ function registerIpc(): void {
         .then(() => calendarManager.syncAllCalendars({ forceFull: true }))
         .then(() => broadcastDataUpdated(['calendar', 'accounts']))
       // Mail that arrives says nothing about sending, so the outgoing server is tried now, not at the first letter
-      const transport = await createSmtpTransport(
+      const smtpCheck = await verifySmtpConnection(
         input,
-        (input.smtpSeparateAuth && input.smtpPassword) || input.password
+        (input.smtpSeparateAuth && input.smtpPassword) || input.password,
+        input.imapHost
       )
-      const tooSlow = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Connection timeout')), 30_000))
-      const sendError = await Promise.race([transport.verify(), tooSlow]).then(
-        () => undefined,
-        (err: Error & { code?: string }) => connectionFailureMessage(err.message || err.code, input.imapHost)
-      )
-      transport.close()
+      const sendError = smtpCheck.ok ? undefined : smtpCheck.error
       return { ok: true, accountId: id, sendError }
     }
   )

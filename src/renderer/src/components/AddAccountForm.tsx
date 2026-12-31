@@ -11,7 +11,13 @@ import { useAddAccountDraft } from '../store/addAccountDraft'
 import { CancelSignIn } from './CancelSignIn'
 import { GoogleReviewNote } from './GoogleReviewNote'
 import { PresetHint } from './PresetHint'
-import { ToggleSwitch } from './settings/ToggleSwitch'
+import {
+  ACCOUNT_ALERT_STYLE,
+  ACCOUNT_INPUT_CLASS,
+  ACCOUNT_INPUT_STYLE,
+  MailServerAdvancedFields,
+  MailServerHostFields
+} from './MailServerFields'
 import type { Account, AppSettings, OutlookStoreInfo } from '../../../shared/types'
 
 export interface AddAccountFormProps {
@@ -21,24 +27,10 @@ export interface AddAccountFormProps {
   initialSection?: 'add' | 'gmail' | 'microsoft' | 'imap' | 'outlook' | null
   onBeforeOAuth?: () => Promise<boolean>
   onOpenSelfSetup?: () => void
+  onEditExistingAccount?: (accountId: string) => void
   onConnected?: (info: { accountId?: string; email?: string }) => void
   refreshAll: () => Promise<void>
   showToast: (message: string, undo?: () => Promise<void>, durationMs?: number) => void
-}
-
-const INPUT_CLASS =
-  'w-full rounded-lg border px-3 py-2 text-[12.5px] outline-none transition focus:border-[var(--accent)] placeholder:text-[var(--text-muted)]'
-
-const INPUT_STYLE: React.CSSProperties = {
-  background: 'var(--bg-main)',
-  borderColor: 'var(--border-strong)',
-  color: 'var(--text-primary)'
-}
-
-const ALERT_STYLE: React.CSSProperties = {
-  background: 'var(--danger-soft)',
-  borderColor: 'var(--danger)',
-  color: 'var(--danger)'
 }
 
 export const AddAccountForm: React.FC<AddAccountFormProps> = ({
@@ -48,6 +40,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
   initialSection,
   onBeforeOAuth,
   onOpenSelfSetup,
+  onEditExistingAccount,
   onConnected,
   refreshAll,
   showToast
@@ -57,19 +50,21 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
 
   const [lookingUp, setLookingUp] = useState(false)
   const [emailError, setEmailError] = useState<string | null>(null)
+  const [alreadyConnectedAccount, setAlreadyConnectedAccount] = useState<Account | null>(null)
   const [connectingGoogle, setConnectingGoogle] = useState(false)
   const [googleError, setGoogleError] = useState<string | null>(null)
   const [connectingMicrosoft, setConnectingMicrosoft] = useState(false)
   const [microsoftError, setMicrosoftError] = useState<string | null>(null)
   const [connectingImap, setConnectingImap] = useState(false)
   const [imapError, setImapError] = useState<string | null>(null)
+  const [imapExistingAccount, setImapExistingAccount] = useState<Account | null>(null)
 
   const [scanningOutlook, setScanningOutlook] = useState(false)
   const [outlookStores, setOutlookStores] = useState<OutlookStoreInfo[] | null>(null)
   const [outlookError, setOutlookError] = useState<string | null>(null)
   const [connectingOutlookEmail, setConnectingOutlookEmail] = useState<string | null>(null)
 
-  // Track whether the email input is shown on the current step (captured on step entry, never toggled while typing)
+  // Captured on step entry, never toggled while typing so fields never shift
   const [showEmailOnCredentialsStep, setShowEmailOnCredentialsStep] = useState(
     () => (draft.step === 'manual' || draft.step === 'password') && !draft.email.trim()
   )
@@ -92,6 +87,12 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
   const activePreset: MailProviderPreset | undefined = draft.presetId
     ? MAIL_PROVIDER_PRESETS.find((p) => p.id === draft.presetId)
     : undefined
+
+  const findConnectedAccount = (email: string): Account | undefined => {
+    const normalized = email.trim().toLowerCase()
+    if (!normalized) return undefined
+    return accounts.find((a) => !a.isDemo && a.email.toLowerCase() === normalized)
+  }
 
   // Honor explicit provider deep-links (e.g. Sidebar "Reconnect" for a specific provider)
   useEffect(() => {
@@ -166,17 +167,24 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
     lookupSeqRef.current += 1
     setLookingUp(false)
     setEmailError(null)
+    setAlreadyConnectedAccount(null)
     setGoogleError(null)
     setMicrosoftError(null)
     setImapError(null)
+    setImapExistingAccount(null)
     setOutlookError(null)
     draft.setStep('email')
   }
 
-  const applyPresetAndGoToPassword = (preset: MailProviderPreset, domain: string | null, source: 'preset' | 'google-app-password') => {
+  const applyPresetAndGoToPassword = (
+    preset: MailProviderPreset,
+    domain: string | null,
+    source: 'preset' | 'google-app-password'
+  ) => {
     const keepEdits = draft.presetId === preset.id && draft.resolvedDomain === domain && Boolean(draft.imapHost)
     setShowEmailOnCredentialsStep(!draft.email.trim())
     setImapError(null)
+    setImapExistingAccount(null)
     if (keepEdits) {
       draft.patch({ step: 'password', source })
       return
@@ -202,6 +210,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
     const trimmed = draft.email.trim()
     const route = classifyEmailAddress(trimmed)
     if (!route) {
+      setAlreadyConnectedAccount(null)
       setEmailError('Enter a valid email address, like name@example.com.')
       emailInputRef.current?.focus()
       return
@@ -210,6 +219,15 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
     setGoogleError(null)
     setMicrosoftError(null)
     setImapError(null)
+    setImapExistingAccount(null)
+
+    // Offer to open its settings right away if this address is already connected
+    const existing = findConnectedAccount(trimmed)
+    if (existing) {
+      setAlreadyConnectedAccount(existing)
+      return
+    }
+    setAlreadyConnectedAccount(null)
 
     if (route.kind === 'google') {
       const domainChanged = Boolean(draft.resolvedDomain && draft.resolvedDomain !== route.domain)
@@ -455,8 +473,15 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
     const trimmedEmail = draft.email.trim()
     const resolvedImapHost = draft.imapHost.trim()
     const resolvedSmtpHost = draft.smtpHost.trim()
+    setImapExistingAccount(null)
     if (!trimmedEmail || !draft.password) {
       setImapError('Enter your email address and password.')
+      return
+    }
+    const existing = findConnectedAccount(trimmedEmail)
+    if (existing) {
+      setImapExistingAccount(existing)
+      setImapError(`${existing.email} is already connected.`)
       return
     }
     if (!resolvedImapHost || !resolvedSmtpHost) {
@@ -522,40 +547,6 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
     }
   }
 
-  const handleImapPortChange = (raw: string) => {
-    const port = Number(raw) || 0
-    if (port === 143) {
-      draft.patch({ imapPort: port, imapSecure: false })
-    } else if (port === 993) {
-      draft.patch({ imapPort: port, imapSecure: true })
-    } else {
-      draft.patch({ imapPort: port })
-    }
-  }
-
-  const handleSmtpPortChange = (raw: string) => {
-    const port = Number(raw) || 0
-    if (port === 587) {
-      draft.patch({ smtpPort: port, smtpSecure: false })
-    } else if (port === 465) {
-      draft.patch({ smtpPort: port, smtpSecure: true })
-    } else {
-      draft.patch({ smtpPort: port })
-    }
-  }
-
-  const handleImapSecurityChange = (secure: boolean) => {
-    const nextPort =
-      secure && draft.imapPort === 143 ? 993 : !secure && draft.imapPort === 993 ? 143 : draft.imapPort
-    draft.patch({ imapSecure: secure, imapPort: nextPort })
-  }
-
-  const handleSmtpSecurityChange = (secure: boolean) => {
-    const nextPort =
-      secure && draft.smtpPort === 587 ? 465 : !secure && draft.smtpPort === 465 ? 587 : draft.smtpPort
-    draft.patch({ smtpSecure: secure, smtpPort: nextPort })
-  }
-
   // ---- Step 1: Email address first + quiet direct choices ----
   if (draft.step === 'email') {
     const emailInputId = `${idPrefix}-email`
@@ -578,12 +569,13 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
               onChange={(e) => {
                 draft.patch({ email: e.target.value })
                 if (emailError) setEmailError(null)
+                if (alreadyConnectedAccount) setAlreadyConnectedAccount(null)
               }}
               placeholder="name@example.com"
               autoComplete="email"
               aria-label="Email address"
-              className={`${INPUT_CLASS} flex-1`}
-              style={INPUT_STYLE}
+              className={`${ACCOUNT_INPUT_CLASS} flex-1`}
+              style={ACCOUNT_INPUT_STYLE}
             />
             <button
               type="submit"
@@ -596,8 +588,36 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
             </button>
           </div>
           {emailError && (
-            <div role="alert" className="rounded-lg border px-3 py-2 text-[12px]" style={ALERT_STYLE}>
+            <div role="alert" className="rounded-lg border px-3 py-2 text-[12px]" style={ACCOUNT_ALERT_STYLE}>
               {emailError}
+            </div>
+          )}
+          {alreadyConnectedAccount && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[12px]"
+              style={{
+                background: 'var(--accent-soft)',
+                borderColor: 'var(--accent)',
+                color: 'var(--text-primary)'
+              }}
+            >
+              <span>{alreadyConnectedAccount.email} is already connected.</span>
+              {onEditExistingAccount && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetId = alreadyConnectedAccount.id
+                    setAlreadyConnectedAccount(null)
+                    draft.reset()
+                    onEditExistingAccount(targetId)
+                  }}
+                  className="rounded-lg px-2.5 py-1 text-[11.5px] font-semibold text-white transition hover:opacity-90"
+                  style={{ background: 'var(--accent-btn)' }}
+                >
+                  Open account settings
+                </button>
+              )}
             </div>
           )}
         </form>
@@ -658,6 +678,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
               type="button"
               onClick={() => {
                 setImapError(null)
+                setImapExistingAccount(null)
                 setShowEmailOnCredentialsStep(true)
                 draft.patch({
                   step: 'manual',
@@ -741,7 +762,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         )}
 
         {googleError && (
-          <div role="alert" className="rounded-lg border px-3 py-2 text-[12px]" style={ALERT_STYLE}>
+          <div role="alert" className="rounded-lg border px-3 py-2 text-[12px]" style={ACCOUNT_ALERT_STYLE}>
             {googleError}
           </div>
         )}
@@ -812,12 +833,12 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           <p className="mt-0.5 text-[12px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
             {draft.source === 'microsoft-mx' && draft.resolvedDomain
               ? `${draft.resolvedDomain} uses Microsoft for mail. Sign in in your browser to connect your mail, folders and calendar.`
-              : 'Sign in in your browser to connect Outlook.com, Hotmail, Live or Microsoft 365 mail and calendar.'}
+              : 'Sign in in your browser to connect your Outlook.com, Hotmail, Live or Microsoft 365 mail and calendar.'}
           </p>
         </div>
 
         {microsoftError && (
-          <div role="alert" className="rounded-lg border px-3 py-2 text-[12px]" style={ALERT_STYLE}>
+          <div role="alert" className="rounded-lg border px-3 py-2 text-[12px]" style={ACCOUNT_ALERT_STYLE}>
             {microsoftError}
           </div>
         )}
@@ -842,6 +863,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
             type="button"
             onClick={() => {
               setImapError(null)
+              setImapExistingAccount(null)
               setShowEmailOnCredentialsStep(!draft.email.trim())
               draft.patch({
                 step: 'manual',
@@ -915,9 +937,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         ) : outlookStores && outlookStores.length > 0 ? (
           <div className="space-y-2">
             {outlookStores.map((store) => {
-              const alreadyConnected = accounts.some(
-                (a) => !a.isDemo && a.email.toLowerCase() === store.email.toLowerCase()
-              )
+              const existingAcc = findConnectedAccount(store.email)
               const isConnecting = connectingOutlookEmail === store.email
               return (
                 <div
@@ -934,13 +954,25 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
                       {typeof store.inboxCount === 'number' ? ` · ${store.inboxCount} in Inbox` : ''}
                     </div>
                   </div>
-                  {alreadyConnected ? (
-                    <span
-                      className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium"
-                      style={{ color: 'var(--success)' }}
-                    >
-                      <Check size={13} /> Connected
-                    </span>
+                  {existingAcc ? (
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span
+                        className="inline-flex items-center gap-1 text-[11.5px] font-medium"
+                        style={{ color: 'var(--success)' }}
+                      >
+                        <Check size={13} /> Connected
+                      </span>
+                      {onEditExistingAccount && (
+                        <button
+                          type="button"
+                          onClick={() => onEditExistingAccount(existingAcc.id)}
+                          className="rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+                          style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                        >
+                          Open account settings
+                        </button>
+                      )}
+                    </div>
                   ) : (
                     <button
                       type="button"
@@ -959,7 +991,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         ) : null}
 
         {outlookError && (
-          <div role="alert" className="rounded-lg border px-3 py-2 text-[12px]" style={ALERT_STYLE}>
+          <div role="alert" className="rounded-lg border px-3 py-2 text-[12px]" style={ACCOUNT_ALERT_STYLE}>
             {outlookError}
           </div>
         )}
@@ -973,20 +1005,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
   const dnsFoundBoth = isDnsDiscovered && Boolean(draft.imapHost.trim() && draft.smtpHost.trim())
   const trimmedEmail = draft.email.trim()
   const manualEmailId = `${idPrefix}-manual-email`
-  const imapHostId = `${idPrefix}-imap-host`
-  const smtpHostId = `${idPrefix}-smtp-host`
   const passwordId = `${idPrefix}-password`
-  const accountNameId = `${idPrefix}-account-name`
-  const imapPortId = `${idPrefix}-imap-port`
-  const imapSecurityId = `${idPrefix}-imap-security`
-  const smtpPortId = `${idPrefix}-smtp-port`
-  const smtpSecurityId = `${idPrefix}-smtp-security`
-  const smtpUserId = `${idPrefix}-smtp-user`
-  const smtpPassId = `${idPrefix}-smtp-pass`
-  const caldavUrlId = `${idPrefix}-caldav-url`
-  const caldavUserId = `${idPrefix}-caldav-user`
-  const caldavPassId = `${idPrefix}-caldav-pass`
-  const icsFeedId = `${idPrefix}-ics-feed`
 
   return (
     <form
@@ -1048,7 +1067,11 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
 
       {showEmailOnCredentialsStep && (
         <div className="space-y-1">
-          <label htmlFor={manualEmailId} className="block text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
+          <label
+            htmlFor={manualEmailId}
+            className="block text-[12px] font-medium"
+            style={{ color: 'var(--text-primary)' }}
+          >
             Email address
           </label>
           <input
@@ -1057,59 +1080,29 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
             type="email"
             required
             value={draft.email}
-            onChange={(e) => draft.patch({ email: e.target.value })}
+            onChange={(e) => {
+              draft.patch({ email: e.target.value })
+              if (imapExistingAccount) setImapExistingAccount(null)
+            }}
             placeholder="name@example.com"
             autoComplete="email"
             aria-label="Email address"
-            className={INPUT_CLASS}
-            style={INPUT_STYLE}
+            className={ACCOUNT_INPUT_CLASS}
+            style={ACCOUNT_INPUT_STYLE}
           />
         </div>
       )}
 
       {isManualStep && (
-        <div className="space-y-3">
-          <div className="space-y-1">
-            <label htmlFor={imapHostId} className="block text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
-              Incoming server (IMAP)
-            </label>
-            <p className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-              Where EveryBox checks for new mail (often starts with imap. or mail.).
-            </p>
-            <input
-              ref={imapHostInputRef}
-              id={imapHostId}
-              type="text"
-              required
-              value={draft.imapHost}
-              onChange={(e) => draft.patch({ imapHost: e.target.value })}
-              placeholder="imap.example.com"
-              aria-label="Incoming server (IMAP)"
-              className={INPUT_CLASS}
-              style={INPUT_STYLE}
-            />
-          </div>
-
-          <div className="space-y-1">
-            <label htmlFor={smtpHostId} className="block text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
-              Outgoing server (SMTP)
-            </label>
-            <p className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-              Where EveryBox sends mail you write (often starts with smtp. or mail.).
-            </p>
-            <input
-              id={smtpHostId}
-              type="text"
-              required
-              value={draft.smtpHost}
-              onChange={(e) => draft.patch({ smtpHost: e.target.value })}
-              placeholder="smtp.example.com"
-              aria-label="Outgoing server (SMTP)"
-              className={INPUT_CLASS}
-              style={INPUT_STYLE}
-            />
-          </div>
-        </div>
+        <MailServerHostFields
+          idPrefix={idPrefix}
+          imapHost={draft.imapHost}
+          smtpHost={draft.smtpHost}
+          onChange={(partial) => draft.patch(partial)}
+          imapInputRef={imapHostInputRef}
+          required
+          showExplanations
+        />
       )}
 
       <div className="space-y-1">
@@ -1126,12 +1119,12 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           placeholder={activePreset?.id === 'gmail-imap' ? '16-letter App Password' : 'Password or App Password'}
           autoComplete="current-password"
           aria-label={activePreset?.id === 'gmail-imap' ? 'App Password' : 'Password'}
-          className={INPUT_CLASS}
-          style={INPUT_STYLE}
+          className={ACCOUNT_INPUT_CLASS}
+          style={ACCOUNT_INPUT_STYLE}
         />
       </div>
 
-      {/* Collapsible More settings (ports, security, separate sending credentials, calendar) */}
+      {/* Collapsible More settings (shared server/port/security/sending/calendar fields) */}
       <div
         className="rounded-xl border px-3 py-2.5"
         style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
@@ -1152,255 +1145,37 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         </button>
 
         {draft.moreSettingsOpen && (
-          <div className="mt-3 space-y-3 border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
-            <div className="space-y-1">
-              <label htmlFor={accountNameId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                Account name (optional)
-              </label>
-              <input
-                id={accountNameId}
-                type="text"
-                value={draft.name}
-                onChange={(e) => draft.patch({ name: e.target.value })}
-                placeholder="Work or Personal"
-                aria-label="Account name"
-                className={INPUT_CLASS}
-                style={INPUT_STYLE}
-              />
-            </div>
-
-            {!isManualStep && (
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <label htmlFor={imapHostId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                    Incoming server (IMAP)
-                  </label>
-                  <input
-                    id={imapHostId}
-                    type="text"
-                    value={draft.imapHost}
-                    onChange={(e) => draft.patch({ imapHost: e.target.value })}
-                    aria-label="Incoming server (IMAP)"
-                    className={INPUT_CLASS}
-                    style={INPUT_STYLE}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor={smtpHostId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                    Outgoing server (SMTP)
-                  </label>
-                  <input
-                    id={smtpHostId}
-                    type="text"
-                    value={draft.smtpHost}
-                    onChange={(e) => draft.patch({ smtpHost: e.target.value })}
-                    aria-label="Outgoing server (SMTP)"
-                    className={INPUT_CLASS}
-                    style={INPUT_STYLE}
-                  />
-                </div>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="space-y-1">
-                <label htmlFor={imapPortId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  Incoming port (IMAP)
-                </label>
-                <input
-                  id={imapPortId}
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={draft.imapPort}
-                  onChange={(e) => handleImapPortChange(e.target.value)}
-                  aria-label="Incoming port"
-                  className={INPUT_CLASS}
-                  style={INPUT_STYLE}
-                />
-              </div>
-              <div className="space-y-1">
-                <label htmlFor={imapSecurityId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  Incoming security
-                </label>
-                <select
-                  id={imapSecurityId}
-                  value={draft.imapSecure ? 'ssl' : 'starttls'}
-                  onChange={(e) => handleImapSecurityChange(e.target.value === 'ssl')}
-                  aria-label="Incoming security"
-                  className={INPUT_CLASS}
-                  style={INPUT_STYLE}
-                >
-                  <option value="ssl">Encrypted (SSL/TLS)</option>
-                  <option value="starttls">Upgrade to encrypted (STARTTLS)</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="space-y-1">
-                <label htmlFor={smtpPortId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  Outgoing port (SMTP)
-                </label>
-                <input
-                  id={smtpPortId}
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={draft.smtpPort}
-                  onChange={(e) => handleSmtpPortChange(e.target.value)}
-                  aria-label="Outgoing port"
-                  className={INPUT_CLASS}
-                  style={INPUT_STYLE}
-                />
-              </div>
-              <div className="space-y-1">
-                <label htmlFor={smtpSecurityId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  Outgoing security
-                </label>
-                <select
-                  id={smtpSecurityId}
-                  value={draft.smtpSecure ? 'ssl' : 'starttls'}
-                  onChange={(e) => handleSmtpSecurityChange(e.target.value === 'ssl')}
-                  aria-label="Outgoing security"
-                  className={INPUT_CLASS}
-                  style={INPUT_STYLE}
-                >
-                  <option value="ssl">Encrypted (SSL/TLS)</option>
-                  <option value="starttls">Upgrade to encrypted (STARTTLS)</option>
-                </select>
-              </div>
-            </div>
-
-            {/* Separate sending credentials */}
-            <div className="space-y-2 border-t pt-2.5" style={{ borderColor: 'var(--border-subtle)' }}>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                  Use a different username or password for sending
-                </span>
-                <ToggleSwitch
-                  checked={draft.smtpSeparateAuth}
-                  ariaLabel="Use a different username or password for sending"
-                  testId="separate-smtp-auth-toggle"
-                  onChange={(checked) => draft.patch({ smtpSeparateAuth: checked })}
-                />
-              </div>
-              {draft.smtpSeparateAuth && (
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <label htmlFor={smtpUserId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                      Sending username
-                    </label>
-                    <input
-                      id={smtpUserId}
-                      type="text"
-                      value={draft.smtpUsername}
-                      onChange={(e) => draft.patch({ smtpUsername: e.target.value })}
-                      placeholder="name@example.com"
-                      aria-label="Sending username"
-                      className={INPUT_CLASS}
-                      style={INPUT_STYLE}
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label htmlFor={smtpPassId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                      Sending password
-                    </label>
-                    <input
-                      id={smtpPassId}
-                      type="password"
-                      value={draft.smtpPassword}
-                      onChange={(e) => draft.patch({ smtpPassword: e.target.value })}
-                      placeholder="Sending password"
-                      aria-label="Sending password"
-                      className={INPUT_CLASS}
-                      style={INPUT_STYLE}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Calendar address & feed */}
-            <div className="space-y-2.5 border-t pt-2.5" style={{ borderColor: 'var(--border-subtle)' }}>
-              <div className="space-y-1">
-                <label htmlFor={caldavUrlId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  Calendar address (CalDAV)
-                </label>
-                <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  Optional address from your mail provider for two-way calendar sync.
-                </p>
-                <input
-                  id={caldavUrlId}
-                  type="text"
-                  value={draft.caldavUrl}
-                  onChange={(e) => draft.patch({ caldavUrl: e.target.value })}
-                  placeholder="https://caldav.example.com"
-                  aria-label="Calendar address (CalDAV)"
-                  className={INPUT_CLASS}
-                  style={INPUT_STYLE}
-                />
-              </div>
-
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <label htmlFor={caldavUserId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                    Calendar username (optional)
-                  </label>
-                  <input
-                    id={caldavUserId}
-                    type="text"
-                    value={draft.caldavUsername}
-                    onChange={(e) => draft.patch({ caldavUsername: e.target.value })}
-                    placeholder="Same as email if blank"
-                    aria-label="Calendar username"
-                    className={INPUT_CLASS}
-                    style={INPUT_STYLE}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor={caldavPassId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                    Calendar password (optional)
-                  </label>
-                  <input
-                    id={caldavPassId}
-                    type="password"
-                    value={draft.caldavPassword}
-                    onChange={(e) => draft.patch({ caldavPassword: e.target.value })}
-                    placeholder="Same as mail if blank"
-                    aria-label="Calendar password"
-                    className={INPUT_CLASS}
-                    style={INPUT_STYLE}
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <label htmlFor={icsFeedId} className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  Calendar feed (ICS)
-                </label>
-                <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  Optional read-only web address for a shared calendar.
-                </p>
-                <input
-                  id={icsFeedId}
-                  type="text"
-                  value={draft.icsFeedUrl}
-                  onChange={(e) => draft.patch({ icsFeedUrl: e.target.value })}
-                  placeholder="https://example.com/calendar.ics"
-                  aria-label="Calendar feed (ICS)"
-                  className={INPUT_CLASS}
-                  style={INPUT_STYLE}
-                />
-              </div>
-            </div>
+          <div className="mt-3 border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
+            <MailServerAdvancedFields
+              idPrefix={idPrefix}
+              values={draft}
+              onChange={(partial) => draft.patch(partial)}
+              includeAccountName
+              includeServerHosts={!isManualStep}
+            />
           </div>
         )}
       </div>
 
       {imapError && (
-        <div role="alert" className="rounded-lg border px-3 py-2 text-[12px]" style={ALERT_STYLE}>
-          {imapError}
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[12px]" style={ACCOUNT_ALERT_STYLE}>
+          <span>{imapError}</span>
+          {imapExistingAccount && onEditExistingAccount && (
+            <button
+              type="button"
+              onClick={() => {
+                const targetId = imapExistingAccount.id
+                setImapExistingAccount(null)
+                setImapError(null)
+                draft.reset()
+                onEditExistingAccount(targetId)
+              }}
+              className="rounded-lg px-2.5 py-1 text-[11.5px] font-semibold text-white transition hover:opacity-90"
+              style={{ background: 'var(--accent-btn)' }}
+            >
+              Open account settings
+            </button>
+          )}
         </div>
       )}
 

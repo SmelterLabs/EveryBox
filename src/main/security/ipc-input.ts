@@ -98,6 +98,9 @@ export function newCredentialDestinations(prev: Account, next: Account): string[
   if (prev.imapSecure !== false && next.imapSecure === false && next.imapPort !== prev.imapPort) {
     changes.push(`incoming mail on port ${next.imapPort} without required encryption`)
   }
+  if (prev.smtpSecure !== false && next.smtpSecure === false && next.smtpPort !== prev.smtpPort) {
+    changes.push(`outgoing mail on port ${next.smtpPort} without required encryption`)
+  }
   return changes
 }
 

@@ -300,6 +300,7 @@ interface AppState {
   settingsOpen: boolean
   settingsInitialTab: 'accounts' | 'phone' | 'ai' | 'general' | 'themes' | 'shortcuts' | 'privacy' | 'snippets' | 'mcp' | 'updates'
   settingsInitialSection: 'add' | 'gmail' | 'microsoft' | 'imap' | 'outlook' | 'developer' | null
+  settingsEditAccountId: string | null
   composer: ComposerState
   toast: {
     id: number
@@ -470,7 +471,8 @@ interface AppState {
   closeConfirm: () => void
   openSettings: (
     tab?: AppState['settingsInitialTab'],
-    section?: AppState['settingsInitialSection']
+    section?: AppState['settingsInitialSection'],
+    editAccountId?: string | null
   ) => void
   closeSettings: () => void
   openComposer: (partial?: Partial<ComposerState>) => void
@@ -1589,6 +1591,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   settingsOpen: false,
   settingsInitialTab: 'accounts',
   settingsInitialSection: null,
+  settingsEditAccountId: null,
   composer: {
     open: false,
     minimized: false,
@@ -3930,9 +3933,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   setShortcutHelpOpen: (v) => set({ shortcutHelpOpen: v }),
   openConfirm: (dialog) => set({ confirmDialog: dialog }),
   closeConfirm: () => set({ confirmDialog: null }),
-  openSettings: (tab = 'accounts', section = null) =>
-    set({ settingsOpen: true, settingsInitialTab: tab, settingsInitialSection: section }),
-  closeSettings: () => set({ settingsOpen: false, settingsInitialSection: null }),
+  openSettings: (tab = 'accounts', section = null, editAccountId = null) =>
+    set({
+      settingsOpen: true,
+      settingsInitialTab: tab,
+      settingsInitialSection: section,
+      settingsEditAccountId: editAccountId
+    }),
+  closeSettings: () =>
+    set({ settingsOpen: false, settingsInitialSection: null, settingsEditAccountId: null }),
 
   openComposer: (partial) => {
     const current = get().composer
