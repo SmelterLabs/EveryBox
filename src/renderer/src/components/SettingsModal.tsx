@@ -41,6 +41,7 @@ const SettingsModalContent: React.FC = () => {
     settingsOpen,
     settingsInitialTab,
     settingsInitialSection,
+    settingsEditAccountId,
     closeSettings,
     settings,
     accounts,
@@ -60,6 +61,7 @@ const SettingsModalContent: React.FC = () => {
       settingsOpen: s.settingsOpen,
       settingsInitialTab: s.settingsInitialTab,
       settingsInitialSection: s.settingsInitialSection,
+      settingsEditAccountId: s.settingsEditAccountId,
       closeSettings: s.closeSettings,
       settings: s.settings,
       accounts: s.accounts,
@@ -381,6 +383,7 @@ const SettingsModalContent: React.FC = () => {
                 setDraft={setDraft}
                 accounts={accounts}
                 initialSection={settingsInitialSection}
+                initialEditAccountId={settingsEditAccountId}
                 settingsOpen={settingsOpen}
                 updateAndSave={updateAndSave}
                 refreshAll={refreshAll}

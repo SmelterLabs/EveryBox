@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Start with your email address to add an account:** Both the welcome screen and **Settings › Accounts** now share one short add-account flow. Enter your email address and EveryBox routes Gmail and Google Workspace to Google sign-in, Outlook.com/Hotmail/Live/MSN and Microsoft 365 to Microsoft sign-in, known providers directly to a password prompt, and custom domains through local DNS lookup (showing any discovered servers before connecting, or asking in plain words for the incoming and outgoing server names). Developer OAuth/app-registration setup sits behind one closed **Set this up myself** section in Settings, and adding an account now comes before Email Signatures.
+- **Edit a connected account without removing it:** Every connected account now has **Edit** in **Settings › Accounts**, **Account settings…** in the sidebar right-click menu, and direct edit links from sidebar error states or duplicate-address prompts. Update passwords, incoming/outgoing servers, calendar addresses, display names, or browser sign-in without losing local mail, folders, drafts, signatures, rules, or outbox items; EveryBox tests what changed first, keeps working settings on failure, and offers **Save anyway** only for outgoing mail or calendar failures.
+- **Calendar checks during account setup and editing:** EveryBox now checks your calendar address (CalDAV, including bare server names via `/.well-known/caldav` discovery) or calendar feed (ICS) side by side with outgoing mail during setup and editing, reporting a plain-English 3-check result list ("Mail arrives", "Sending works", "Calendar connected: …", or "Calendar is kept on this computer") and linking directly to **Edit account settings** if a calendar or sending check fails.
+
+### Changed
+- **First launch opens on a welcome screen instead of sample mail:** A fresh profile now starts on the welcome screen across all three looks (EveryBox, Outlook Classic, and Gmail) with plain-English wording and **Look around with sample mail first** as an on-demand choice. When sample mail is loaded, a clear banner explains that the messages are made up and lets you connect your email or clear the samples back to the welcome screen. Existing profiles are unchanged, and newly connected accounts show live arrival progress while mail downloads.
+
 ## [0.7.1] - 2026-12-31
 
 ### Added

@@ -9,6 +9,7 @@ import { modKeyPrefix } from '../utils/platform'
 import { ContextMenu, type ContextMenuState } from './ContextMenu'
 import { AccountBadge } from './AccountIcon'
 import { EmptyAccountsWelcome } from './EmptyAccountsWelcome'
+import { formatArrivingSummary, getArrivingAccounts } from './MailArrivingNotice'
 import { TodayBriefSkeleton, TodayWaitingSkeleton } from './Skeletons'
 import {
   AgentCliStatusBanner,
@@ -24,6 +25,7 @@ export const TodayBrief: React.FC = React.memo(function TodayBrief() {
     settings,
     accounts,
     activeAccountIds,
+    accountSyncProgress,
     activeMailbox,
     counts,
     threads,
@@ -46,6 +48,7 @@ export const TodayBrief: React.FC = React.memo(function TodayBrief() {
       settings: s.settings,
       accounts: s.accounts,
       activeAccountIds: s.activeAccountIds,
+      accountSyncProgress: s.accountSyncProgress,
       activeMailbox: s.activeMailbox,
       counts: s.counts,
       threads: s.threads,
@@ -225,10 +228,28 @@ export const TodayBrief: React.FC = React.memo(function TodayBrief() {
           ))}
         </div>
         <h1 className="mt-1.5 text-[28px] font-semibold tracking-tight">{headingGreeting}</h1>
-        <p className="mt-1.5 text-[13.5px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-          {counts.people || 0} conversation{counts.people === 1 ? '' : 's'} from people need you, and{' '}
-          {counts.updates || 0} update{counts.updates === 1 ? '' : 's'} are unread.
-        </p>
+        {(() => {
+          const arrivingAccounts = getArrivingAccounts(accounts, activeAccountIds, accountSyncProgress)
+          if (arrivingAccounts.length > 0 && threads.length === 0 && (counts.inbox || 0) === 0) {
+            return (
+              <p
+                data-testid="today-brief-arriving"
+                role="status"
+                aria-live="polite"
+                className="mt-1.5 text-[13.5px] tabular-nums"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                {formatArrivingSummary(arrivingAccounts[0])}
+              </p>
+            )
+          }
+          return (
+            <p className="mt-1.5 text-[13.5px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+              {counts.people || 0} conversation{counts.people === 1 ? '' : 's'} from people need you, and{' '}
+              {counts.updates || 0} update{counts.updates === 1 ? '' : 's'} are unread.
+            </p>
+          )
+        })()}
 
         {/* Primary Action Buttons (Exact Glassmail brief-dark layout) */}
         <div className="mt-5 flex flex-wrap items-center gap-2.5">

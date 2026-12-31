@@ -53,7 +53,9 @@ import { SubscriptionsView } from '../SubscriptionsView'
 import { AutopilotView } from '../AutopilotView'
 import { AssistantView } from '../AssistantView'
 import { EmptyAccountsWelcome } from '../EmptyAccountsWelcome'
+import { useAddAccountDraft } from '../../store/addAccountDraft'
 import { DemoModeBanner } from '../DemoModeBanner'
+import { getArrivingAccounts, MailArrivingBanner, MailArrivingEmptyState } from '../MailArrivingNotice'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
 import { SearchBarInput } from '../SearchBarInput'
 import { AISetupCard, isRendererAIUnconfigured } from '../AISetupCard'
@@ -347,6 +349,7 @@ function avatarColor(str: string): string {
 export const GmailShell: React.FC<{
   searchInputRef: React.RefObject<HTMLInputElement | null>
 }> = React.memo(function GmailShell({ searchInputRef }) {
+  const holdWelcome = useAddAccountDraft((s) => s.holdWelcome)
   const {
     settings,
     accounts,
@@ -366,6 +369,7 @@ export const GmailShell: React.FC<{
     sidebarVisible,
     assistantOpen,
     isSyncing,
+    accountSyncProgress,
     setSidebarVisible,
     setActiveView,
     setActiveMailbox,
@@ -422,6 +426,7 @@ export const GmailShell: React.FC<{
       sidebarVisible: s.sidebarVisible,
       assistantOpen: s.assistantOpen,
       isSyncing: s.isSyncing,
+      accountSyncProgress: s.accountSyncProgress,
       setSidebarVisible: s.setSidebarVisible,
       setActiveView: s.setActiveView,
       setActiveMailbox: s.setActiveMailbox,
@@ -1987,7 +1992,7 @@ export const GmailShell: React.FC<{
             </ErrorBoundary>
           )}
           {(activeView === 'mail' || activeView === 'assistant') && (
-            accounts.length === 0 ? (
+            settings !== null && (accounts.length === 0 || holdWelcome) ? (
               <EmptyAccountsWelcome />
             ) : (
             <>
@@ -2127,12 +2132,22 @@ export const GmailShell: React.FC<{
                     className="flex-1 overflow-y-auto"
                     {...listHoverContainerProps}
                   >
-                    {threads.length === 0 ? (
-                      <div className="p-12 text-center text-[13.5px]" style={{ color: g.textMuted }}>
-                        No conversations in {activeFolderName || activeMailbox}.
-                      </div>
-                    ) : (
-                      groupedThreads.map(([bucket, items]) => {
+                    {(() => {
+                      const arrivingAccounts = getArrivingAccounts(accounts, activeAccountIds, accountSyncProgress)
+                      if (threads.length === 0) {
+                        if (arrivingAccounts.length > 0 && !hasSearchQuery) {
+                          return <MailArrivingEmptyState arriving={arrivingAccounts} />
+                        }
+                        return (
+                          <div className="p-12 text-center text-[13.5px]" style={{ color: g.textMuted }}>
+                            No conversations in {activeFolderName || activeMailbox}.
+                          </div>
+                        )
+                      }
+                      return (
+                        <>
+                          {arrivingAccounts.length > 0 && <MailArrivingBanner arriving={arrivingAccounts} />}
+                          {groupedThreads.map(([bucket, items]) => {
                         const isCollapsed = bucket ? Boolean(collapsedGroups[bucket]) : false
                         return (
                           <div key={bucket || 'all'}>
@@ -2190,8 +2205,10 @@ export const GmailShell: React.FC<{
                               })}
                           </div>
                         )
-                      })
-                    )}
+                      })}
+                        </>
+                      )
+                    })()}
                   </div>
                   </div>
                 </section>

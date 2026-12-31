@@ -370,9 +370,7 @@ export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar
 
   const handleReconnectAccount = async (acc: Account) => {
     if (acc.provider !== 'gmail' && acc.provider !== 'microsoft') {
-      const section = acc.provider === 'imap' ? 'imap' : acc.provider === 'outlook-local' ? 'outlook' : undefined
-      openSettings('accounts', section)
-      showToast(`Update credentials for ${acc.name} in Settings`)
+      openSettings('accounts', null, acc.id)
       return
     }
     setBusySyncAccountIds((prev) => ({ ...prev, [acc.id]: 'reconnect' }))
@@ -584,7 +582,7 @@ export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar
       {
         label: 'Account settings…',
         icon: <Settings size={13} />,
-        onClick: () => openSettings('accounts')
+        onClick: () => openSettings('accounts', null, acc.id)
       }
     ]
     setContextMenu({ x: e.clientX, y: e.clientY, items })
@@ -1944,23 +1942,43 @@ export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar
                           {busySyncAction === 'reconnect' ? 'Reconnecting…' : 'Reconnect'}
                         </button>
                       ) : (
-                        <button
-                          type="button"
-                          disabled={Boolean(busySyncAction) || isSyncing}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void handleRetryAccountSync(acc)
-                          }}
-                          aria-label={`Retry sync for ${acc.name}`}
-                          className="shrink-0 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition hover:bg-[var(--bg-hover)] disabled:opacity-60"
-                          style={{
-                            borderColor: 'rgba(240, 96, 96, 0.45)',
-                            color: 'var(--danger)',
-                            background: 'var(--bg-main)'
-                          }}
-                        >
-                          {busySyncAction === 'retry' ? 'Retrying…' : 'Retry'}
-                        </button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {!acc.isDemo && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                openSettings('accounts', null, acc.id)
+                              }}
+                              aria-label={`Edit settings for ${acc.name}`}
+                              className="shrink-0 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition hover:bg-[var(--bg-hover)]"
+                              style={{
+                                borderColor: 'rgba(240, 96, 96, 0.45)',
+                                color: 'var(--danger)',
+                                background: 'var(--bg-main)'
+                              }}
+                            >
+                              Settings
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={Boolean(busySyncAction) || isSyncing}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void handleRetryAccountSync(acc)
+                            }}
+                            aria-label={`Retry sync for ${acc.name}`}
+                            className="shrink-0 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                            style={{
+                              borderColor: 'rgba(240, 96, 96, 0.45)',
+                              color: 'var(--danger)',
+                              background: 'var(--bg-main)'
+                            }}
+                          >
+                            {busySyncAction === 'retry' ? 'Retrying…' : 'Retry'}
+                          </button>
+                        </div>
                       )}
                     </div>
                   )}

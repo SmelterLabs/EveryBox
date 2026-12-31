@@ -375,6 +375,7 @@ describe('Main-process IPC confirmation gates & icon-probe lifecycle', () => {
       expect(((await listVoices(trustedEvent)) as Array<{ id: string }>).some((v) => v.id === 'voice-test-1')).toBe(false)
 
       // 6. mail:move-to-account requires confirmation for cross-account move
+      await electronState.ipcHandlers.get('accounts:restore-demo')!(trustedEvent)
       const accounts = (await (electronState.ipcHandlers.get('accounts:list')!(trustedEvent))) as Array<{ id: string }>
       expect(accounts.length).toBeGreaterThanOrEqual(2)
       const srcThreads = (await (electronState.ipcHandlers.get('mail:list-threads')!(trustedEvent, {

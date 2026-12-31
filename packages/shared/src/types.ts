@@ -150,6 +150,82 @@ export interface SyncAllResult {
   accounts: SyncAllAccountResult[]
 }
 
+export interface AccountSyncProgress {
+  accountId: string
+  email: string
+  name: string
+  stage: 'connecting' | 'downloading'
+  messagesArrived: number
+  done?: boolean
+}
+
+export interface DiscoveredMailServers {
+  imapHost?: string
+  imapPort?: number
+  imapSecure?: boolean
+  smtpHost?: string
+  smtpPort?: number
+  smtpSecure?: boolean
+}
+
+export type MailDiscoveryResult =
+  | { kind: 'google'; domain: string; servers?: DiscoveredMailServers }
+  | { kind: 'microsoft'; domain: string; servers?: DiscoveredMailServers }
+  | { kind: 'imap'; domain: string; servers: DiscoveredMailServers }
+  | { kind: 'manual'; domain: string }
+
+export interface EditAccountInput {
+  accountId: string
+  name: string
+  password?: string
+  imapHost?: string
+  imapPort?: number
+  imapSecure?: boolean
+  smtpHost?: string
+  smtpPort?: number
+  smtpSecure?: boolean
+  smtpSeparateAuth?: boolean
+  smtpUsername?: string
+  smtpPassword?: string
+  caldavUrl?: string
+  caldavUsername?: string
+  caldavPassword?: string
+  icsFeedUrl?: string
+  outlookFocusedMode?: OutlookFocusedMode
+  allowOutgoingOrCalendarFailure?: boolean
+}
+
+export type AccountCheckStatus = 'ok' | 'warning' | 'error' | 'local'
+
+export interface AccountCheckResult {
+  part: 'incoming' | 'outgoing' | 'calendar'
+  status: AccountCheckStatus
+  summary: string
+  calendars?: string[]
+}
+
+export interface AddImapAccountResult {
+  ok: boolean
+  accountId?: string
+  error?: string
+  /** Mail arrives, but sending failed */
+  sendError?: string
+  /** Mail arrives, but calendar check failed */
+  calendarError?: string
+  /** Short plain-English results for incoming, outgoing, and calendar checks */
+  checks?: AccountCheckResult[]
+}
+
+export interface EditAccountResult {
+  ok: boolean
+  error?: string
+  failedPart?: 'incoming' | 'outgoing' | 'calendar' | 'confirmation' | 'other'
+  canSaveAnyway?: boolean
+  saveAnywayWarning?: string
+  /** Short plain-English results for the checks that ran */
+  checks?: AccountCheckResult[]
+}
+
 export interface Account {
   id: string
   provider: AccountProvider

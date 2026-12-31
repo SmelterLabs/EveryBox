@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type {
   AIStreamEvent,
   Account,
+  AccountSyncProgress,
+  AddImapAccountResult,
   AppSettings,
   AppUpdateApplyOptions,
   AppUpdateApplyResult,
@@ -29,6 +31,8 @@ import type {
   DecisionAISettings,
   DecisionProviderTestResult,
   DeletedThreadFolder,
+  EditAccountInput,
+  EditAccountResult,
   Folder,
   FolderCreateInput,
   FolderCrudIpcAPI,
@@ -43,6 +47,7 @@ import type {
   HabitSuggestionSample,
   ImplicitCalendarEvent,
   LocalAIStatus,
+  MailDiscoveryResult,
   MailMutationResult,
   MailboxId,
   OutlookCalendarInfo,
@@ -82,6 +87,13 @@ const api = {
     ipcRenderer.on('glassmail:data-updated', handler)
     return () => {
       ipcRenderer.removeListener('glassmail:data-updated', handler)
+    }
+  },
+  onSyncProgress: (cb: (progress: AccountSyncProgress) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, progress: AccountSyncProgress) => cb(progress)
+    ipcRenderer.on('accounts:sync-progress', handler)
+    return () => {
+      ipcRenderer.removeListener('accounts:sync-progress', handler)
     }
   },
   onFocusThread: (cb: (threadId: string) => void): (() => void) => {
@@ -138,10 +150,14 @@ const api = {
   }> => ipcRenderer.invoke('accounts:import-google-oauth-json'),
   deleteAccount: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('accounts:delete', id),
   updateAccount: (account: Account): Promise<{ ok: boolean }> => ipcRenderer.invoke('accounts:update', account),
+  editAccount: (input: EditAccountInput): Promise<EditAccountResult> =>
+    ipcRenderer.invoke('accounts:edit', input),
   reorderAccounts: (accountIds: string[]): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('accounts:reorder', accountIds),
-  connectGmail: (): Promise<{ ok: boolean; accountId?: string; email?: string; error?: string }> =>
-    ipcRenderer.invoke('accounts:connect-gmail'),
+  discoverMailAccount: (emailOrDomain: string): Promise<MailDiscoveryResult> =>
+    ipcRenderer.invoke('accounts:discover-mail', emailOrDomain),
+  connectGmail: (loginHint?: string): Promise<{ ok: boolean; accountId?: string; email?: string; error?: string }> =>
+    ipcRenderer.invoke('accounts:connect-gmail', loginHint),
   /** Ends a Google or Microsoft sign-in that still waits for the browser. */
   cancelSignIn: (): Promise<void> => ipcRenderer.invoke('accounts:cancel-sign-in'),
   /** Opens the Microsoft sign-in page; `loginHint` is the address of an account that has to sign in again. */
@@ -149,9 +165,7 @@ const api = {
     loginHint?: string
   ): Promise<{ ok: boolean; accountId?: string; email?: string; needsClientId?: boolean; error?: string }> =>
     ipcRenderer.invoke('accounts:connect-microsoft', loginHint),
-  addImapAccount: (
-    input: Record<string, unknown>
-  ): Promise<{ ok: boolean; accountId?: string; error?: string; /** Mail arrives, but sending failed */ sendError?: string }> =>
+  addImapAccount: (input: Record<string, unknown>): Promise<AddImapAccountResult> =>
     ipcRenderer.invoke('accounts:add-imap', input),
   listOutlookStores: (): Promise<{ available: boolean; stores: OutlookStoreInfo[]; error?: string }> =>
     ipcRenderer.invoke('accounts:list-outlook-stores'),

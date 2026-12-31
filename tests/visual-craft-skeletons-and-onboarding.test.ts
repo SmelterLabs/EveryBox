@@ -11,6 +11,7 @@ import { TriageView } from '../src/renderer/src/components/TriageView'
 import { SubscriptionsView } from '../src/renderer/src/components/SubscriptionsView'
 import { EmptyAccountsWelcome } from '../src/renderer/src/components/EmptyAccountsWelcome'
 import { DemoModeBanner } from '../src/renderer/src/components/DemoModeBanner'
+import { useAddAccountDraft } from '../src/renderer/src/store/addAccountDraft'
 import { useAppStore } from '../src/renderer/src/store/useAppStore'
 import type { Account, AppSettings, ThreadDetail, ThreadSummary } from '../src/shared/types'
 
@@ -222,6 +223,7 @@ describe('Loading skeletons, visual hierarchy, semantic tokens, and onboarding',
       root.unmount()
     })
     container.remove()
+    useAddAccountDraft.getState().reset()
     useAppStore.setState(initialState, true)
     vi.restoreAllMocks()
   })
@@ -437,7 +439,8 @@ describe('Loading skeletons, visual hierarchy, semantic tokens, and onboarding',
     expect(metaRight!.className).toContain('group-hover:opacity-0')
   })
 
-  it('upgrades EmptyAccountsWelcome with Nordic Prism mark, 3-point value strip, and direct quick-connect', async () => {
+  it('upgrades EmptyAccountsWelcome with Nordic Prism mark, 3-point value strip, and address-first quick-connect', async () => {
+    useAddAccountDraft.getState().reset()
     const api = installMockGlassmail()
     const openSettings = vi.fn()
     const refreshAll = vi.fn().mockResolvedValue(undefined)
@@ -447,20 +450,22 @@ describe('Loading skeletons, visual hierarchy, semantic tokens, and onboarding',
       root.render(React.createElement(EmptyAccountsWelcome))
     })
 
-    // Nordic Prism brand mark & 3-point value strip
+    // Nordic Prism brand mark, 3-point plain-English value strip, and address-first prompt
     const logo = container.querySelector('img[alt="EveryBox"]')
     expect(logo).not.toBeNull()
-    expect(container.textContent).toContain('Multi-account focus')
-    expect(container.textContent).toContain('Combined calendar')
-    expect(container.textContent).toContain('Private AI, $0 extra')
+    expect(container.textContent).toContain('All your inboxes together')
+    expect(container.textContent).toContain('One calendar for everything')
+    expect(container.textContent).toContain('Optional writing help')
+    expect(container.textContent).toContain('What is your email address?')
+    expect(container.textContent).toContain('Look around with sample mail first')
 
-    // Clicking "Connect Gmail" opens inline quick-connect instead of dumping into Settings
-    const gmailBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Connect Gmail')
+    // Clicking direct "Google" opens inline sign-in instead of dumping into Settings
+    const googleBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Google'
     )
-    expect(gmailBtn).toBeDefined()
+    expect(googleBtn).toBeDefined()
     await act(async () => {
-      gmailBtn!.click()
+      googleBtn!.click()
     })
     expect(openSettings).not.toHaveBeenCalled()
     expect(container.textContent).toContain('Sign in with Google')
@@ -474,7 +479,7 @@ describe('Loading skeletons, visual hierarchy, semantic tokens, and onboarding',
     expect(api.connectGmail).toHaveBeenCalledTimes(1)
   })
 
-  it('renders DemoModeBanner as a cobalt-tinted --accent-soft ribbon with a Demo Mode pill', async () => {
+  it('renders DemoModeBanner as a cobalt-tinted --accent-soft ribbon explaining made-up sample mail', async () => {
     useAppStore.setState({
       accounts: [{ ...TEST_ACCOUNTS[0], isDemo: true }]
     })
@@ -483,10 +488,11 @@ describe('Loading skeletons, visual hierarchy, semantic tokens, and onboarding',
       root.render(React.createElement(DemoModeBanner))
     })
 
-    const region = container.querySelector('[role="region"][aria-label="Demo mode notice"]') as HTMLElement | null
+    const region = container.querySelector('[role="region"][aria-label="Sample mail notice"]') as HTMLElement | null
     expect(region).not.toBeNull()
     expect(region!.style.background).toContain('var(--accent-soft)')
-    expect(region!.textContent).toContain('Demo Mode')
+    expect(region!.textContent).toContain('Sample Mail')
+    expect(region!.textContent).toContain('made-up sample mail')
   })
 
   it('keeps scoped components free of hardcoded danger/amber/mint rgba or light-mode-breaking classes', () => {
@@ -496,7 +502,11 @@ describe('Loading skeletons, visual hierarchy, semantic tokens, and onboarding',
       'src/renderer/src/components/TriageView.tsx',
       'src/renderer/src/components/AISetupCard.tsx',
       'src/renderer/src/components/DemoModeBanner.tsx',
-      'src/renderer/src/components/EmptyAccountsWelcome.tsx'
+      'src/renderer/src/components/EmptyAccountsWelcome.tsx',
+      'src/renderer/src/components/AddAccountForm.tsx',
+      'src/renderer/src/components/EditAccountForm.tsx',
+      'src/renderer/src/components/MailServerFields.tsx',
+      'src/renderer/src/components/MailArrivingNotice.tsx'
     ]
     const forbidden = [
       /rgba\(\s*229\s*,\s*83\s*,\s*75/i,

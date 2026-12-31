@@ -66,6 +66,48 @@ function imapSyncStateKey(accountId: string): string {
   return `imap_folder_state:${accountId}`
 }
 
+function imapServerEpochKey(accountId: string): string {
+  return `imap_server_epoch:${accountId}`
+}
+
+export function getImapServerEpoch(db: GlassmailDB, accountId: string): number {
+  const raw = typeof db.getRawKv === 'function' ? db.getRawKv(imapServerEpochKey(accountId)) : null
+  const n = Number(raw)
+  return Number.isInteger(n) && n > 0 ? n : 0
+}
+
+/**
+ * Prepares local IMAP state before switching an account to a different incoming server.
+ * Preserves all stored messages, folders, drafts, signatures, rules, and outbox entries while
+ * incrementing the server epoch and detaching prior numeric UIDs so UIDs/UIDVALIDITY on the new
+ * server never overwrite, mix up, or delete existing local mail.
+ */
+export function prepareImapServerChange(db: GlassmailDB, accountId: string): number {
+  const prevEpoch = getImapServerEpoch(db, accountId)
+  const nextEpoch = prevEpoch + 1
+  const prefix = `prior-e${prevEpoch}:`
+  db.db.exec('BEGIN')
+  try {
+    db.db
+      .prepare(
+        "UPDATE messages SET remote_id = ? || remote_id WHERE account_id = ? AND remote_id NOT LIKE 'local-draft-%' AND remote_id NOT LIKE 'prior-%'"
+      )
+      .run(prefix, accountId)
+    db.setRawKv(imapServerEpochKey(accountId), String(nextEpoch))
+    db.setRawKv(imapSyncStateKey(accountId), '{}')
+    db.db.exec('COMMIT')
+  } catch (err) {
+    try {
+      db.db.exec('ROLLBACK')
+    } catch {
+      // ignore
+    }
+    throw err
+  }
+  accountsCheckedForOldCopies.delete(accountId)
+  return nextEpoch
+}
+
 function readImapSyncStateMap(db: GlassmailDB, accountId: string): Record<string, ImapFolderSyncState> {
   const raw = db.getRawKv(imapSyncStateKey(accountId))
   if (!raw) return {}
@@ -111,9 +153,13 @@ export function makeImapMessageId(
   role: Folder['role'],
   folderPath: string,
   uid: number,
-  uidValidity?: number
+  uidValidity?: number,
+  serverEpoch?: number
 ): string {
   const folderKey = makeImapFolderKey(role, folderPath)
+  if (serverEpoch && serverEpoch > 0) {
+    return `${accountId}|imap-e${serverEpoch}-v${uidValidity && uidValidity > 0 ? uidValidity : 0}-${folderKey}-${uid}`
+  }
   if (uidValidity && uidValidity > 0) {
     return `${accountId}|imap-v${uidValidity}-${folderKey}-${uid}`
   }
@@ -162,12 +208,12 @@ function invalidateStaleImapFolderState(
     role === 'custom'
       ? db.db
           .prepare(
-            "SELECT id, thread_id FROM messages WHERE account_id = ? AND folder_role = 'custom' AND folder_name = ? AND remote_id NOT LIKE 'local-draft-%'"
+            "SELECT id, thread_id FROM messages WHERE account_id = ? AND folder_role = 'custom' AND folder_name = ? AND remote_id NOT LIKE 'local-draft-%' AND remote_id NOT LIKE 'prior-%'"
           )
           .all(accountId, folderName)
       : db.db
           .prepare(
-            "SELECT id, thread_id FROM messages WHERE account_id = ? AND folder_role = ? AND remote_id NOT LIKE 'local-draft-%'"
+            "SELECT id, thread_id FROM messages WHERE account_id = ? AND folder_role = ? AND remote_id NOT LIKE 'local-draft-%' AND remote_id NOT LIKE 'prior-%'"
           )
           .all(accountId, role)
   ) as { id: string; thread_id: string }[]
@@ -243,12 +289,12 @@ function reconcileCustomImapFolderMessages(
     minDateMs !== undefined
       ? db.db
           .prepare(
-            "SELECT id, thread_id, remote_id FROM messages WHERE account_id = ? AND folder_role = 'custom' AND folder_name = ? AND date >= ? AND remote_id NOT LIKE 'local-draft-%'"
+            "SELECT id, thread_id, remote_id FROM messages WHERE account_id = ? AND folder_role = 'custom' AND folder_name = ? AND date >= ? AND remote_id NOT LIKE 'local-draft-%' AND remote_id NOT LIKE 'prior-%'"
           )
           .all(accountId, folderName, minDateMs)
       : db.db
           .prepare(
-            "SELECT id, thread_id, remote_id FROM messages WHERE account_id = ? AND folder_role = 'custom' AND folder_name = ? AND remote_id NOT LIKE 'local-draft-%'"
+            "SELECT id, thread_id, remote_id FROM messages WHERE account_id = ? AND folder_role = 'custom' AND folder_name = ? AND remote_id NOT LIKE 'local-draft-%' AND remote_id NOT LIKE 'prior-%'"
           )
           .all(accountId, folderName)
   ) as { id: string; thread_id: string; remote_id: string }[]
@@ -589,9 +635,10 @@ async function judgeStoredMail(
   uidValidity: number,
   authServer: string
 ): Promise<void> {
+  const serverEpoch = getImapServerEpoch(db, account.id)
   const folders = judgedFolders.get(db) ?? new Map<string, JudgedFolderCursor>()
   judgedFolders.set(db, folders)
-  const key = JSON.stringify([account.id, folder.path, uidValidity, authServer])
+  const key = JSON.stringify([account.id, folder.path, uidValidity, authServer, serverEpoch])
   const cursor = folders.get(key)
   if (cursor === 'done') return
   const open = trackOperation('sync:imap-unjudged', () =>
@@ -603,7 +650,18 @@ async function judgeStoredMail(
   }
   const stored = new Map(
     open
-      .filter((m) => m.id === makeImapMessageId(account.id, folder.role, folder.path, Number(m.remoteId), uidValidity || undefined))
+      .filter(
+        (m) =>
+          m.id ===
+          makeImapMessageId(
+            account.id,
+            folder.role,
+            folder.path,
+            Number(m.remoteId),
+            uidValidity || undefined,
+            serverEpoch
+          )
+      )
       .map((m) => [Number(m.remoteId), m])
   )
   const uids = [...stored.keys()]
@@ -766,6 +824,7 @@ export async function syncImapAccountWithClient(
 
   // Cache existing local message IDs so polling only fetches raw MIME for new messages
   const cachedMessageIds = trackOperation('sync:imap-stored-ids', () => db.getCachedMessageIds(account.id))
+  const serverEpoch = getImapServerEpoch(db, account.id)
 
   // Without an answer mail is stored as not checked, and judged once there is one
   let authServer = await imapAuthServer(account, client, db)
@@ -817,9 +876,9 @@ export async function syncImapAccountWithClient(
           const missingUids: number[] = []
           const largeUids: number[] = []
           const makeMsgId = (uid: number) =>
-            makeImapMessageId(account.id, target.role, target.path, uid, currentUidValidity || undefined)
+            makeImapMessageId(account.id, target.role, target.path, uid, currentUidValidity || undefined, serverEpoch)
           const makeLegacyMsgId = (uid: number) =>
-            makeImapMessageId(account.id, target.role, target.path, uid)
+            makeImapMessageId(account.id, target.role, target.path, uid, undefined, serverEpoch)
 
           // Fast pass: fetch only UID + flags so already-cached messages never re-download MIME bodies or rebuild FTS5
           for await (const meta of client.fetch(`${startSeq}:${total}`, {
@@ -1016,6 +1075,29 @@ export async function syncImapAccountWithClient(
                 }
 
                 db.upsertMessageAndThread(message, remoteThreadId)
+                // If an earlier host-name edit detached copies of the same mailbox as `prior-e<N>:...`,
+                // drop any matching prior copy in this folder now that the live server copy is stored.
+                if (serverEpoch > 0 && message.messageIdHeader) {
+                  const priorMatches = (
+                    target.role === 'custom'
+                      ? db.db
+                          .prepare(
+                            "SELECT id, thread_id FROM messages WHERE account_id = ? AND folder_role = 'custom' AND folder_name = ? AND message_id_header = ? AND id != ? AND remote_id LIKE 'prior-%'"
+                          )
+                          .all(account.id, target.name, message.messageIdHeader, msgId)
+                      : db.db
+                          .prepare(
+                            "SELECT id, thread_id FROM messages WHERE account_id = ? AND folder_role = ? AND message_id_header = ? AND id != ? AND remote_id LIKE 'prior-%'"
+                          )
+                          .all(account.id, target.role, message.messageIdHeader, msgId)
+                  ) as { id: string; thread_id: string }[]
+                  if (priorMatches.length > 0) {
+                    const dupIds = priorMatches.map((r) => r.id)
+                    const affected = new Set(priorMatches.map((r) => r.thread_id))
+                    deleteMessagesByIdsWithFts(db, dupIds, affected)
+                    for (const id of dupIds) cachedMessageIds.delete(id)
+                  }
+                }
                 cachedMessageIds.add(msgId)
                 synced += 1
                 // Yield to the event loop between messages so UI IPC calls stay responsive during folder downloads
@@ -1043,12 +1125,12 @@ export async function syncImapAccountWithClient(
             target.role === 'custom'
               ? db.db
                   .prepare(
-                    "SELECT remote_id, date FROM messages WHERE account_id = ? AND folder_role = 'custom' AND folder_name = ? AND remote_id NOT LIKE 'local-draft-%' ORDER BY date DESC LIMIT ?"
+                    "SELECT remote_id, date FROM messages WHERE account_id = ? AND folder_role = 'custom' AND folder_name = ? AND remote_id NOT LIKE 'local-draft-%' AND remote_id NOT LIKE 'prior-%' ORDER BY date DESC LIMIT ?"
                   )
                   .all(account.id, target.name, reconcileLimit + 1)
               : db.db
                   .prepare(
-                    "SELECT remote_id, date FROM messages WHERE account_id = ? AND folder_role = ? AND remote_id NOT LIKE 'local-draft-%' ORDER BY date DESC LIMIT ?"
+                    "SELECT remote_id, date FROM messages WHERE account_id = ? AND folder_role = ? AND remote_id NOT LIKE 'local-draft-%' AND remote_id NOT LIKE 'prior-%' ORDER BY date DESC LIMIT ?"
                   )
                   .all(account.id, target.role, reconcileLimit + 1)
           ) as { remote_id: string; date: number }[]

@@ -41,8 +41,9 @@ import {
   sanitizeAttachmentFilename
 } from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
-import { inviteDateOf } from './calendar/caldav-sync'
-import { createSmtpTransport } from './mail/smtp'
+import { editConnectedAccount, runOutgoingAndCalendarChecks } from './mail/account-edit'
+import { discoverMailAccount } from './mail/mail-discovery'
+import { inviteDateOf, mailPasswordCalendarHost, normalizeCalDavUrl, normalizeIcsFeedUrl } from './calendar/caldav-sync'
 import { planPermanentDelete } from './mail/threading'
 import { fetchGmailAttachment, upsertGmailDraft } from './mail/gmail-sync'
 import { resolveInlineCidImagesForThread } from './mail/inline-cid'
@@ -59,7 +60,6 @@ import { isLocalOnlyDraft, isOpenDraft } from '../../packages/shared/src/message
 import { SyncManager, moveSnapshot, type ThreadMutationSnapshot } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager, shouldBroadcastCalendarSync } from './calendar/calendar-manager'
-import { mailPasswordCalendarHost } from './calendar/caldav-sync'
 import {
   detectLocalAI,
   isAIUnconfigured,
@@ -931,6 +931,27 @@ function registerIpc(): void {
     broadcastDataUpdated(['accounts'])
     return { ok: true }
   })
+  ipcMain.handle('accounts:edit', async (event, rawInput: unknown) =>
+    editConnectedAccount(rawInput, {
+      db,
+      secrets,
+      confirm: (opts) => confirmInMainProcess(event.sender, opts),
+      onUpdated: ({ account, incomingChanged, calendarChanged, outlookModeChanged }) => {
+        companionBridge?.invalidateSyncCache()
+        broadcastDataUpdated(['accounts', 'folders'])
+        if (incomingChanged || outlookModeChanged) {
+          void syncManager
+            .syncAccount(account.id, { ignoreGenericBackoff: true, ignoreRateLimit: true })
+            .then(() => (calendarChanged ? calendarManager.syncAllCalendars({ forceFull: true }) : undefined))
+            .then(() => broadcastDataUpdated(['accounts', 'calendar']))
+        } else if (calendarChanged) {
+          void calendarManager
+            .syncAllCalendars({ forceFull: true })
+            .then(() => broadcastDataUpdated(['calendar', 'accounts']))
+        }
+      }
+    })
+  )
   ipcMain.handle('accounts:reorder', (_, accountIds: string[]) => {
     db.reorderAccounts(accountIds)
     broadcastDataUpdated(['accounts'])
@@ -944,8 +965,11 @@ function registerIpc(): void {
     signIn = new AbortController()
     return signIn.signal
   }
+  ipcMain.handle('accounts:discover-mail', async (_, emailOrDomain: unknown) =>
+    discoverMailAccount(emailOrDomain)
+  )
   ipcMain.handle('accounts:cancel-sign-in', () => signIn?.abort())
-  ipcMain.handle('accounts:connect-gmail', async (event) => {
+  ipcMain.handle('accounts:connect-gmail', async (event, loginHint?: unknown) => {
     const client = resolveGoogleClient(db.getSettings(), secrets)
     if (!client) {
       return {
@@ -954,7 +978,13 @@ function registerIpc(): void {
       }
     }
     try {
-      const { email, name, tokens } = await runGoogleOAuthLoopback(client.clientId, client.clientSecret, newSignIn())
+      const hint = typeof loginHint === 'string' && loginHint.trim() ? loginHint.trim() : undefined
+      const { email, name, tokens } = await runGoogleOAuthLoopback(
+        client.clientId,
+        client.clientSecret,
+        newSignIn(),
+        hint
+      )
       // Remove demo accounts when user connects first real account
       db.clearDemoAccounts()
       const existing = db.listAccounts().find((a) => a.email.toLowerCase() === email.toLowerCase())
@@ -1061,7 +1091,7 @@ function registerIpc(): void {
           imapHost: input.storeName || email,
           caldavUrl: input.calendarPath || undefined,
           calendarEnabled: true,
-          syncStatus: 'idle'
+          syncStatus: 'syncing'
         }
         db.clearDemoAccounts()
         askToShareWithAgents(event.sender, account)
@@ -1105,7 +1135,9 @@ function registerIpc(): void {
       if (db.listAccounts().some((a) => !a.isDemo && a.email.toLowerCase() === address)) {
         return { ok: false, error: `${input.email.trim()} is already connected.` }
       }
-      const calendarHost = input.caldavPassword ? null : mailPasswordCalendarHost(input.imapHost, input.caldavUrl)
+      const normalizedCaldavUrl = normalizeCalDavUrl(input.caldavUrl)
+      const normalizedIcsFeedUrl = normalizeIcsFeedUrl(input.icsFeedUrl)
+      const calendarHost = input.caldavPassword ? null : mailPasswordCalendarHost(input.imapHost, normalizedCaldavUrl)
       if (
         calendarHost &&
         !(await confirmInMainProcess(event.sender, {
@@ -1126,7 +1158,10 @@ function registerIpc(): void {
         user: input.email,
         pass: input.password
       })
-      if (!test.ok) return { ok: false, error: connectionFailureMessage(test.error, input.imapHost) }
+      if (!test.ok) {
+        const msg = connectionFailureMessage(test.error, input.imapHost)
+        return { ok: false, error: msg, checks: [{ part: 'incoming' as const, status: 'error' as const, summary: msg }] }
+      }
 
       const id = `imap-${randomUUID().slice(0, 8)}`
       const saved = secrets.trySet(`imap_pass:${id}`, input.password)
@@ -1141,7 +1176,7 @@ function registerIpc(): void {
       }
 
       askToShareWithAgents(event.sender, { id, email: input.email })
-      db.upsertAccount({
+      const account: Account = {
         id,
         provider: 'imap',
         name: input.name || input.email.split('@')[0],
@@ -1158,26 +1193,34 @@ function registerIpc(): void {
         smtpSecure: input.smtpSecure,
         smtpSeparateAuth: input.smtpSeparateAuth,
         smtpUsername: input.smtpUsername,
-        caldavUrl: input.caldavUrl,
+        caldavUrl: normalizedCaldavUrl,
         caldavUsername: input.caldavUsername,
-        icsFeedUrl: input.icsFeedUrl,
+        icsFeedUrl: normalizedIcsFeedUrl,
         calendarEnabled: true,
         syncStatus: 'syncing'
-      })
+      }
+      db.upsertAccount(account)
       broadcastDataUpdated(['accounts', 'folders'])
       void syncManager
         .syncAccount(id)
         .then(() => calendarManager.syncAllCalendars({ forceFull: true }))
         .then(() => broadcastDataUpdated(['calendar', 'accounts']))
-      // Mail that arrives says nothing about sending, so the outgoing server is tried now, not at the first letter
-      const transport = await createSmtpTransport(input, input.smtpPassword || input.password)
-      const tooSlow = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Connection timeout')), 30_000))
-      const sendError = await Promise.race([transport.verify(), tooSlow]).then(
-        () => undefined,
-        (err: Error & { code?: string }) => connectionFailureMessage(err.message || err.code, input.imapHost)
-      )
-      transport.close()
-      return { ok: true, accountId: id, sendError }
+      // Mail arriving says nothing about sending or calendar, so run both checks side by side within ~30s
+      const { outgoingCheck, calendarCheck, sendError, calendarError } = await runOutgoingAndCalendarChecks({
+        account,
+        smtpPass: (input.smtpSeparateAuth && input.smtpPassword) || input.password,
+        secrets
+      })
+      if (calendarError) {
+        db.updateAccountCalendarSyncState(id, calendarError)
+        broadcastDataUpdated(['accounts'])
+      }
+      const checks = [
+        { part: 'incoming' as const, status: 'ok' as const, summary: 'Mail arrives' },
+        ...(outgoingCheck ? [outgoingCheck] : []),
+        calendarCheck
+      ]
+      return { ok: true, accountId: id, sendError, calendarError, checks }
     }
   )
 
@@ -3129,9 +3172,8 @@ if (!gotSingleInstanceLock) {
     const { googleOAuthClientSecret: _legacy, ...cleaned } = initialSettings
     db.saveSettings(cleaned)
   }
-  seedDemoDataIfEmpty(db)
-
   syncManager = new SyncManager(db, secrets, broadcastDataUpdated)
+  syncManager.setOnSyncProgress((progress) => broadcastToRendererWindows('accounts:sync-progress', progress))
   calendarManager = new CalendarManager(db, secrets)
   calendarManager.setMailSender((payload) => syncManager.sendEmail(payload))
   triageWorker = new TriageWorker(db, secrets, () => broadcastDataUpdated(['threads']))

@@ -10,32 +10,58 @@ import { GlassmailDB } from '../src/main/db/database'
 import { sendImapSmtpMessage } from '../src/main/mail/imap-sync'
 import type { SecretStore } from '../src/main/security/secrets'
 import { EmptyAccountsWelcome } from '../src/renderer/src/components/EmptyAccountsWelcome'
+import { useAddAccountDraft } from '../src/renderer/src/store/addAccountDraft'
 import { useAppStore } from '../src/renderer/src/store/useAppStore'
 import { MAIL_PROVIDER_PRESETS } from '../src/renderer/src/utils/mailPresets'
 import type { Account } from '../src/shared/types'
 
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
-/** Fills in the welcome screen's IMAP form and returns what it asks the main process to save. */
-async function connectFromWelcome(fields: Record<string, string>): Promise<Record<string, unknown>> {
+function setInput(input: HTMLInputElement, value: string): void {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+/** Walks the welcome screen's address-first flow and returns what it asks the main process to save. */
+async function connectFromWelcome(opts: {
+  email: string
+  password: string
+  gmailAppPassword?: boolean
+  manualHosts?: { imapHost: string; smtpHost: string; imapPort: string; smtpPort: string }
+}): Promise<Record<string, unknown>> {
+  useAddAccountDraft.getState().reset()
   const addImapAccount = vi.fn().mockResolvedValue({ ok: true })
-  ;(window as unknown as { glassmail: unknown }).glassmail = { addImapAccount }
+  const discoverMailAccount = vi.fn().mockResolvedValue({ kind: 'manual', domain: opts.email.split('@')[1] || '' })
+  ;(window as unknown as { glassmail: unknown }).glassmail = { addImapAccount, discoverMailAccount }
   useAppStore.setState({ refreshAll: vi.fn().mockResolvedValue(undefined), showToast: vi.fn() })
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
+  const findBtn = (label: string) => [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(label))!
+
   await act(async () => root.render(React.createElement(EmptyAccountsWelcome)))
-  const open = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('Connect IMAP'))!
-  await act(async () => open.click())
-  for (const [selector, value] of Object.entries(fields)) {
-    const input = container.querySelector<HTMLInputElement>(selector)!
+  await act(async () => setInput(container.querySelector<HTMLInputElement>('input[type="email"]')!, opts.email))
+  await act(async () => container.querySelector('form')!.requestSubmit())
+
+  if (opts.gmailAppPassword) {
+    await act(async () => findBtn('Use a Google App Password instead').click())
+  }
+  if (opts.manualHosts) {
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
-      input.dispatchEvent(new Event('input', { bubbles: true }))
+      setInput(container.querySelector<HTMLInputElement>('[aria-label="Incoming server (IMAP)"]')!, opts.manualHosts!.imapHost)
+      setInput(container.querySelector<HTMLInputElement>('[aria-label="Outgoing server (SMTP)"]')!, opts.manualHosts!.smtpHost)
+    })
+    await act(async () => findBtn('More settings').click())
+    await act(async () => {
+      setInput(container.querySelector<HTMLInputElement>('[aria-label="Incoming port"]')!, opts.manualHosts!.imapPort)
+      setInput(container.querySelector<HTMLInputElement>('[aria-label="Outgoing port"]')!, opts.manualHosts!.smtpPort)
     })
   }
+
+  await act(async () => setInput(container.querySelector<HTMLInputElement>('input[type="password"]')!, opts.password))
   await act(async () => container.querySelector('form')!.requestSubmit())
   await act(async () => root.unmount())
   container.remove()
+  useAddAccountDraft.getState().reset()
   return addImapAccount.mock.calls[0][0]
 }
 
@@ -44,8 +70,9 @@ describe('an account added from the welcome screen', () => {
     'is saved with the encryption that the ports of %s use',
     async (_label, preset) => {
       const saved = await connectFromWelcome({
-        'input[type="email"]': `person@${preset.domains[0]}`,
-        'input[type="password"]': 'not-a-secret'
+        email: `person@${preset.domains[0]}`,
+        password: 'not-a-secret',
+        gmailAppPassword: preset.id === 'gmail-imap'
       })
       expect(saved).toMatchObject({
         smtpHost: preset.smtpHost,
@@ -62,12 +89,14 @@ describe('an account added from the welcome screen', () => {
     ['143', '465', false, true]
   ])('follows the typed ports %s and %s for a custom server', async (imapPort, smtpPort, imapSecure, smtpSecure) => {
     const saved = await connectFromWelcome({
-      'input[type="email"]': 'person@example.com',
-      'input[type="password"]': 'not-a-secret',
-      '[aria-label="IMAP host"]': 'imap.example.com',
-      '[aria-label="SMTP host"]': 'smtp.example.com',
-      '[aria-label="IMAP port"]': imapPort,
-      '[aria-label="SMTP port"]': smtpPort
+      email: 'person@example.com',
+      password: 'not-a-secret',
+      manualHosts: {
+        imapHost: 'imap.example.com',
+        smtpHost: 'smtp.example.com',
+        imapPort,
+        smtpPort
+      }
     })
     expect(saved).toMatchObject({ imapSecure, smtpSecure })
   })

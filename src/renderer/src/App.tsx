@@ -19,6 +19,7 @@ import { Sidebar } from './components/Sidebar'
 import { ThreadList } from './components/ThreadList'
 import { ThreadReader } from './components/ThreadReader'
 import { TodayBrief } from './components/TodayBrief'
+import { EmptyAccountsWelcome } from './components/EmptyAccountsWelcome'
 import { AssistantView } from './components/AssistantView'
 import { CalendarView } from './components/CalendarView'
 import { TriageView } from './components/TriageView'
@@ -40,6 +41,7 @@ import { SearchBarInput } from './components/SearchBarInput'
 import { UpdateModal } from './components/UpdateModal'
 import { OutlookClassicShell } from './components/themes/OutlookClassicShell'
 import { GmailShell } from './components/themes/GmailShell'
+import { useAddAccountDraft } from './store/addAccountDraft'
 
 const WORKSPACE_COLORS = [
   '#3B82F6',
@@ -166,6 +168,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
 const AppOverlays: React.FC = React.memo(function AppOverlays() {
   const {
+    settingsLoaded,
     uiTheme,
     shortcuts,
     composerOpen,
@@ -193,6 +196,7 @@ const AppOverlays: React.FC = React.memo(function AppOverlays() {
     setActiveHabitToast
   } = useAppStore(
     useShallow((s) => ({
+      settingsLoaded: s.settings !== null,
       uiTheme: s.settings?.uiTheme || 'everybox',
       shortcuts: s.settings?.shortcuts,
       composerOpen: s.composer.open,
@@ -458,6 +462,7 @@ const AppOverlays: React.FC = React.memo(function AppOverlays() {
 
 export const App: React.FC = () => {
   const {
+    settingsLoaded,
     uiTheme,
     shortcuts,
     accounts,
@@ -483,6 +488,7 @@ export const App: React.FC = () => {
     showToast
   } = useAppStore(
     useShallow((s) => ({
+      settingsLoaded: s.settings !== null,
       uiTheme: s.settings?.uiTheme || 'everybox',
       shortcuts: s.settings?.shortcuts,
       accounts: s.accounts,
@@ -509,6 +515,7 @@ export const App: React.FC = () => {
     }))
   )
 
+  const holdWelcome = useAddAccountDraft((s) => s.holdWelcome)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const [showSearchScopeMenu, setShowSearchScopeMenu] = useState(false)
   const [showWorkspacesMenu, setShowWorkspacesMenu] = useState(false)
@@ -653,6 +660,9 @@ export const App: React.FC = () => {
     const unsubData = window.glassmail.onDataUpdated((...args: unknown[]) => {
       void useAppStore.getState().refreshTopics(args[0] as DataUpdatePayload)
     })
+    const unsubSyncProgress = window.glassmail.onSyncProgress?.((progress) => {
+      useAppStore.getState().applySyncProgress(progress)
+    })
     const unsubFocus = window.glassmail.onFocusThread((threadId) => {
       const store = useAppStore.getState()
       store.setActiveView('mail')
@@ -683,6 +693,7 @@ export const App: React.FC = () => {
       window.removeEventListener('online', onOnline)
       window.clearTimeout(updateTimer)
       unsubData()
+      if (typeof unsubSyncProgress === 'function') unsubSyncProgress()
       unsubFocus()
       unsubPopoutDeleted?.()
       unsubHabit()
@@ -1391,7 +1402,11 @@ export const App: React.FC = () => {
           </ErrorBoundary>
         )}
         {(activeView === 'mail' || activeView === 'assistant') && (
-          isSinglePaneMail ? (
+          settingsLoaded && (accounts.length === 0 || holdWelcome) ? (
+            <ErrorBoundary paneName="Welcome">
+              <EmptyAccountsWelcome />
+            </ErrorBoundary>
+          ) : isSinglePaneMail ? (
             selectedThreadId ? (
               <ErrorBoundary paneName="Message Reader" resetKey={selectedThreadId}>
                 <ThreadReader />

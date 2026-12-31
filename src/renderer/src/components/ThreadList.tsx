@@ -53,6 +53,7 @@ import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './Cont
 import { showCursorPill } from './CursorFeedbackPill'
 import { AccountBadge } from './AccountIcon'
 import { ThreadListSkeleton } from './Skeletons'
+import { getArrivingAccounts, MailArrivingBanner, MailArrivingEmptyState } from './MailArrivingNotice'
 import type { InboxCategory, ListDensity, ThreadSummary } from '../../../shared/types'
 
 type SortField = 'date' | 'sender' | 'subject' | 'unread' | 'starred' | 'account'
@@ -185,6 +186,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     searchScopeAccountId,
     scheduledEmails,
     isSyncing,
+    accountSyncProgress,
     settingsLoaded,
     expectedMailboxCount,
     setActiveMailbox,
@@ -247,6 +249,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
       searchScopeAccountId: s.searchScopeAccountId,
       scheduledEmails: s.scheduledEmails,
       isSyncing: s.isSyncing,
+      accountSyncProgress: s.accountSyncProgress,
       settingsLoaded: s.settings !== null,
       expectedMailboxCount:
         !s.activeFolderName && !s.parsedSearch
@@ -1697,6 +1700,16 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
           }}
         >
           {(() => {
+            const arrivingAccounts = getArrivingAccounts(accounts, activeAccountIds, accountSyncProgress)
+            if (
+              sortedThreads.length === 0 &&
+              !inboxFilter.trim() &&
+              !parsedSearch &&
+              arrivingAccounts.length > 0
+            ) {
+              return <MailArrivingEmptyState arriving={arrivingAccounts} />
+            }
+
             const isLoadingThreads =
               sortedThreads.length === 0 &&
               !inboxFilter.trim() &&
@@ -1720,14 +1733,16 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
               )
             }
             return (
-              <div
-                role="list"
-                aria-label={mailboxTitle}
-                style={{
-                  paddingTop: virtualWindow.topSpacerPx,
-                  paddingBottom: virtualWindow.bottomSpacerPx
-                }}
-              >
+              <>
+                {arrivingAccounts.length > 0 && <MailArrivingBanner arriving={arrivingAccounts} />}
+                <div
+                  role="list"
+                  aria-label={mailboxTitle}
+                  style={{
+                    paddingTop: virtualWindow.topSpacerPx,
+                    paddingBottom: virtualWindow.bottomSpacerPx
+                  }}
+                >
                 {virtualItems.slice(virtualWindow.startIndex, virtualWindow.endIndex).map((item) => {
                   if (item.kind === 'group') {
                     return (
@@ -2365,7 +2380,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     </div>
                   )
                 })}
-              </div>
+                </div>
+              </>
             )
           })()}
         </div>
