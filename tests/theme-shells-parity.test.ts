@@ -355,6 +355,28 @@ describe('OutlookClassicShell and GmailShell parity', () => {
     }
   })
 
+  it('reads received mail that a search started in Drafts finds, in every look', async () => {
+    const api = (window as unknown as { glassmail: Record<string, unknown> }).glassmail
+    const detail = makeThreadDetail()
+    api.getThread = vi.fn(async () => detail)
+    dom.window.localStorage.setItem('everybox:gmail:splitPane', '1')
+    for (const [theme, Shell] of [['outlook-classic', OutlookClassicShell], ['gmail', GmailShell]] as const) {
+      const openComposer = vi.fn()
+      const selectThread = vi.fn(async () => undefined)
+      act(() => {
+        useAppStore.setState({
+          settings: makeAppSettings(theme), accounts: [makeAccount()], activeAccountIds: [], activeView: 'mail', activeMailbox: 'drafts',
+          threads: [makeThreadSummary()], openComposer, selectThread, sidebarVisible: true
+        })
+        root.render(React.createElement(Shell, { searchInputRef: { current: null } }))
+      })
+      const row = container.querySelector(`[data-thread-id="${makeThreadSummary().id}"]`) as HTMLElement
+      await act(async () => row.click())
+      expect(openComposer).not.toHaveBeenCalled()
+      expect(selectThread).toHaveBeenCalledWith(makeThreadSummary().id)
+    }
+  })
+
   it('opens draft rows directly in Composer and renders Edit & Send on draft messages in both shells', async () => {
     const acc = makeAccount()
     const draftSummary = makeThreadSummary({

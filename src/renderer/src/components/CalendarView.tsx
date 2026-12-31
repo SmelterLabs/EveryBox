@@ -58,6 +58,7 @@ import {
   startOfDay,
   type DayConflictSummary,
   type MergedCalendarEvent,
+  isOffCalendar,
   type PositionedEvent,
   type RichCalendarEvent,
   type RsvpResponse
@@ -399,7 +400,7 @@ const MonthEventChip: React.FC<MonthEventChipProps> = React.memo(
     void localeKey
     const ev = item.primary
     const hasVideo = Boolean(extractMeetingUrl(ev))
-    const isCancelled = ev.status === 'cancelled'
+    const isOff = isOffCalendar(item)
     return (
       <button
         type="button"
@@ -421,7 +422,7 @@ const MonthEventChip: React.FC<MonthEventChipProps> = React.memo(
               ? `color-mix(in srgb, ${ev.accountColor} 15%, var(--bg-elevated))`
               : `color-mix(in srgb, ${ev.accountColor} 9%, var(--bg-elevated))`,
           boxShadow: isSelected ? 'inset 0 0 0 1.5px var(--accent)' : 'none',
-          opacity: isCancelled ? 0.58 : isCurrentMonth ? 1 : 0.75
+          opacity: isOff ? 0.58 : isCurrentMonth ? 1 : 0.75
         }}
         title={ev.allDay ? `${ev.title} · All day` : `${formatTimeShort(ev.startAt)} ${ev.title}`}
       >
@@ -434,7 +435,7 @@ const MonthEventChip: React.FC<MonthEventChipProps> = React.memo(
           </span>
         )}
         <span
-          className={`min-w-0 flex-1 truncate font-medium ${isCancelled ? 'line-through' : ''}`}
+          className={`min-w-0 flex-1 truncate font-medium ${isOff ? 'line-through' : ''}`}
           style={{ color: 'var(--text-primary)' }}
         >
           {ev.title}
@@ -751,7 +752,7 @@ const TimedEventChip: React.FC<TimedEventChipProps> = React.memo(
     const hasVideo = Boolean(extractMeetingUrl(ev))
     const isCompact = heightPx < 42
     const isTall = heightPx >= 72
-    const isCancelled = ev.status === 'cancelled'
+    const isOff = isOffCalendar(item)
     const hasConflict = overlapping.length > 0
     const widthPct = 100 / colCount
     const leftPct = col * widthPct
@@ -788,7 +789,7 @@ const TimedEventChip: React.FC<TimedEventChipProps> = React.memo(
                 ? 'inset 0 0 0 1px rgba(229, 164, 36, 0.58)'
                 : 'inset 0 0 0 1px rgba(229, 164, 36, 0.35)'
               : 'inset 0 0 0 1px var(--border-subtle)',
-          opacity: isCancelled ? 0.58 : 1
+          opacity: isOff ? 0.58 : 1
         }}
         title={
           item.occurrences.length > 1
@@ -801,7 +802,7 @@ const TimedEventChip: React.FC<TimedEventChipProps> = React.memo(
             <div className="flex min-w-0 items-center gap-1.5">
               <span
                 className={`truncate text-[11.5px] font-semibold leading-none ${
-                  isCancelled ? 'line-through' : ''
+                  isOff ? 'line-through' : ''
                 }`}
                 style={{ color: 'var(--text-primary)' }}
               >
@@ -833,7 +834,7 @@ const TimedEventChip: React.FC<TimedEventChipProps> = React.memo(
             <div className="flex items-start justify-between gap-1">
               <span
                 className={`truncate text-[12px] font-semibold leading-tight ${
-                  isCancelled ? 'line-through' : ''
+                  isOff ? 'line-through' : ''
                 }`}
                 style={{ color: 'var(--text-primary)' }}
               >
@@ -1481,7 +1482,7 @@ export const CalendarView: React.FC = () => {
   )
 
   const scheduleEventDeletion = useCallback(
-    (item: MergedCalendarEvent, targetIds: string[], copyLabel: string) => {
+    (item: MergedCalendarEvent, targetIds: string[], copyLabel: string, onlyThisDate = false) => {
       if (targetIds.length === 0) return
       const idSet = new Set(targetIds)
       if (
@@ -1500,6 +1501,7 @@ export const CalendarView: React.FC = () => {
           targetIds.length > 1
             ? `Deleted "${item.primary.title}" from ${targetIds.length} accounts`
             : `Deleted "${item.primary.title}"${copyLabel ? ` (${copyLabel})` : ''}`,
+        onlyThisDate,
         delayMs: 5000,
         onCommitted: () => loadEvents()
       })
@@ -1518,7 +1520,7 @@ export const CalendarView: React.FC = () => {
         (events.filter((e) => e.accountId === ev.accountId && e.caldavObjectUrl === ev.caldavObjectUrl).length > 1 ||
           ev.id !== `${ev.accountId}|caldav|${ev.calendarId}|${ev.remoteId}`)
       const recurringNote = isRecurringCalDav
-        ? '\n\nThis is a recurring CalDAV event — deleting it will remove all occurrences in the series.'
+        ? '\n\nThis event repeats. Deleting the series removes all of its dates.'
         : ''
 
       const writableOccurrences = item.occurrences.filter((o) => !o.readOnly)
@@ -1570,6 +1572,13 @@ export const CalendarView: React.FC = () => {
         title: isRecurringCalDav ? `Delete recurring "${ev.title}"?` : `Delete "${ev.title}"?`,
         description: `This will remove "${ev.title}" from ${accountLabel}. You'll have 5 seconds to undo.${recurringNote}`,
         cancelLabel: 'Cancel',
+        ...(isRecurringCalDav && {
+          secondaryConfirmLabel: 'Delete this date',
+          secondaryDanger: true,
+          onSecondaryConfirm: () => {
+            scheduleEventDeletion(item, [singleOcc?.eventId || ev.id], accountLabel, true)
+          }
+        }),
         confirmLabel: isRecurringCalDav ? 'Delete series' : 'Delete event',
         danger: true,
         onConfirm: () => {

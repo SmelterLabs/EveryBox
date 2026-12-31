@@ -1321,6 +1321,59 @@ function findMatchingVEvent(comp: ICAL.Component, uid: string): ICAL.Component |
   return vevents.find((v) => !v.getFirstProperty('recurrence-id')) || vevents[0]
 }
 
+/** The date of a series a stored event stands for, as the series gives it. Undefined for an event that is not in one. */
+export function seriesDateOf(event: CalendarEvent): number | undefined {
+  const prefix = `${event.accountId}|${event.source}|${event.calendarId}|${event.remoteId}|`
+  const date = event.id.startsWith(prefix) ? Number(event.id.slice(prefix.length)) : NaN
+  return Number.isFinite(date) ? date : undefined
+}
+
+function findSeriesDate(comp: ICAL.Component, dateMs: number): { master?: ICAL.Component; changed?: ICAL.Component } {
+  const vevents = comp.getAllSubcomponents('vevent')
+  return {
+    master: vevents.find((v) => !v.hasProperty('recurrence-id')),
+    changed: vevents.find((v) => (v.getFirstPropertyValue('recurrence-id') as ICAL.Time | null)?.toJSDate().getTime() === dateMs)
+  }
+}
+
+// Names a date of a series the way its start is written: servers and other apps match the two
+function seriesDateProperty(name: 'recurrence-id' | 'exdate', master: ICAL.Component, dateMs: number): ICAL.Property {
+  const ical = getIcal()
+  const start = new ical.Event(master, { exceptions: [] }).startDate
+  const prop = new ical.Property(name)
+  if (start.isDate) {
+    prop.setValue(ical.Time.fromDateString(formatLocalYmdDash(dateMs)))
+    return prop
+  }
+  const isFloating = start.zone === ical.Timezone.localTimezone
+  const time = ical.Time.fromJSDate(new Date(dateMs), !isFloating)
+  prop.setValue(isFloating ? time : time.convertToZone(start.zone))
+  const tzid = master.getFirstProperty('dtstart')?.getParameter('tzid')
+  if (tzid) prop.setParameter('tzid', tzid)
+  return prop
+}
+
+/** The entry for one date of a series, made from the series when that date was never changed before. */
+function entryForSeriesDate(comp: ICAL.Component, dateMs: number): ICAL.Component | null {
+  const { master, changed } = findSeriesDate(comp, dateMs)
+  if (changed || !master) return changed ?? null
+  const entry = new (getIcal().Component)(structuredClone(master.toJSON()))
+  for (const name of ['rrule', 'rdate', 'exdate', 'exrule']) entry.removeAllProperties(name)
+  entry.addProperty(seriesDateProperty('recurrence-id', master, dateMs))
+  comp.addSubcomponent(entry)
+  return entry
+}
+
+/** The series without one of its dates, or null when nothing is left of it. */
+export function removeSeriesDate(rawIcs: string, dateMs: number): string | null {
+  const ical = getIcal()
+  const comp = new ical.Component(ical.parse(rawIcs))
+  const { master, changed } = findSeriesDate(comp, dateMs)
+  if (changed) comp.removeSubcomponent(changed)
+  if (master) master.addProperty(seriesDateProperty('exdate', master, dateMs))
+  return comp.getFirstSubcomponent('vevent') ? comp.toString() : null
+}
+
 /**
  * Patches an existing VCALENDAR/VEVENT in-place using ical.js so RRULE, EXDATE, VALARM,
  * ORGANIZER, ATTENDEE PARTSTAT/CN/ROLE, ATTACH, CONFERENCE, VTIMEZONE, and custom X-properties
@@ -1337,13 +1390,16 @@ export function patchCalDavVEventIcs(
     endAt: number
     allDay: boolean
     attendees?: string[]
-  }
+  },
+  /** Changes only this date of a series */
+  seriesDate?: number
 ): string {
   const ical = getIcal()
   const jcal = ical.parse(rawIcs)
   const comp = new ical.Component(jcal)
-  const vevent = findMatchingVEvent(comp, uid)
+  const vevent = seriesDate === undefined ? findMatchingVEvent(comp, uid) : entryForSeriesDate(comp, seriesDate)
   if (!vevent) {
+    if (seriesDate !== undefined) throw new Error('This date is no longer in the series. Sync calendars and try again.')
     return buildCalDavVEventIcs(uid, payload)
   }
 
@@ -1678,6 +1734,11 @@ export async function updateCalDavEvent(
   const attendees = mergeCalDavAttendees(existing.attendees, payload.attendees)
 
   const match = await fetchTargetCalDavObject(client, target, uid, existing.caldavObjectUrl)
+  const seriesDate = seriesDateOf(existing)
+  // Written anew, one date would take the place of the whole series
+  if (seriesDate !== undefined && !(typeof match?.data === 'string' && match.data.trim())) {
+    return { ok: false, error: 'The series was not found on the calendar. Sync calendars and try again.' }
+  }
 
   let caldavObjectUrl = existing.caldavObjectUrl
   let caldavEtag = existing.caldavEtag
@@ -1692,7 +1753,7 @@ export async function updateCalDavEvent(
             endAt: payload.endAt,
             allDay: payload.allDay,
             attendees: payload.attendees === undefined ? undefined : attendees.map((a) => a.email)
-          })
+          }, seriesDate)
         : buildCalDavVEventIcs(uid, {
             ...payload,
             attendees: attendees.map((a) => a.email)
@@ -1833,6 +1894,23 @@ export async function respondCalDavEvent(
   })
 
   return { ok: true, eventId: existing.id }
+}
+
+/** Takes one date out of a series; the others stay. */
+export async function deleteCalDavSeriesDate(account: Account, secrets: SecretStore, event: CalendarEvent): Promise<void> {
+  const seriesDate = seriesDateOf(event)
+  const client = await openCalDavClient(account, secrets)
+  if (!client) throw new Error('CalDAV credentials or server URL missing.')
+  const target = (await client.fetchCalendars()).find((c) => c.url === event.calendarId)
+  const match = target && (await fetchTargetCalDavObject(client, target, event.remoteId, event.caldavObjectUrl))
+  if (seriesDate === undefined || typeof match?.data !== 'string') {
+    throw new Error('The series was not found on the calendar. Sync calendars and try again.')
+  }
+  const data = removeSeriesDate(match.data, seriesDate)
+  const res = data
+    ? await client.updateCalendarObject({ calendarObject: { ...match, data } })
+    : await client.deleteCalendarObject({ calendarObject: match })
+  if (!res.ok) throw new Error(`CalDAV delete failed (HTTP ${res.status})`)
 }
 
 export async function deleteCalDavEvent(

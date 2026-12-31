@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Accepting an invitation puts it on your calendar:** In IMAP accounts the answer went out, but the meeting never reached your calendar. It does now, with every date of a repeating meeting. You can change your answer later, and a new time from the organizer moves the meeting.
 - **Accept answers the organizer in the Outlook Classic and Gmail looks:** It only added the meeting to your calendar, and said so even when that had failed. **Maybe** and **Decline** are there now as well.
 - **Repeating events repeat:** An event set to repeat daily, weekly or monthly was saved once. It now repeats in Google, Microsoft and CalDAV calendars, and stays at the same hour when the clocks change. For a calendar kept only on your computer, which cannot repeat events, the choice is turned off.
+- **Changing one date of a repeating event changes only that date:** On CalDAV calendars it removed the earlier dates, renamed the later ones and could move them by an hour after a clock change. **Delete this date** is there now too, next to **Delete series**.
+- **A declined meeting looks declined:** It is dimmed and crossed out on the calendar, no longer counts as a conflict, and says **Declined** or **Maybe** instead of "Confirmed".
+- **Searching from Drafts opens received mail for reading:** It opened in a new message as if you had written it.
 - **Calendar accounts without a calendar:** EveryBox creates one, instead of refusing every event with "No writable CalDAV calendar found".
 - **No blank space at the top of the mail list:** Opening another folder, or clearing a filter, could hide the newest messages until you scrolled.
 - **`from:` finds only mail from that person**, not mail you sent to them.

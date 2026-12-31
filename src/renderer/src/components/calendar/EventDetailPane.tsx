@@ -8,6 +8,7 @@ import {
   getMeetingProviderLabel,
   isClassicOutlookEvent,
   meetingLinkHost,
+  eventStatusLabel,
   type MergedCalendarEvent,
   type RsvpResponse
 } from './eventUtils'
@@ -32,25 +33,6 @@ interface EventDetailPaneProps {
   onOpenExternal: (url: string) => void
 }
 
-function getStatusBadgeStyle(status: string): { color: string; bg: string } {
-  if (status === 'cancelled') {
-    return {
-      color: 'var(--danger)',
-      bg: 'color-mix(in srgb, var(--danger) 14%, transparent)'
-    }
-  }
-  if (status === 'tentative') {
-    return {
-      color: 'var(--accent-text)',
-      bg: 'var(--accent-soft)'
-    }
-  }
-  return {
-    color: 'var(--text-muted)',
-    bg: 'var(--bg-main)'
-  }
-}
-
 export const EventDetailPane: React.FC<EventDetailPaneProps> = React.memo(({
   item,
   accounts,
@@ -73,7 +55,7 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = React.memo(({
   const ev = item.primary
   void localeKey
   const meetingUrl = useMemo(() => extractMeetingUrl(ev), [ev])
-  const statusStyle = getStatusBadgeStyle(ev.status)
+  const status = eventStatusLabel(item)
   const isClassicOutlook = useMemo(() => isClassicOutlookEvent(ev, accounts), [ev, accounts])
   const isEffectivelyReadOnly = Boolean(ev.readOnly || isClassicOutlook)
 
@@ -125,10 +107,10 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = React.memo(({
             {ev.title}
           </h3>
           <span
-            className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium capitalize"
-            style={{ background: statusStyle.bg, color: statusStyle.color }}
+            className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+            style={{ background: status.bg, color: status.color }}
           >
-            {ev.status}
+            {status.text}
           </span>
           {ev.allDay && (
             <span

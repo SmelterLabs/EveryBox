@@ -177,7 +177,7 @@ describe('Remote calendar delete confirmations', () => {
     })
     await new Promise((r) => setTimeout(r, 30))
     expect(confirmCalendarDelete).toHaveBeenCalledTimes(1)
-    expect(confirmCalendarDelete).toHaveBeenCalledWith(['ev-g', 'ev-c'])
+    expect(confirmCalendarDelete).toHaveBeenCalledWith(['ev-g', 'ev-c'], undefined)
     expect(deleteCalendarEvent).not.toHaveBeenCalled()
     expect(useAppStore.getState().pendingDeletedCalendarEventIds).toEqual([])
     useAppStore.setState(prevState, true)

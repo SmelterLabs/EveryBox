@@ -1777,15 +1777,17 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                 const showUrgency = Boolean(aiMeta && aiMeta.urgency >= 2)
                 const showNeedsReply = Boolean(aiMeta && aiMeta.needsReply && aiMeta.urgency >= 1)
                 const selfEmail = (t.accountEmail || '').toLowerCase()
+                // A search finds mail from every folder, whichever one it was started in
+                const rowFolder = parsedSearch ? t.folderRole : activeMailbox
                 const sentOrDraftRecipient =
-                  activeMailbox === 'sent' || activeMailbox === 'drafts'
+                  rowFolder === 'sent' || rowFolder === 'drafts'
                     ? t.participants.find(
                         (p) => p.email && p.email.toLowerCase() !== selfEmail
                       )
                     : undefined
                 const latestIsSelf =
-                  activeMailbox !== 'sent' &&
-                  activeMailbox !== 'drafts' &&
+                  rowFolder !== 'sent' &&
+                  rowFolder !== 'drafts' &&
                   (Boolean(t.waitingSince) || (t.latestFrom.email || '').toLowerCase() === selfEmail)
                 const repliedCorrespondent = latestIsSelf
                   ? t.latestExternalFrom ||
@@ -1794,7 +1796,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                 const showRepliedIndicator = Boolean(latestIsSelf && repliedCorrespondent)
                 const displayParty = sentOrDraftRecipient
                   ? `To: ${sentOrDraftRecipient.name || sentOrDraftRecipient.email}`
-                  : activeMailbox === 'drafts'
+                  : rowFolder === 'drafts'
                     ? '(No recipient)'
                     : repliedCorrespondent
                       ? repliedCorrespondent.name || repliedCorrespondent.email
@@ -1867,8 +1869,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           if (activeMailbox === 'drafts') {
                             const detail = await window.glassmail.getThread(t.id)
                             const msg =
-                              [...(detail?.messages || [])].reverse().find(isOpenDraft) ||
-                              detail?.messages[detail.messages.length - 1]
+                              [...(detail?.messages || [])].reverse().find(isOpenDraft)
                             if (detail && msg) {
                               openComposer({
                                 mode: detail.messages.length > 1 ? 'reply' : 'new',

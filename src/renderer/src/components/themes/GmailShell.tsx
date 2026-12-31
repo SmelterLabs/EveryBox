@@ -771,8 +771,7 @@ export const GmailShell: React.FC<{
       if (activeMailbox === 'drafts') {
         const detail = await window.glassmail.getThread(t.id)
         const msg =
-          [...(detail?.messages || [])].reverse().find(isOpenDraft) ||
-          detail?.messages[detail.messages.length - 1]
+          [...(detail?.messages || [])].reverse().find(isOpenDraft)
         if (detail && msg) {
           openDraftInComposer(detail, msg)
           return

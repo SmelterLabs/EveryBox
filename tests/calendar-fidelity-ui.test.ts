@@ -8,6 +8,7 @@ import type { Account } from '../src/shared/types'
 import {
   computeEventBounds,
   detectDayConflicts,
+  eventStatusLabel,
   findConflictingEvents,
   formatEventSchedule,
   getUserRsvpInfo,
@@ -174,6 +175,24 @@ describe('Multi-account duplicate merging & conflict detection', () => {
     const combined = merged.find((m) => m.occurrences.length === 3)
     expect(combined).toBeDefined()
     expect(combined!.primary.title).toBe('Product Review')
+  })
+
+  it('labels a meeting with the person\'s own answer, and gives the time of a declined one back', () => {
+    const answered = (status: string) =>
+      makeMerged({
+        organizer: { email: 'jordan@example.org' },
+        attendees: [{ email: 'alex@acme.co', status }] as RichCalendarEvent['attendees']
+      })
+    const label = (status: string) => eventStatusLabel(answered(status)).text
+    expect(['accepted', 'tentative', 'declined', 'needsAction'].map(label)).toEqual(['Confirmed', 'Maybe', 'Declined', 'Not answered'])
+    expect(eventStatusLabel(makeMerged()).text).toBe('Confirmed')
+    expect(eventStatusLabel(makeMerged({ status: 'cancelled' })).text).toBe('Cancelled')
+    const { startAt, endAt } = makeEvent()
+    const other = makeMerged({ id: 'ev-other' })
+    for (const [status, count] of [['accepted', 1], ['tentative', 1], ['declined', 0]] as const) {
+      expect(findConflictingEvents({ startAt, endAt }, [answered(status)])).toHaveLength(count)
+      expect(detectDayConflicts([answered(status), other]).conflictPairCount).toBe(count)
+    }
   })
 
   it('detects cross-account overlaps via findConflictingEvents and detectDayConflicts', () => {

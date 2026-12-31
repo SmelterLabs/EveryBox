@@ -867,7 +867,7 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                   {!isReadOnly && !canRepeat && (
                     <p className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                       {mode === 'edit'
-                        ? 'Repeating is chosen when an event is created.'
+                        ? 'If this event repeats, only this date changes. Repeating is chosen when an event is created.'
                         : 'Events kept only on this computer cannot repeat.'}
                     </p>
                   )}

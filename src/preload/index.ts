@@ -380,10 +380,10 @@ const api = {
     ipcRenderer.invoke('calendar:mark-implicit-added', threadId, eventId),
   removeCancelledInvite: (threadId: string, messageId: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('calendar:remove-cancelled-invite', threadId, messageId),
-  confirmCalendarDelete: (eventIds: string[]): Promise<{ ok: boolean; error?: string }> =>
-    ipcRenderer.invoke('calendar:confirm-delete', eventIds),
-  deleteCalendarEvent: (eventId: string): Promise<{ ok: boolean; error?: string }> =>
-    ipcRenderer.invoke('calendar:delete', eventId),
+  confirmCalendarDelete: (eventIds: string[], onlyThisDate?: boolean): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('calendar:confirm-delete', eventIds, onlyThisDate),
+  deleteCalendarEvent: (eventId: string, onlyThisDate?: boolean): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('calendar:delete', eventId, onlyThisDate),
   importIcsCalendar: (
     accountId: string
   ): Promise<{ ok: boolean; imported: number; cancelled?: boolean; error?: string }> =>

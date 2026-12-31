@@ -2317,6 +2317,8 @@ function registerIpc(): void {
     return res
   })
   const confirmedCalendarDeletes = new Map<string, number>()
+  // What was confirmed for one date is not a yes to deleting its whole series
+  const calendarDeleteKey = (eventId: string, onlyThisDate: boolean): string => `${onlyThisDate ? 'date' : 'all'}:${eventId}`
   const consumeConfirmedCalendarDelete = (eventId: string): boolean => {
     const now = Date.now()
     for (const [id, exp] of confirmedCalendarDeletes) {
@@ -2360,7 +2362,7 @@ function registerIpc(): void {
     if (res.ok) broadcastDataUpdated(['calendar'])
     return res
   })
-  ipcMain.handle('calendar:confirm-delete', async (event, eventIds: string[]) => {
+  ipcMain.handle('calendar:confirm-delete', async (event, eventIds: string[], onlyThisDate?: boolean) => {
     const uniqueIds = Array.isArray(eventIds)
       ? Array.from(new Set(eventIds.filter((id): id is string => typeof id === 'string' && id.length > 0)))
       : []
@@ -2373,7 +2375,7 @@ function registerIpc(): void {
         return {
           event: storedEvent,
           account: db.getAccount(storedEvent.accountId),
-          caldavSeriesCount: countCalDavSeries(storedEvent)
+          caldavSeriesCount: onlyThisDate === true ? 0 : countCalDavSeries(storedEvent)
         }
       })
       .filter((item): item is NonNullable<typeof item> => Boolean(item))
@@ -2383,12 +2385,12 @@ function registerIpc(): void {
     }
     const expiresAt = Date.now() + 60_000
     for (const { event: storedEvent } of items) {
-      confirmedCalendarDeletes.set(storedEvent.id, expiresAt)
+      confirmedCalendarDeletes.set(calendarDeleteKey(storedEvent.id, onlyThisDate === true), expiresAt)
     }
     return { ok: true }
   })
-  ipcMain.handle('calendar:delete', async (event, eventId: string) => {
-    const preConfirmed = consumeConfirmedCalendarDelete(eventId)
+  ipcMain.handle('calendar:delete', async (event, eventId: string, onlyThisDate?: boolean) => {
+    const preConfirmed = consumeConfirmedCalendarDelete(calendarDeleteKey(eventId, onlyThisDate === true))
     if (!preConfirmed) {
       const storedEvent = db.getCalendarEventById(eventId)
       if (storedEvent) {
@@ -2396,14 +2398,14 @@ function registerIpc(): void {
         const prompt = buildRemoteCalendarDeletePrompt({
           event: storedEvent,
           account,
-          caldavSeriesCount: countCalDavSeries(storedEvent)
+          caldavSeriesCount: onlyThisDate === true ? 0 : countCalDavSeries(storedEvent)
         })
         if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
           return { ok: false, error: 'Deleting was not confirmed.' }
         }
       }
     }
-    const res = await calendarManager.deleteEvent(eventId)
+    const res = await calendarManager.deleteEvent(eventId, onlyThisDate === true)
     if (res.ok) broadcastDataUpdated(['calendar'])
     return res
   })

@@ -37,6 +37,7 @@ import {
   buildItipReplyIcs,
   createCalDavEvent,
   deleteCalDavEvent,
+  deleteCalDavSeriesDate,
   exportEventsToIcs,
   ingestIcsText,
   PLAIN_ADDRESS_RE,
@@ -44,6 +45,7 @@ import {
   respondCalDavEvent,
   sendItipReplyEmail,
   syncImapAccountCalendars,
+  seriesDateOf,
   updateCalDavEvent,
   updateCalDavMeeting
 } from './caldav-sync'
@@ -1203,7 +1205,10 @@ export class CalendarManager {
         return await updateMicrosoftEvent(account, createGraphClient(account.id, this.secrets), ev, normalizedPayload, this.db)
       }
       if (ev.source === 'caldav') {
-        return await updateCalDavEvent(account, this.secrets, ev, normalizedPayload, this.db)
+        const res = await updateCalDavEvent(account, this.secrets, ev, normalizedPayload, this.db)
+        // Every date of the series is one file on the server, which has just changed
+        if (res.ok && seriesDateOf(ev) !== undefined) await this.syncWhenFree()
+        return res
       }
       return { ok: false, error: 'Editing is not supported for this calendar source.' }
     } catch (err) {
@@ -1211,7 +1216,8 @@ export class CalendarManager {
     }
   }
 
-  async deleteEvent(eventId: string): Promise<{ ok: boolean; error?: string }> {
+  /** `onlyThisDate` leaves the other dates of a CalDAV series; Google and Microsoft always delete one date. */
+  async deleteEvent(eventId: string, onlyThisDate = false): Promise<{ ok: boolean; error?: string }> {
     const ev = this.db.getCalendarEventById(eventId)
     if (!ev) return { ok: false, error: 'Event not found.' }
     if (ev.readOnly) return { ok: false, error: 'Read-only events cannot be deleted.' }
@@ -1241,6 +1247,12 @@ export class CalendarManager {
         }
       } else if (ev.source === 'caldav') {
         try {
+          if (onlyThisDate) {
+            await deleteCalDavSeriesDate(account, this.secrets, ev)
+            this.db.deleteCalendarEvent(eventId)
+            await this.syncWhenFree()
+            return { ok: true }
+          }
           await deleteCalDavEvent(account, this.secrets, ev)
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) }

@@ -455,6 +455,8 @@ interface AppState {
   queueCalendarEventDelete: (opts: {
     eventIds: string[]
     label: string
+    /** Leaves the other dates of a CalDAV series */
+    onlyThisDate?: boolean
     delayMs?: number
     onCommitted?: () => Promise<void> | void
   }) => void
@@ -3797,14 +3799,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   openCalendarEvent: (eventId, startAt) =>
     set({ activeView: 'calendar', pendingCalendarEvent: { eventId, startAt } }),
   clearPendingCalendarEvent: () => set({ pendingCalendarEvent: null }),
-  queueCalendarEventDelete: ({ eventIds, label, delayMs = 5000, onCommitted }) => {
+  queueCalendarEventDelete: ({ eventIds, label, onlyThisDate, delayMs = 5000, onCommitted }) => {
     const uniqueIds = Array.from(new Set(eventIds.filter(Boolean)))
     if (uniqueIds.length === 0) return
 
     void (async () => {
       if (typeof window !== 'undefined' && typeof window.glassmail?.confirmCalendarDelete === 'function') {
         try {
-          const confirmRes = await window.glassmail.confirmCalendarDelete(uniqueIds)
+          const confirmRes = await window.glassmail.confirmCalendarDelete(uniqueIds, onlyThisDate)
           if (!confirmRes.ok) return
         } catch {
           return
@@ -3852,7 +3854,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           let firstError: string | undefined
           for (const id of uniqueIds) {
             try {
-              const res = await window.glassmail.deleteCalendarEvent(id)
+              const res = await window.glassmail.deleteCalendarEvent(id, onlyThisDate)
               if (!res.ok && !firstError) {
                 firstError = res.error || 'Could not delete event'
               }

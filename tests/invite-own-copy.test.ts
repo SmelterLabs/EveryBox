@@ -27,6 +27,10 @@ vi.mock('tsdav', () => ({
     updateCalendarObject: async ({ calendarObject: o }: { calendarObject: { url: string; data: string } }) => {
       server.objects.set(o.url, { ...o, etag: String(++server.version) })
       return { ok: true, status: 204, headers: new Headers() }
+    },
+    deleteCalendarObject: async ({ calendarObject: o }: { calendarObject: { url: string } }) => {
+      server.version++
+      return { ok: server.objects.delete(o.url), status: 204 }
     }
   })
 }))
@@ -34,6 +38,7 @@ vi.mock('nodemailer', () => ({
   default: { createTransport: () => ({ sendMail: async (m: never) => void mails.push(m), close: () => undefined }) }
 }))
 
+const { clockIn } = await import('../src/main/calendar/repeat')
 const { GlassmailDB } = await import('../src/main/db/database')
 const { CalendarManager } = await import('../src/main/calendar/calendar-manager')
 
@@ -171,6 +176,59 @@ describe('an invitation someone passed on for the organizer', () => {
       ])
     }
   )
+})
+
+describe('one date of a repeating event on a calendar server', () => {
+  const ZONE = 'America/Chicago'
+  const hourIn = (ms: number) => clockIn(ms, ZONE).slice(11, 16)
+  const all = () => db.listCalendarEvents(START - DAY, START + 300 * DAY, ['a']).sort((a, b) => a.startAt - b.startAt)
+  const change = (e: { id: string; startAt: number; endAt: number; allDay: boolean }, title: string, laterBy = 0) =>
+    manager.updateEvent({ eventId: e.id, title, startAt: e.startAt + laterBy, endAt: e.endAt + laterBy, allDay: e.allDay })
+
+  it.each([
+    ['at an hour', false],
+    ['all day', true]
+  ])('is changed, changed again and deleted without touching the others (%s)', async (_label, allDay) => {
+    const startAt = allDay ? new Date(new Date(START).setHours(0, 0, 0, 0)).getTime() : START
+    const made = await manager.createEvent({
+      accountId: 'a', title: 'Weekly', startAt, endAt: startAt + (allDay ? DAY : 3600_000), allDay, recurrence: 'FREQ=WEEKLY', timeZone: ZONE
+    })
+    expect(made.ok).toBe(true)
+    const before = all()
+    expect(before.length).toBeGreaterThan(38)
+
+    expect(await change(before[4], 'Final review', allDay ? DAY : 2 * 3600_000)).toEqual({ ok: true })
+    const check = (rows: ReturnType<typeof all>, title: string) => {
+      expect(rows.filter((e) => e.title !== title).map((e) => e.startAt)).toEqual(before.filter((_, i) => i !== 4).map((e) => e.startAt))
+      expect(rows.filter((e) => e.title === title).map((e) => e.startAt)).toEqual([before[4].startAt + (allDay ? DAY : 2 * 3600_000)])
+    }
+    check(all(), 'Final review')
+    await manager.syncAllCalendars({ forceFull: true })
+    check(all(), 'Final review')
+    if (!allDay) expect(new Set(all().filter((e) => e.title === 'Weekly').map((e) => hourIn(e.startAt))).size).toBe(1)
+
+    await change(all().find((e) => e.title === 'Final review')!, 'Last review')
+    check(all(), 'Last review')
+    expect([...server.objects.values()][0].data.match(/RECURRENCE-ID/g)).toHaveLength(1)
+
+    // A changed date and an untouched one
+    expect(await manager.deleteEvent(all().find((e) => e.title === 'Last review')!.id, true)).toEqual({ ok: true })
+    expect(await manager.deleteEvent(before[1].id, true)).toEqual({ ok: true })
+    await manager.syncAllCalendars({ forceFull: true })
+    expect(all().map((e) => e.startAt)).toEqual(before.filter((_, i) => i !== 4 && i !== 1).map((e) => e.startAt))
+
+    expect(await manager.deleteEvent(all()[0].id)).toEqual({ ok: true })
+    expect(server.objects.size).toBe(0)
+    expect(all()).toEqual([])
+  })
+
+  it('is refused, and the series kept, when the server no longer has it', async () => {
+    await manager.createEvent({ accountId: 'a', title: 'Weekly', startAt: START, endAt: START + 3600_000, allDay: false, recurrence: 'FREQ=WEEKLY', timeZone: ZONE })
+    server.objects.clear()
+    expect(await change(all()[2], 'New')).toMatchObject({ ok: false })
+    expect(await manager.deleteEvent(all()[2].id, true)).toMatchObject({ ok: false })
+    expect(server.objects.size).toBe(0)
+  })
 })
 
 it('says that a calendar kept on this computer holds only the first date of a repeating meeting', async () => {
