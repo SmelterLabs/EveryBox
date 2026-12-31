@@ -17,6 +17,9 @@ import {
 } from '../src/main/mail/imap-sync'
 import type { SecretStore } from '../src/main/security/secrets'
 import { AccountsTab } from '../src/renderer/src/components/settings/AccountsTab'
+import { hasEditAccountChanges } from '../src/renderer/src/components/EditAccountForm'
+import { AddAccountForm } from '../src/renderer/src/components/AddAccountForm'
+import { SettingsModal } from '../src/renderer/src/components/SettingsModal'
 import { Sidebar } from '../src/renderer/src/components/Sidebar'
 import { useAddAccountDraft } from '../src/renderer/src/store/addAccountDraft'
 import { useAppStore } from '../src/renderer/src/store/useAppStore'
@@ -786,5 +789,472 @@ describe('UI: Edit button, Save anyway, duplicate address jump, and Sidebar entr
     expect(menuItem).toBeDefined()
     await act(async () => menuItem.click())
     expect(openSettings).toHaveBeenLastCalledWith('accounts', null, 'imap-err')
+  })
+})
+
+function makeFullSettings(overrides: Partial<AppSettings> = {}): AppSettings {
+  return {
+    theme: 'dark',
+    uiTheme: 'everybox',
+    matchSystemTheme: false,
+    lightTheme: 'light',
+    darkTheme: 'dark',
+    defaultReplyAll: false,
+    undoSendSeconds: 5,
+    gmailCheckSeconds: 15,
+    updateChannel: 'stable',
+    showDateGroups: true,
+    smartIntentBar: true,
+    hasBuiltInGoogleClient: true,
+    ai: {
+      provider: 'unconfigured',
+      localOpenAiUrl: '',
+      localOpenAiModel: '',
+      ollamaUrl: 'http://localhost:11434',
+      ollamaModel: '',
+      lmStudioUrl: 'http://localhost:1234',
+      lmStudioModel: '',
+      claudeCliModel: 'sonnet',
+      codexCliModel: 'default',
+      antigravityCliModel: 'default',
+      anthropicModel: 'claude-sonnet-4-5',
+      geminiModel: 'gemini-2.5-flash',
+      openaiModel: 'gpt-4.1-mini',
+      grokModel: 'grok-3-mini',
+      responseLanguage: 'auto',
+      decision: {
+        enabled: true,
+        provider: 'gemini-decisions',
+        autoDraftMinConfidence: 0.8
+      }
+    },
+    privacy: {
+      blockRemoteImages: false,
+      stripTrackingPixels: true,
+      trustedImageSenders: []
+    },
+    mcp: {
+      enabled: false,
+      allowMutations: false,
+      hiddenAccountIds: [],
+      hiddenFolders: ['junk', 'trash', 'drafts'],
+      hiddenSenders: []
+    },
+    autopilot: {
+      autoPreDraftPeople: true,
+      autoClean2FAHours: 24
+    },
+    ...overrides
+  }
+}
+
+describe('Never lose an account edit: dirty detection, sticky footer, unsaved prompt, and stable calendar note', () => {
+  let container: HTMLDivElement
+  let root: Root
+  const initialState = useAppStore.getState()
+
+  beforeEach(() => {
+    useAddAccountDraft.getState().reset()
+    container = document.body.appendChild(document.createElement('div'))
+    root = createRoot(container)
+    Element.prototype.scrollIntoView = vi.fn()
+  })
+
+  afterEach(async () => {
+    await act(async () => root.unmount())
+    container.remove()
+    useAddAccountDraft.getState().reset()
+    useAppStore.setState(initialState, true)
+    vi.restoreAllMocks()
+  })
+
+  function installSettingsGlassmail(editAccount: ReturnType<typeof vi.fn>) {
+    ;(window as unknown as { glassmail: unknown }).glassmail = {
+      editAccount,
+      saveSettings: vi.fn().mockResolvedValue({ ok: true }),
+      detectLocalAI: vi.fn().mockResolvedValue(null),
+      getMcpConfig: vi.fn().mockResolvedValue('{"mcpServers":{}}'),
+      getCompanionStatus: vi.fn().mockResolvedValue({
+        enabled: false,
+        running: false,
+        port: 47832,
+        hostName: 'workstation',
+        urls: [],
+        addresses: [],
+        hasPairedToken: false,
+        pairingLink: null,
+        pairingExpiresAt: null
+      }),
+      getContactCount: vi.fn().mockResolvedValue(0)
+    }
+  }
+
+  function getUnsavedDialog(): HTMLElement | null {
+    return [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].find(
+      (d) => d.getAttribute('aria-labelledby') === 'confirm-modal-title'
+    ) ?? null
+  }
+
+  function findExactButton(scope: ParentNode, text: string): HTMLButtonElement | undefined {
+    return [...scope.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent?.trim() === text
+    )
+  }
+
+  it('detects changes accurately across IMAP, Outlook Classic, and OAuth accounts, and clears dirty when reverted', () => {
+    const imap = makeImapAccount()
+    const base = {
+      name: imap.name,
+      imapHost: imap.imapHost!,
+      imapPort: 993,
+      imapSecure: true,
+      smtpHost: imap.smtpHost!,
+      smtpPort: 465,
+      smtpSecure: true,
+      smtpSeparateAuth: false,
+      smtpUsername: '',
+      smtpPassword: '',
+      caldavUrl: '',
+      caldavUsername: '',
+      caldavPassword: '',
+      icsFeedUrl: ''
+    }
+    expect(hasEditAccountChanges(imap, base, '', 'all')).toBe(false)
+    expect(hasEditAccountChanges(imap, { ...base, name: 'Updated' }, '', 'all')).toBe(true)
+    expect(hasEditAccountChanges(imap, base, 'new-pass', 'all')).toBe(true)
+    expect(hasEditAccountChanges(imap, { ...base, imapHost: 'imap.new.example' }, '', 'all')).toBe(true)
+    expect(hasEditAccountChanges(imap, { ...base, smtpPort: 587, smtpSecure: false }, '', 'all')).toBe(true)
+    expect(hasEditAccountChanges(imap, { ...base, caldavUrl: 'cal.example.com' }, '', 'all')).toBe(true)
+    expect(hasEditAccountChanges(imap, { ...base, icsFeedUrl: 'https://example.com/a.ics' }, '', 'all')).toBe(true)
+    // Toggling separate SMTP auth on then back off leaves no unsaved change
+    expect(
+      hasEditAccountChanges(imap, { ...base, smtpSeparateAuth: false, smtpUsername: 'temp', smtpPassword: 'pw' }, '', 'all')
+    ).toBe(false)
+    expect(
+      hasEditAccountChanges(imap, { ...base, smtpSeparateAuth: true }, '', 'all')
+    ).toBe(true)
+
+    const outlook: Account = { ...imap, provider: 'outlook-local', outlookFocusedMode: 'all' }
+    expect(hasEditAccountChanges(outlook, base, '', 'all')).toBe(false)
+    expect(hasEditAccountChanges(outlook, base, '', 'focused-only')).toBe(true)
+
+    const gmail: Account = { ...imap, provider: 'gmail' }
+    expect(hasEditAccountChanges(gmail, base, '', 'all')).toBe(false)
+    expect(hasEditAccountChanges(gmail, { ...base, name: 'Personal' }, '', 'all')).toBe(true)
+  })
+
+  it('pins Save changes and Cancel in a sticky footer with failed checks, and demotes Done while editing', async () => {
+    const imapAcc = makeImapAccount()
+    const editAccount = vi.fn().mockResolvedValue({
+      ok: false,
+      failedPart: 'outgoing',
+      canSaveAnyway: true,
+      error: 'Outgoing server (SMTP): Could not connect.',
+      saveAnywayWarning: 'If you save anyway, mail will still arrive, but sending will not work.',
+      checks: [
+        { part: 'incoming', status: 'ok', summary: 'Mail arrives' },
+        { part: 'outgoing', status: 'error', summary: 'Sending did not work: Could not connect.' }
+      ]
+    })
+    installSettingsGlassmail(editAccount)
+
+    const closeSettings = vi.fn()
+    await act(async () => {
+      useAppStore.setState({
+        settingsOpen: true,
+        settingsInitialTab: 'accounts',
+        settingsEditAccountId: null,
+        settings: makeFullSettings(),
+        accounts: [imapAcc],
+        snippets: [],
+        closeSettings,
+        refreshAll: vi.fn().mockResolvedValue(undefined),
+        showToast: vi.fn()
+      })
+      root.render(React.createElement(SettingsModal))
+    })
+
+    // Before editing: Done is the primary accent button
+    const doneBefore = findExactButton(container, 'Done')!
+    expect(doneBefore.getAttribute('data-editing-account')).toBeNull()
+    expect(doneBefore.style.background).toContain('var(--accent-btn)')
+
+    // Open Edit: Done is demoted, Save changes & Cancel live in sticky footer
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Edit alex@example.com"]')!.click())
+    const doneWhileEditing = findExactButton(container, 'Done')!
+    expect(doneWhileEditing.getAttribute('data-editing-account')).toBe('true')
+    expect(doneWhileEditing.style.background).not.toContain('var(--accent-btn)')
+
+    const footer = container.querySelector<HTMLElement>('[data-testid="edit-account-footer"]')!
+    expect(footer).not.toBeNull()
+    expect(footer.className).toContain('sticky')
+    expect(footer.className).toContain('bottom-0')
+    expect(findExactButton(footer, 'Cancel')).toBeDefined()
+    const saveBtn = findExactButton(footer, 'Save changes')!
+    expect(saveBtn).toBeDefined()
+    expect(saveBtn.style.background).toContain('var(--accent-btn)')
+
+    // Trigger a failed check -> alert AND Cancel / Save anyway / Save changes are together inside the sticky footer
+    const form = container.querySelector<HTMLFormElement>('[data-testid="edit-account-form"]')!
+    await act(async () => setInputValue(form.querySelector<HTMLInputElement>('input[aria-label="Outgoing server (SMTP)"]')!, 'smtp.bad.example'))
+    await act(async () => form.requestSubmit())
+
+    const alert = footer.querySelector('[role="alert"]')!
+    expect(alert).not.toBeNull()
+    expect(alert.textContent).toContain('Sending did not work')
+    expect(findExactButton(footer, 'Save anyway')).toBeDefined()
+    expect(findExactButton(footer, 'Cancel')).toBeDefined()
+    expect(findExactButton(footer, 'Save changes')).toBeDefined()
+  })
+
+  it('asks nothing when no changes were made on any exit path', async () => {
+    const imapAcc = makeImapAccount()
+    const googleAcc: Account = { ...imapAcc, id: 'gmail-1', provider: 'gmail', name: 'Personal', email: 'alex@gmail.com' }
+    const editAccount = vi.fn().mockResolvedValue({ ok: true })
+    installSettingsGlassmail(editAccount)
+
+    const closeSettings = vi.fn()
+    await act(async () => {
+      useAppStore.setState({
+        settingsOpen: true,
+        settingsInitialTab: 'accounts',
+        settingsEditAccountId: imapAcc.id,
+        settings: makeFullSettings(),
+        accounts: [imapAcc, googleAcc],
+        snippets: [],
+        closeSettings,
+        refreshAll: vi.fn().mockResolvedValue(undefined),
+        showToast: vi.fn()
+      })
+      root.render(React.createElement(SettingsModal))
+    })
+
+    // Type and revert -> still clean
+    const nameInput = container.querySelector<HTMLInputElement>('input[aria-label="Display name"]')!
+    await act(async () => setInputValue(nameInput, 'Temporary'))
+    await act(async () => setInputValue(nameInput, 'Work Mail'))
+
+    // Switch to editing another account without changes -> no prompt
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Edit alex@gmail.com"]')!.click())
+    expect(getUnsavedDialog()).toBeNull()
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="Email address"]')?.value).toBe('alex@gmail.com')
+
+    // Click Cancel without changes -> closes editor with no prompt
+    await act(async () => findExactButton(container, 'Cancel')!.click())
+    expect(getUnsavedDialog()).toBeNull()
+    expect(container.querySelector('[data-testid="edit-account-form"]')).toBeNull()
+
+    // Reopen and click Done without changes -> closes Settings immediately
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Edit alex@example.com"]')!.click())
+    await act(async () => findExactButton(container, 'Done')!.click())
+    expect(getUnsavedDialog()).toBeNull()
+    expect(closeSettings).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks "Save your changes to <address>?" on every exit path (Done, X, Esc, backdrop, tab switch, Back, Cancel, other Edit) and handles Keep editing, Don\'t save, and Save (pass & fail)', async () => {
+    const imapAcc = makeImapAccount()
+    const googleAcc: Account = { ...imapAcc, id: 'gmail-1', provider: 'gmail', name: 'Personal', email: 'alex@gmail.com' }
+    const editAccount = vi.fn()
+    installSettingsGlassmail(editAccount)
+
+    const closeSettings = vi.fn()
+    const refreshAll = vi.fn().mockResolvedValue(undefined)
+    await act(async () => {
+      useAppStore.setState({
+        settingsOpen: true,
+        settingsInitialTab: 'accounts',
+        settingsEditAccountId: imapAcc.id,
+        settings: makeFullSettings(),
+        accounts: [imapAcc, googleAcc],
+        snippets: [],
+        closeSettings,
+        refreshAll,
+        showToast: vi.fn()
+      })
+      root.render(React.createElement(SettingsModal))
+    })
+
+    // Type a change to display name and server name
+    const nameInput = container.querySelector<HTMLInputElement>('input[aria-label="Display name"]')!
+    const imapInput = container.querySelector<HTMLInputElement>('input[aria-label="Incoming server (IMAP)"]')!
+    await act(async () => {
+      setInputValue(nameInput, 'Renamed Work')
+      setInputValue(imapInput, 'imap.fixed.example')
+    })
+
+    const expectPromptAndKeepEditing = async (trigger: () => void, dismissViaEsc = false) => {
+      await act(async () => trigger())
+      const dlg = getUnsavedDialog()
+      expect(dlg).not.toBeNull()
+      expect(dlg!.textContent).toContain('Save your changes to alex@example.com?')
+      expect(findExactButton(dlg!, 'Save')).toBeDefined()
+      expect(findExactButton(dlg!, "Don't save")).toBeDefined()
+      expect(findExactButton(dlg!, 'Keep editing')).toBeDefined()
+      expect(closeSettings).not.toHaveBeenCalled()
+
+      if (dismissViaEsc) {
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+        })
+      } else {
+        await act(async () => findExactButton(dlg!, 'Keep editing')!.click())
+      }
+      expect(getUnsavedDialog()).toBeNull()
+      expect(closeSettings).not.toHaveBeenCalled()
+      // Edits are still intact
+      expect(container.querySelector<HTMLInputElement>('input[aria-label="Display name"]')?.value).toBe('Renamed Work')
+      expect(container.querySelector<HTMLInputElement>('input[aria-label="Incoming server (IMAP)"]')?.value).toBe('imap.fixed.example')
+    }
+
+    // 1. Done button
+    await expectPromptAndKeepEditing(() => findExactButton(container, 'Done')!.click())
+    // 2. Header X button
+    await expectPromptAndKeepEditing(() => container.querySelector<HTMLButtonElement>('button[aria-label="Close settings"]')!.click())
+    // 3. Esc key (and Esc again dismisses prompt as Keep editing without closing Settings)
+    await expectPromptAndKeepEditing(
+      () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+      true
+    )
+    // 4. Click outside (backdrop)
+    const backdrop = container.firstElementChild as HTMLElement
+    await expectPromptAndKeepEditing(() => backdrop.click())
+    // 5. Going to another Settings page (Privacy)
+    await expectPromptAndKeepEditing(() => findButton(container, 'Privacy')!.click())
+    // 6. Back button
+    await expectPromptAndKeepEditing(() => findButton(container, 'Back')!.click())
+    // 7. Cancel button
+    await expectPromptAndKeepEditing(() => findExactButton(container, 'Cancel')!.click())
+    // 8. Opening another account's Edit
+    await expectPromptAndKeepEditing(() =>
+      container.querySelector<HTMLButtonElement>('button[aria-label="Edit alex@gmail.com"]')!.click()
+    )
+
+    // Now test Save -> FAILS: form stays open with error message, Settings does NOT close
+    editAccount.mockResolvedValueOnce({
+      ok: false,
+      failedPart: 'incoming',
+      canSaveAnyway: false,
+      error: 'Incoming server (IMAP): Could not find imap.fixed.example.'
+    })
+    await act(async () => findExactButton(container, 'Done')!.click())
+    const failDlg = getUnsavedDialog()!
+    await act(async () => findExactButton(failDlg, 'Save')!.click())
+    expect(editAccount).toHaveBeenCalledTimes(1)
+    expect(getUnsavedDialog()).toBeNull()
+    expect(closeSettings).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-testid="edit-account-form"]')).not.toBeNull()
+    expect(container.querySelector('[data-testid="edit-account-footer"] [role="alert"]')?.textContent).toContain(
+      'Could not find imap.fixed.example'
+    )
+
+    // Now test Save -> SUCCEEDS when opening another account's Edit: saves A, then opens B
+    editAccount.mockResolvedValueOnce({ ok: true })
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('button[aria-label="Edit alex@gmail.com"]')!.click()
+    )
+    const switchDlg = getUnsavedDialog()!
+    await act(async () => findExactButton(switchDlg, 'Save')!.click())
+    expect(editAccount).toHaveBeenCalledTimes(2)
+    expect(editAccount).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        accountId: imapAcc.id,
+        name: 'Renamed Work',
+        imapHost: 'imap.fixed.example'
+      })
+    )
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="Email address"]')?.value).toBe('alex@gmail.com')
+
+    // Now edit Gmail display name and choose "Don't save" on switching to Privacy tab -> switches without saving
+    await act(async () =>
+      setInputValue(container.querySelector<HTMLInputElement>('input[aria-label="Display name"]')!, 'Unsaved Name')
+    )
+    await act(async () => findButton(container, 'Privacy')!.click())
+    const tabDlg = getUnsavedDialog()!
+    expect(tabDlg.textContent).toContain('Save your changes to alex@gmail.com?')
+    await act(async () => findExactButton(tabDlg, "Don't save")!.click())
+    expect(editAccount).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('h2')?.textContent).toBe('Privacy')
+    // Done returns to primary accent button once no longer editing an account
+    expect(findExactButton(container, 'Done')?.getAttribute('data-editing-account')).toBeNull()
+  })
+
+  it('keeps the local-calendar helper note in place while typing a calendar address in AddAccountForm so Connect does not shift', async () => {
+    useAddAccountDraft.getState().patch({
+      step: 'manual',
+      email: 'sam@example.com',
+      imapHost: 'imap.example.com',
+      smtpHost: 'smtp.example.com',
+      moreSettingsOpen: true
+    })
+    await act(async () =>
+      root.render(
+        React.createElement(AddAccountForm, {
+          context: 'settings',
+          accounts: [],
+          settings: makeFullSettings(),
+          refreshAll: vi.fn().mockResolvedValue(undefined),
+          showToast: vi.fn()
+        })
+      )
+    )
+
+    const noteBefore = container.querySelector('[data-testid="local-calendar-note"]')
+    expect(noteBefore).not.toBeNull()
+
+    const calInput = container.querySelector<HTMLInputElement>('input[aria-label="Calendar address (CalDAV)"]')!
+    await act(async () => setInputValue(calInput, 'https://caldav.example.com'))
+    expect(container.querySelector('[data-testid="local-calendar-note"]')).toBe(noteBefore)
+
+    const icsInput = container.querySelector<HTMLInputElement>('input[aria-label="Calendar feed (ICS)"]')!
+    await act(async () => setInputValue(icsInput, 'https://example.com/cal.ics'))
+    expect(container.querySelector('[data-testid="local-calendar-note"]')).toBe(noteBefore)
+  })
+
+  it('supports keyboard-only editing exit guard: Esc opens prompt, Tab stays trapped inside dialog, Esc keeps editing', async () => {
+    const imapAcc = makeImapAccount()
+    const editAccount = vi.fn().mockResolvedValue({ ok: true })
+    installSettingsGlassmail(editAccount)
+
+    const closeSettings = vi.fn()
+    await act(async () => {
+      useAppStore.setState({
+        settingsOpen: true,
+        settingsInitialTab: 'accounts',
+        settingsEditAccountId: imapAcc.id,
+        settings: makeFullSettings(),
+        accounts: [imapAcc],
+        snippets: [],
+        closeSettings,
+        refreshAll: vi.fn().mockResolvedValue(undefined),
+        showToast: vi.fn()
+      })
+      root.render(React.createElement(SettingsModal))
+    })
+
+    const nameInput = container.querySelector<HTMLInputElement>('input[aria-label="Display name"]')!
+    await act(async () => setInputValue(nameInput, 'Keyboard Edit'))
+
+    // Press Esc -> opens confirmation dialog without closing Settings
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    const dlg = getUnsavedDialog()!
+    expect(dlg).not.toBeNull()
+
+    // Focus the last button (Save) and press Tab -> focus wraps cleanly inside dialog
+    const saveBtn = findExactButton(dlg, 'Save')!
+    saveBtn.focus()
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }))
+    })
+    expect(dlg.contains(document.activeElement)).toBe(true)
+
+    // Press Esc -> closes only the confirmation dialog (Keep editing)
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    expect(getUnsavedDialog()).toBeNull()
+    expect(closeSettings).not.toHaveBeenCalled()
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="Display name"]')?.value).toBe('Keyboard Edit')
   })
 })

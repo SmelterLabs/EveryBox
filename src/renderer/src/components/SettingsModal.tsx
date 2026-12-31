@@ -18,6 +18,8 @@ import {
 } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import type { AppSettings, LocalAIStatus, UpdateChannel } from '../../../shared/types'
+import { ConfirmModal } from './ConfirmModal'
+import { useAccountEditGuard } from './EditAccountForm'
 import { AccountsTab } from './settings/AccountsTab'
 import { AIProvidersTab } from './settings/AIProvidersTab'
 import { AppearanceTab } from './settings/AppearanceTab'
@@ -42,6 +44,7 @@ const SettingsModalContent: React.FC = () => {
     settingsInitialTab,
     settingsInitialSection,
     settingsEditAccountId,
+    confirmDialogOpen,
     closeSettings,
     settings,
     accounts,
@@ -62,6 +65,7 @@ const SettingsModalContent: React.FC = () => {
       settingsInitialTab: s.settingsInitialTab,
       settingsInitialSection: s.settingsInitialSection,
       settingsEditAccountId: s.settingsEditAccountId,
+      confirmDialogOpen: Boolean(s.confirmDialog),
       closeSettings: s.closeSettings,
       settings: s.settings,
       accounts: s.accounts,
@@ -80,11 +84,33 @@ const SettingsModalContent: React.FC = () => {
   )
 
   const [tab, setTab] = useState<SettingsTabId>(settingsInitialTab)
+  const [pendingEditAccountId, setPendingEditAccountId] = useState<string | null>(settingsEditAccountId)
   const [appearanceExpanded, setAppearanceExpanded] = useState(true)
   const [draft, setDraft] = useState<AppSettings | null>(() =>
     settings ? JSON.parse(JSON.stringify(settings)) : null
   )
   const [recordingShortcut, setRecordingShortcut] = useState(false)
+  const editGuard = useAccountEditGuard()
+  const isEditingAccount = tab === 'accounts' && editGuard.isEditing
+
+  const requestCloseSettings = useCallback(() => {
+    editGuard.guardExit(closeSettings)
+  }, [editGuard.guardExit, closeSettings])
+
+  const requestSwitchTab = useCallback(
+    (nextTab: SettingsTabId, after?: () => void) => {
+      if (nextTab === tab) {
+        after?.()
+        return
+      }
+      editGuard.guardExit(() => {
+        setPendingEditAccountId(null)
+        setTab(nextTab)
+        after?.()
+      })
+    },
+    [editGuard.guardExit, tab]
+  )
 
   // Desktop Companion Bridge status (shared by Phone Sync and Updates tabs)
   const [companionStatus, setCompanionStatus] = useState<CompanionStatus | null>(null)
@@ -172,20 +198,24 @@ const SettingsModalContent: React.FC = () => {
   const dialogRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    if (recordingShortcut) return
+    if (recordingShortcut || editGuard.confirmDialog || confirmDialogOpen) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault()
-        closeSettings()
+        requestCloseSettings()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [recordingShortcut, closeSettings])
+  }, [recordingShortcut, editGuard.confirmDialog, confirmDialogOpen, requestCloseSettings])
 
   useEffect(() => {
     setTab(settingsInitialTab)
   }, [settingsInitialTab])
+
+  useEffect(() => {
+    setPendingEditAccountId(settingsEditAccountId)
+  }, [settingsEditAccountId])
 
   useEffect(() => {
     requestAnimationFrame(() => {
@@ -269,10 +299,11 @@ const SettingsModalContent: React.FC = () => {
   const selectedUpdateChannel: UpdateChannel = draft.updateChannel === 'main' ? 'main' : 'stable'
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-6"
-      onClick={closeSettings}
-    >
+    <>
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-6"
+        onClick={requestCloseSettings}
+      >
       <div
         ref={dialogRef}
         role="dialog"
@@ -299,11 +330,10 @@ const SettingsModalContent: React.FC = () => {
                       if (tab === 'general') {
                         setAppearanceExpanded((v) => !v)
                       } else {
-                        setTab(t.id)
-                        setAppearanceExpanded(true)
+                        requestSwitchTab(t.id, () => setAppearanceExpanded(true))
                       }
                     } else {
-                      setTab(t.id)
+                      requestSwitchTab(t.id)
                     }
                   }}
                   className="flex w-full items-center justify-between gap-2 whitespace-nowrap rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
@@ -342,7 +372,7 @@ const SettingsModalContent: React.FC = () => {
                   <div className="mt-0.5 space-y-0.5 pl-4">
                     <button
                       type="button"
-                      onClick={() => setTab('themes')}
+                      onClick={() => requestSwitchTab('themes')}
                       className="flex w-full items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
                       style={{
                         background: tab === 'themes' ? 'var(--bg-selected)' : undefined,
@@ -368,7 +398,7 @@ const SettingsModalContent: React.FC = () => {
             <h2 className="text-[15px] font-semibold">{activeTabLabel}</h2>
             <button
               type="button"
-              onClick={closeSettings}
+              onClick={requestCloseSettings}
               aria-label="Close settings"
               className="rounded-lg p-1 hover:bg-[var(--bg-hover)]"
             >
@@ -376,15 +406,19 @@ const SettingsModalContent: React.FC = () => {
             </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-6">
+          <div className="flex-1 overflow-y-auto px-6 pt-6">
+            <div className="pb-6">
             {tab === 'accounts' && (
               <AccountsTab
                 draft={draft}
                 setDraft={setDraft}
                 accounts={accounts}
                 initialSection={settingsInitialSection}
-                initialEditAccountId={settingsEditAccountId}
+                initialEditAccountId={pendingEditAccountId}
                 settingsOpen={settingsOpen}
+                guardEditExit={editGuard.guardExit}
+                onEditSessionChange={editGuard.setSession}
+                onClearInitialEditAccountId={() => setPendingEditAccountId(null)}
                 updateAndSave={updateAndSave}
                 refreshAll={refreshAll}
                 showToast={showToast}
@@ -424,8 +458,7 @@ const SettingsModalContent: React.FC = () => {
                 updateAndSave={updateAndSave}
                 setDefaultSendingAccount={setDefaultSendingAccount}
                 onOpenThemes={() => {
-                  setAppearanceExpanded(true)
-                  setTab('themes')
+                  requestSwitchTab('themes', () => setAppearanceExpanded(true))
                 }}
               />
             )}
@@ -468,6 +501,7 @@ const SettingsModalContent: React.FC = () => {
                 openUpdateDialog={openUpdateDialog}
               />
             )}
+            </div>
           </div>
 
           {/* Modal Footer */}
@@ -518,15 +552,30 @@ const SettingsModalContent: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={closeSettings}
-              className="shrink-0 rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:opacity-90"
-              style={{ background: 'var(--accent-btn)' }}
+              data-editing-account={isEditingAccount ? 'true' : undefined}
+              onClick={requestCloseSettings}
+              className={
+                isEditingAccount
+                  ? 'shrink-0 rounded-lg border px-4 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]'
+                  : 'shrink-0 rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:opacity-90'
+              }
+              style={
+                isEditingAccount
+                  ? {
+                      borderColor: 'var(--border-strong)',
+                      background: 'transparent',
+                      color: 'var(--text-secondary)'
+                    }
+                  : { background: 'var(--accent-btn)' }
+              }
             >
               Done
             </button>
           </div>
         </div>
       </div>
-    </div>
+      </div>
+      <ConfirmModal dialog={editGuard.confirmDialog} onClose={editGuard.closeConfirmDialog} />
+    </>
   )
 }

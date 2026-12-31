@@ -1,10 +1,11 @@
-import React, { useEffect } from 'react'
+import React, { useEffect, useRef } from 'react'
 import { AlertTriangle, X } from 'lucide-react'
 
 export interface ConfirmDialogState {
   title: string
   description: string
   confirmLabel?: string
+  busyLabel?: string
   cancelLabel?: string
   danger?: boolean
   onConfirm: () => void | Promise<void>
@@ -18,8 +19,37 @@ interface ConfirmModalProps {
   onClose: () => void
 }
 
+function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
+  if (!container) return []
+  return Array.from(
+    container.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((el) => el.offsetParent !== null || el === document.activeElement)
+}
+
 export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) => {
-  const [busy, setBusy] = React.useState(false)
+  const [busyAction, setBusyAction] = React.useState<'primary' | 'secondary' | null>(null)
+  const busy = busyAction !== null
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const primaryButtonRef = useRef<HTMLButtonElement>(null)
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    if (!dialog) return
+    previouslyFocusedRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const raf = requestAnimationFrame(() => {
+      primaryButtonRef.current?.focus()
+    })
+    return () => {
+      cancelAnimationFrame(raf)
+      const prev = previouslyFocusedRef.current
+      if (prev && prev.isConnected && document.activeElement === document.body) {
+        prev.focus()
+      }
+      previouslyFocusedRef.current = null
+    }
+  }, [dialog])
 
   useEffect(() => {
     if (!dialog) return
@@ -28,6 +58,23 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
         e.preventDefault()
         e.stopPropagation()
         onClose()
+        return
+      }
+      if (e.key === 'Tab') {
+        const focusables = getFocusableElements(dialogRef.current)
+        if (focusables.length === 0) return
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        const active = document.activeElement as HTMLElement | null
+        if (e.shiftKey) {
+          if (!active || active === first || !dialogRef.current?.contains(active)) {
+            e.preventDefault()
+            last.focus()
+          }
+        } else if (!active || active === last || !dialogRef.current?.contains(active)) {
+          e.preventDefault()
+          first.focus()
+        }
       }
     }
     window.addEventListener('keydown', onKey)
@@ -36,22 +83,26 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
 
   if (!dialog) return null
 
-  const runAction = async (fn: () => void | Promise<void>) => {
-    setBusy(true)
+  const runAction = async (kind: 'primary' | 'secondary', fn: () => void | Promise<void>) => {
+    setBusyAction(kind)
     try {
       await fn()
       onClose()
     } finally {
-      setBusy(false)
+      setBusyAction(null)
     }
   }
 
   return (
     <div
       className="fixed inset-0 z-[70] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]"
-      onClick={() => !busy && onClose()}
+      onClick={(e) => {
+        e.stopPropagation()
+        if (!busy) onClose()
+      }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="confirm-modal-title"
@@ -106,25 +157,26 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
             <button
               type="button"
               disabled={busy}
-              onClick={() => void runAction(dialog.onSecondaryConfirm!)}
+              onClick={() => void runAction('secondary', dialog.onSecondaryConfirm!)}
               className="rounded-lg border px-3.5 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
               style={{
                 borderColor: dialog.secondaryDanger ? 'color-mix(in srgb, var(--danger) 45%, transparent)' : 'var(--border-strong)',
                 color: dialog.secondaryDanger ? 'var(--danger)' : 'var(--text-primary)'
               }}
             >
-              {busy ? 'Working…' : dialog.secondaryConfirmLabel}
+              {busyAction === 'secondary' ? 'Working…' : dialog.secondaryConfirmLabel}
             </button>
           )}
           <button
+            ref={primaryButtonRef}
             type="button"
             autoFocus
             disabled={busy}
-            onClick={() => void runAction(dialog.onConfirm)}
+            onClick={() => void runAction('primary', dialog.onConfirm)}
             className="rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
             style={{ background: dialog.danger ? 'var(--danger)' : 'var(--accent-btn)' }}
           >
-            {busy ? 'Working…' : dialog.confirmLabel || 'Confirm'}
+            {busyAction === 'primary' ? dialog.busyLabel || 'Working…' : dialog.confirmLabel || 'Confirm'}
           </button>
         </div>
       </div>

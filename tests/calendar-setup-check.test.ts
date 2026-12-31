@@ -543,7 +543,8 @@ describe('UI: 3-check result list, Edit link on calendar failure, local calendar
       calInput.dispatchEvent(new Event('blur', { bubbles: true }))
     })
     expect(calInput.scrollLeft).toBe(920)
-    expect(form.querySelector('[data-testid="local-calendar-note"]')).toBeNull()
+    // Helper note stays mounted while typing so Save / Connect buttons never shift
+    expect(form.querySelector('[data-testid="local-calendar-note"]')).not.toBeNull()
 
     // First save fails -> shows check list error on the form right away
     await act(async () => form.requestSubmit())

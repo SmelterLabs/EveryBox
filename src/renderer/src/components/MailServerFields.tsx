@@ -551,15 +551,13 @@ export const MailServerAdvancedFields: React.FC<MailServerAdvancedFieldsProps> =
           />
         </div>
 
-        {!values.caldavUrl.trim() && !values.icsFeedUrl.trim() && (
-          <p
-            data-testid="local-calendar-note"
-            className="text-[11.5px]"
-            style={{ color: 'var(--text-muted)' }}
-          >
-            Without a calendar address, events for this account are kept on this computer.
-          </p>
-        )}
+        <p
+          data-testid="local-calendar-note"
+          className="text-[11.5px]"
+          style={{ color: 'var(--text-muted)' }}
+        >
+          Without a calendar address, events for this account are kept on this computer.
+        </p>
       </div>
     </div>
   )

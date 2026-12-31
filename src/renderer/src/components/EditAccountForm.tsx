@@ -1,6 +1,7 @@
-import React, { useEffect, useId, useState } from 'react'
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { ArrowLeft, Check, Loader2, Mail } from 'lucide-react'
 import { CancelSignIn } from './CancelSignIn'
+import type { ConfirmDialogState } from './ConfirmModal'
 import { GoogleReviewNote } from './GoogleReviewNote'
 import {
   ACCOUNT_ALERT_STYLE,
@@ -19,11 +20,84 @@ import type {
   OutlookFocusedMode
 } from '../../../shared/types'
 
+export interface AccountEditSession {
+  accountId: string
+  email: string
+  isDirty: () => boolean
+  isSaving: () => boolean
+  save: () => Promise<boolean>
+  focusForm: () => void
+}
+
+export interface AccountEditGuard {
+  isEditing: boolean
+  confirmDialog: ConfirmDialogState | null
+  setSession: (session: AccountEditSession | null) => void
+  guardExit: (proceed: () => void) => void
+  closeConfirmDialog: () => void
+}
+
+export function useAccountEditGuard(): AccountEditGuard {
+  const sessionRef = useRef<AccountEditSession | null>(null)
+  const [isEditing, setIsEditing] = useState(false)
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null)
+
+  const setSession = useCallback((session: AccountEditSession | null) => {
+    sessionRef.current = session
+    setIsEditing(session !== null)
+  }, [])
+
+  const closeConfirmDialog = useCallback(() => {
+    setConfirmDialog(null)
+    sessionRef.current?.focusForm()
+  }, [])
+
+  const guardExit = useCallback((proceed: () => void) => {
+    const session = sessionRef.current
+    if (!session || !session.isDirty()) {
+      proceed()
+      return
+    }
+    if (session.isSaving()) return
+
+    setConfirmDialog({
+      title: `Save your changes to ${session.email}?`,
+      description: 'You made changes that have not been saved yet.',
+      confirmLabel: 'Save',
+      busyLabel: 'Checking & saving…',
+      secondaryConfirmLabel: "Don't save",
+      secondaryDanger: true,
+      cancelLabel: 'Keep editing',
+      onConfirm: async () => {
+        const ok = await session.save()
+        if (ok) {
+          proceed()
+        } else {
+          session.focusForm()
+        }
+      },
+      onSecondaryConfirm: () => {
+        proceed()
+      }
+    })
+  }, [])
+
+  return {
+    isEditing,
+    confirmDialog,
+    setSession,
+    guardExit,
+    closeConfirmDialog
+  }
+}
+
 export interface EditAccountFormProps {
   account: Account
   settings: AppSettings | null
   onBeforeOAuth?: () => Promise<boolean>
   onClose: () => void
+  onRequestClose?: () => void
+  onSessionChange?: (session: AccountEditSession | null) => void
   onSaved?: (info: { accountId: string; email: string; checks?: AccountCheckResult[] }) => void
   refreshAll: () => Promise<void>
   showToast: (message: string, undo?: () => Promise<void>, durationMs?: number) => void
@@ -66,16 +140,51 @@ function buildInitialValues(account: Account): MailServerValues {
   }
 }
 
+export function hasEditAccountChanges(
+  account: Account,
+  values: MailServerValues,
+  password: string,
+  outlookFocusedMode: OutlookFocusedMode
+): boolean {
+  if (values.name.trim() !== (account.name || '').trim()) return true
+  if (account.provider === 'outlook-local') {
+    return outlookFocusedMode !== (account.outlookFocusedMode || 'all')
+  }
+  if (account.provider !== 'imap') return false
+
+  if (password.length > 0) return true
+  if (values.imapHost.trim() !== (account.imapHost || '').trim()) return true
+  if ((values.imapPort || 993) !== (account.imapPort || 993)) return true
+  if (values.imapSecure !== (account.imapSecure !== false)) return true
+  if (values.smtpHost.trim() !== (account.smtpHost || '').trim()) return true
+  if ((values.smtpPort || 465) !== (account.smtpPort || 465)) return true
+  if (values.smtpSecure !== (account.smtpSecure !== false)) return true
+  if (values.smtpSeparateAuth !== Boolean(account.smtpSeparateAuth)) return true
+  if (values.smtpSeparateAuth) {
+    if (values.smtpUsername.trim() !== (account.smtpUsername || '').trim()) return true
+    if (values.smtpPassword.length > 0) return true
+  }
+  if (values.caldavUrl.trim() !== (account.caldavUrl || '').trim()) return true
+  if (values.caldavUsername.trim() !== (account.caldavUsername || '').trim()) return true
+  if (values.caldavPassword.length > 0) return true
+  if (values.icsFeedUrl.trim() !== (account.icsFeedUrl || '').trim()) return true
+  return false
+}
+
 export const EditAccountForm: React.FC<EditAccountFormProps> = ({
   account,
   settings,
   onBeforeOAuth,
   onClose,
+  onRequestClose,
+  onSessionChange,
   onSaved,
   refreshAll,
   showToast
 }) => {
   const idPrefix = useId()
+  const formRef = useRef<HTMLFormElement>(null)
+  const footerRef = useRef<HTMLDivElement>(null)
   const [values, setValues] = useState<MailServerValues>(() => buildInitialValues(account))
   const [password, setPassword] = useState('')
   const [outlookFocusedMode, setOutlookFocusedMode] = useState<OutlookFocusedMode>(
@@ -103,8 +212,42 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
   )
   const hasBuiltInGoogleClient = Boolean(settings?.hasBuiltInGoogleClient)
 
-  const submitEdit = async (allowOutgoingOrCalendarFailure = false) => {
-    if (saving) return
+  const submitEdit = async (
+    allowOutgoingOrCalendarFailure = false,
+    opts?: { closeOnSuccess?: boolean }
+  ): Promise<boolean> => {
+    if (saving) return false
+
+    const trimmedName = values.name.trim()
+    if (!trimmedName) {
+      setErrorResult({
+        ok: false,
+        failedPart: 'other',
+        error: 'Enter a display name for this account.'
+      })
+      return false
+    }
+    if (account.provider === 'imap') {
+      if (!values.imapHost.trim()) {
+        setErrorResult({
+          ok: false,
+          failedPart: 'incoming',
+          canSaveAnyway: false,
+          error: 'Incoming server (IMAP): Enter the incoming server name.'
+        })
+        return false
+      }
+      if (!values.smtpHost.trim()) {
+        setErrorResult({
+          ok: false,
+          failedPart: 'outgoing',
+          canSaveAnyway: false,
+          error: 'Outgoing server (SMTP): Enter the outgoing server name.'
+        })
+        return false
+      }
+    }
+
     setSaving(true)
     if (!allowOutgoingOrCalendarFailure) setErrorResult(null)
     try {
@@ -112,7 +255,7 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
         account.provider === 'imap'
           ? {
               accountId: account.id,
-              name: values.name.trim() || account.name,
+              name: trimmedName,
               password: password || undefined,
               imapHost: values.imapHost.trim(),
               imapPort: values.imapPort || 993,
@@ -132,12 +275,12 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
           : account.provider === 'outlook-local'
             ? {
                 accountId: account.id,
-                name: values.name.trim() || account.name,
+                name: trimmedName,
                 outlookFocusedMode
               }
             : {
                 accountId: account.id,
-                name: values.name.trim() || account.name
+                name: trimmedName
               }
 
       const res = await window.glassmail.editAccount(payload)
@@ -155,9 +298,13 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
               : `Saved settings for ${account.email}`
         )
         onSaved?.({ accountId: account.id, email: account.email, checks: res.checks })
-        onClose()
+        if (opts?.closeOnSuccess !== false) {
+          onClose()
+        }
+        return true
       } else {
         setErrorResult(res)
+        return false
       }
     } catch (err) {
       setErrorResult({
@@ -165,10 +312,62 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
         failedPart: 'other',
         error: err instanceof Error ? err.message : 'Could not save account settings.'
       })
+      return false
     } finally {
       setSaving(false)
     }
   }
+
+  const latestRef = useRef({
+    account,
+    values,
+    password,
+    outlookFocusedMode,
+    saving,
+    submitEdit
+  })
+  latestRef.current = {
+    account,
+    values,
+    password,
+    outlookFocusedMode,
+    saving,
+    submitEdit
+  }
+
+  const focusForm = useCallback(() => {
+    requestAnimationFrame(() => {
+      formRef.current?.scrollIntoView({ block: 'nearest' })
+      footerRef.current?.scrollIntoView({ block: 'nearest' })
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!onSessionChange) return
+    onSessionChange({
+      accountId: account.id,
+      email: account.email,
+      isDirty: () => {
+        const cur = latestRef.current
+        return hasEditAccountChanges(cur.account, cur.values, cur.password, cur.outlookFocusedMode)
+      },
+      isSaving: () => latestRef.current.saving,
+      save: () => latestRef.current.submitEdit(false, { closeOnSuccess: false }),
+      focusForm
+    })
+    return () => {
+      onSessionChange(null)
+    }
+  }, [account.id, account.email, onSessionChange, focusForm])
+
+  useEffect(() => {
+    if (!errorResult) return
+    requestAnimationFrame(() => {
+      footerRef.current?.scrollIntoView({ block: 'nearest' })
+    })
+  }, [errorResult])
+
+  const handleRequestClose = onRequestClose ?? onClose
 
   const handleSignInAgain = async () => {
     if (reconnecting) return
@@ -211,12 +410,14 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
 
   return (
     <form
+      ref={formRef}
+      noValidate
       data-testid="edit-account-form"
       onSubmit={(e) => {
         e.preventDefault()
         void submitEdit(false)
       }}
-      className="space-y-4 rounded-xl border p-5 text-left"
+      className="space-y-4 rounded-xl border px-5 pt-5 text-left"
       style={{ background: 'var(--bg-elevated)', borderColor: 'var(--accent)' }}
     >
       <div className="flex items-center justify-between gap-2">
@@ -230,8 +431,9 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
         </div>
         <button
           type="button"
-          onClick={onClose}
-          className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+          disabled={saving}
+          onClick={handleRequestClose}
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
           style={{ color: 'var(--text-secondary)' }}
         >
           <ArrowLeft size={13} />
@@ -386,55 +588,71 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
         </div>
       )}
 
-      {(errorResult?.error || (errorResult?.checks && errorResult.checks.length > 0)) && (
-        <div role="alert" className="space-y-2 rounded-lg border px-3 py-2.5 text-[12px]" style={ACCOUNT_ALERT_STYLE}>
-          {errorResult.checks && errorResult.checks.length > 0 ? (
-            <AccountCheckList checks={errorResult.checks} />
-          ) : (
-            <p className="font-medium">{errorResult.error}</p>
-          )}
-          {errorResult.canSaveAnyway && errorResult.saveAnywayWarning && (
-            <p className="text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
-              {errorResult.saveAnywayWarning}
-            </p>
-          )}
-        </div>
-      )}
+      {/* Pinned action bar: keeps failed checks, Cancel, Save anyway, and Save changes visible together */}
+      <div
+        ref={footerRef}
+        data-testid="edit-account-footer"
+        className="sticky bottom-0 z-10 -mx-5 space-y-2.5 rounded-b-xl border-t px-5 py-3"
+        style={{
+          background: 'var(--bg-elevated)',
+          borderColor: 'var(--border-subtle)',
+          boxShadow: '0 -8px 20px -12px rgba(0, 0, 0, 0.28)'
+        }}
+      >
+        {(errorResult?.error || (errorResult?.checks && errorResult.checks.length > 0)) && (
+          <div
+            role="alert"
+            className="max-h-[min(280px,42vh)] space-y-2 overflow-y-auto rounded-lg border px-3 py-2.5 text-[12px]"
+            style={ACCOUNT_ALERT_STYLE}
+          >
+            {errorResult.checks && errorResult.checks.length > 0 ? (
+              <AccountCheckList checks={errorResult.checks} />
+            ) : (
+              <p className="font-medium">{errorResult.error}</p>
+            )}
+            {errorResult.canSaveAnyway && errorResult.saveAnywayWarning && (
+              <p className="text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                {errorResult.saveAnywayWarning}
+              </p>
+            )}
+          </div>
+        )}
 
-      <div className="flex flex-wrap items-center justify-end gap-2 border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
-        <button
-          type="button"
-          disabled={saving}
-          onClick={onClose}
-          className="rounded-lg border px-3.5 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-          style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
-        >
-          Cancel
-        </button>
-        {errorResult?.canSaveAnyway && (
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <button
             type="button"
             disabled={saving}
-            onClick={() => void submitEdit(true)}
-            className="rounded-lg border px-3.5 py-1.5 text-[12.5px] font-semibold transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-            style={{
-              borderColor: 'var(--warning)',
-              background: 'var(--warning-soft)',
-              color: 'var(--warning)'
-            }}
+            onClick={handleRequestClose}
+            className="rounded-lg border px-3.5 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
           >
-            Save anyway
+            Cancel
           </button>
-        )}
-        <button
-          type="submit"
-          disabled={saving}
-          className="inline-flex items-center gap-2 rounded-xl px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-60"
-          style={{ background: 'var(--accent-btn)' }}
-        >
-          {saving && <Loader2 size={13} className="animate-spin" />}
-          {saving ? 'Checking & saving…' : 'Save changes'}
-        </button>
+          {errorResult?.canSaveAnyway && (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void submitEdit(true)}
+              className="rounded-lg border px-3.5 py-1.5 text-[12.5px] font-semibold transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              style={{
+                borderColor: 'var(--warning)',
+                background: 'var(--warning-soft)',
+                color: 'var(--warning)'
+              }}
+            >
+              Save anyway
+            </button>
+          )}
+          <button
+            type="submit"
+            disabled={saving}
+            className="inline-flex items-center gap-2 rounded-xl px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-60"
+            style={{ background: 'var(--accent-btn)' }}
+          >
+            {saving && <Loader2 size={13} className="animate-spin" />}
+            {saving ? 'Checking & saving…' : 'Save changes'}
+          </button>
+        </div>
       </div>
     </form>
   )
