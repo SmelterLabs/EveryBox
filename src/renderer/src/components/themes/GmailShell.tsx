@@ -1605,6 +1605,7 @@ export const GmailShell: React.FC<{
                           threadMessages={selectedThread.messages}
                           accent={g.blue}
                           buttonBg={g.blue}
+                          buttonText={isDark ? '#062E6F' : '#ffffff'}
                           background={isDark ? '#282A2C' : '#F8FAFD'}
                           border={g.border}
                           muted={g.textMuted}

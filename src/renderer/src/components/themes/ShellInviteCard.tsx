@@ -12,6 +12,7 @@ interface ShellInviteCardProps {
   /** The look's own colors and corners */
   accent: string
   buttonBg: string
+  buttonText: string
   background: string
   border: string
   muted: string
@@ -34,7 +35,7 @@ export const ShellInviteCard: React.FC<ShellInviteCardProps> = (p) => {
     setBusy(false)
   }
   const plain: React.CSSProperties = { border: `1px solid ${p.border}` }
-  const main: React.CSSProperties = { border: '1px solid transparent', background: p.buttonBg, color: '#ffffff' }
+  const main: React.CSSProperties = { border: '1px solid transparent', background: p.buttonBg, color: p.buttonText }
   const buttonClass = `inline-flex items-center gap-1 px-3 py-1 text-[12px] font-semibold transition hover:opacity-90 disabled:opacity-50 ${p.rounded}`
 
   return (

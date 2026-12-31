@@ -2338,6 +2338,7 @@ export const OutlookClassicShell: React.FC<{
                                 threadMessages={selectedThread.messages}
                                 accent={c.blue}
                                 buttonBg={c.bluePrimary}
+                                buttonText="#ffffff"
                                 background={c.readerHeaderBg}
                                 border={c.border}
                                 muted={c.textMuted}
