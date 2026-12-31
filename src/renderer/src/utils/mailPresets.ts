@@ -14,7 +14,7 @@ export interface MailProviderPreset {
 export const MAIL_PROVIDER_PRESETS: MailProviderPreset[] = [
   {
     id: 'gmail-imap',
-    label: 'Gmail (IMAP)',
+    label: 'Gmail',
     domains: ['gmail.com', 'googlemail.com'],
     imapHost: 'imap.gmail.com',
     imapPort: 993,
@@ -32,7 +32,7 @@ export const MAIL_PROVIDER_PRESETS: MailProviderPreset[] = [
     smtpHost: 'smtp.mail.me.com',
     smtpPort: 587,
     caldavUrl: 'https://caldav.icloud.com',
-    hint: 'Use an App-Specific Password from account.apple.com → Sign-In and Security.'
+    hint: 'Your normal Apple password does not work here. Create an App-Specific Password at account.apple.com → Sign-In and Security.'
   },
   {
     id: 'yahoo',
@@ -42,7 +42,7 @@ export const MAIL_PROVIDER_PRESETS: MailProviderPreset[] = [
     imapPort: 993,
     smtpHost: 'smtp.mail.yahoo.com',
     smtpPort: 465,
-    hint: 'Generate an App Password in Yahoo Account Security → Other App Passwords.'
+    hint: 'Create an App Password in Yahoo Account Security → Other App Passwords.'
   },
   {
     id: 'fastmail',
@@ -63,7 +63,7 @@ export const MAIL_PROVIDER_PRESETS: MailProviderPreset[] = [
     imapPort: 993,
     smtpHost: 'smtp.zoho.com',
     smtpPort: 465,
-    hint: 'Enable IMAP in Zoho Mail settings; use an App Password if 2FA is enabled.'
+    hint: 'Turn on mail-app access (IMAP) in Zoho Mail settings, and use an App Password if two-step sign-in is turned on.'
   },
   {
     id: 'aol',
@@ -73,7 +73,7 @@ export const MAIL_PROVIDER_PRESETS: MailProviderPreset[] = [
     imapPort: 993,
     smtpHost: 'smtp.aol.com',
     smtpPort: 465,
-    hint: 'Generate an App Password in AOL Account Security.'
+    hint: 'Create an App Password in AOL Account Security.'
   },
   {
     id: 'proton',
@@ -83,35 +83,7 @@ export const MAIL_PROVIDER_PRESETS: MailProviderPreset[] = [
     imapPort: 1143,
     smtpHost: '127.0.0.1',
     smtpPort: 1025,
-    hint: 'Requires Proton Mail Bridge running locally — use the Bridge password shown in the Bridge app.'
-  },
-  {
-    id: 'godaddy',
-    label: 'GoDaddy',
-    domains: [],
-    imapHost: 'imap.secureserver.net',
-    imapPort: 993,
-    smtpHost: 'smtpout.secureserver.net',
-    smtpPort: 465,
-    hint: 'For GoDaddy Workspace Email accounts (use Sign in with Microsoft if hosted on Microsoft 365).'
-  },
-  {
-    id: 'netsol',
-    label: 'Network Solutions',
-    domains: [],
-    imapHost: 'imap.netsolmail.com',
-    imapPort: 993,
-    smtpHost: 'smtp.netsolmail.com',
-    smtpPort: 465
-  },
-  {
-    id: 'custom',
-    label: 'Custom IMAP',
-    domains: [],
-    imapHost: '',
-    imapPort: 993,
-    smtpHost: '',
-    smtpPort: 465
+    hint: 'Requires the Proton Mail Bridge app running on this computer — use the password shown in Bridge.'
   }
 ]
 
@@ -123,12 +95,6 @@ export type EmailRouteHint =
   | { kind: 'microsoft'; domain: string }
   | { kind: 'preset'; domain: string; preset: MailProviderPreset }
   | { kind: 'lookup'; domain: string }
-
-export function detectPresetByEmail(email: string): MailProviderPreset | undefined {
-  const domain = email.trim().toLowerCase().split('@')[1]
-  if (!domain) return undefined
-  return MAIL_PROVIDER_PRESETS.find((p) => p.domains.includes(domain))
-}
 
 export function getGmailImapPreset(): MailProviderPreset {
   return MAIL_PROVIDER_PRESETS.find((p) => p.id === 'gmail-imap')!

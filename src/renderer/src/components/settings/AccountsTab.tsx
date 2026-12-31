@@ -26,6 +26,14 @@ interface AccountsTabProps {
   showToast: ShowToastFn
 }
 
+function formatProviderLabel(provider: Account['provider']): string {
+  if (provider === 'gmail') return 'Google'
+  if (provider === 'microsoft') return 'Microsoft'
+  if (provider === 'outlook-local') return 'Classic Outlook'
+  if (provider === 'imap') return 'Mail server (IMAP)'
+  return provider
+}
+
 function renderSignatureInputToHtml(raw: string): string {
   const trimmed = raw.trim()
   if (!trimmed) return ''
@@ -277,10 +285,10 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
         >
           <div className="min-w-0">
             <h4 className="text-[13px] font-semibold">
-              Import past sent-to contacts from {pendingContactPrompt.email}?
+              Add people you have emailed before from {pendingContactPrompt.email}?
             </h4>
             <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-              Scan your Sent history and contacts so recipient autocomplete resolves people you&apos;ve emailed before.
+              Look through your Sent mail and contacts so EveryBox can suggest addresses as you type.
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
@@ -317,12 +325,12 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
                 onClick={async () => {
                   await window.glassmail.clearDemoAccounts()
                   await refreshAll()
-                  showToast('Cleared sample demo accounts')
+                  showToast('Cleared sample mail')
                 }}
                 className="text-[11.5px] font-medium hover:underline"
                 style={{ color: 'var(--accent-text)' }}
               >
-                Clear Demo Accounts
+                Clear sample mail
               </button>
             )}
           </div>
@@ -339,8 +347,8 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
                     <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-semibold">
                       <span>{a.name}</span>
                       <span className="text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
-                        ({a.provider.toUpperCase()}
-                        {a.isDemo ? ' · Demo' : ''})
+                        ({formatProviderLabel(a.provider)}
+                        {a.isDemo ? ' · Sample' : ''})
                       </span>
                       {!a.isEnabled && (
                         <span

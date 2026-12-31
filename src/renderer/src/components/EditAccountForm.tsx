@@ -33,7 +33,7 @@ const OUTLOOK_FOCUSED_OPTIONS: { id: OutlookFocusedMode; label: string; desc: st
   {
     id: 'focused-only',
     label: 'Focused only (hide "Other")',
-    desc: 'Only show Focused emails in EveryBox — keeps "Other" safely in Exchange'
+    desc: 'Only show Focused emails in EveryBox — keeps "Other" mail safely in Outlook'
   },
   {
     id: 'other-to-updates',

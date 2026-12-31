@@ -498,7 +498,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
     try {
       const derivedName =
         draft.name.trim() ||
-        (activePreset && activePreset.id !== 'custom' && activePreset.id !== 'gmail-imap'
+        (activePreset && activePreset.id !== 'gmail-imap'
           ? activePreset.label
           : trimmedEmail.split('@')[0] || 'Mail')
 
@@ -586,7 +586,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           </h3>
           <p className="mt-0.5 text-[12px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
             {hasProblem
-              ? 'Your account is connected and mail is arriving. You can fix the remaining setting right now.'
+              ? 'Your account is connected and mail is arriving. You can fix what did not connect right now.'
               : 'Your account is ready and EveryBox is fetching your mail.'}
           </p>
         </div>
