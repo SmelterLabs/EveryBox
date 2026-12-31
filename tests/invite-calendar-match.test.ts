@@ -11,7 +11,7 @@ vi.mock('../src/main/calendar/google-calendar', async (original) => ({
   respondGoogleCalendarEvent: google.respond
 }))
 vi.mock('../src/main/mail/gmail-oauth', () => ({ getAuthorizedGoogleClient: () => ({}) }))
-vi.mock('../src/main/security/secrets', () => ({ getGoogleOAuthClientSecret: () => 'client-secret' }))
+vi.mock('../src/main/security/secrets', () => ({ GOOGLE_OAUTH_SECRET_KEY: 'google_oauth_client_secret' }))
 
 const { GlassmailDB } = await import('../src/main/db/database')
 const { CalendarManager } = await import('../src/main/calendar/calendar-manager')

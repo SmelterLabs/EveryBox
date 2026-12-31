@@ -8,6 +8,7 @@ import {
   createOAuth2ApiClient,
   getGoogleCodeChallengeMethodS256
 } from './google-apis'
+import { resolveGoogleClient, type GoogleOAuthSettings } from '../oauth/googleClient'
 import type { SecretStore } from '../security/secrets'
 
 function escapeOAuthHtml(val: string): string {
@@ -34,6 +35,8 @@ export interface GoogleTokens {
   expiry_date?: number | null
   scope?: string
   token_type?: string | null
+  /** The OAuth client this sign-in was made with */
+  client_id?: string
 }
 
 interface CachedGoogleClientEntry {
@@ -111,8 +114,7 @@ function attachRefreshMutex(oauth2: OAuth2Client, entry: CachedGoogleClientEntry
 
 export function getAuthorizedGoogleClient(
   accountId: string,
-  clientId: string,
-  clientSecret: string,
+  settings: GoogleOAuthSettings,
   secrets: SecretStore
 ): OAuth2Client | null {
   const secretKey = `google_tokens:${accountId}`
@@ -123,6 +125,9 @@ export function getAuthorizedGoogleClient(
   }
   try {
     const tokens = JSON.parse(raw) as GoogleTokens
+    const client = resolveGoogleClient(settings, secrets, tokens.client_id)
+    if (!client) return null
+    const { clientId, clientSecret } = client
     const existing = authorizedGoogleClients.get(accountId)
     if (
       existing &&
@@ -290,7 +295,7 @@ export async function runGoogleOAuthLoopback(
             clearTimeout(timeout)
             server.close()
             server.closeAllConnections?.()
-            resolve({ email, name, tokens })
+            resolve({ email, name, tokens: { ...tokens, client_id: clientId } })
           }
         } catch (err) {
           res.writeHead(500, { 'Content-Type': 'text/plain' })

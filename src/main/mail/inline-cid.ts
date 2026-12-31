@@ -4,7 +4,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import type { Account, Attachment, Message, ThreadDetail } from '../../shared/types'
 import type { GlassmailDB } from '../db/database'
-import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
+import type { SecretStore } from '../security/secrets'
 import { MAX_INLINED_HTML_CHARS, normalizeContentId, replaceCidImagesInHtml } from './cid-html'
 import { getAuthorizedGoogleClient } from './gmail-oauth'
 import { fetchGmailAttachment } from './gmail-sync'
@@ -241,8 +241,7 @@ export function resolveInlineCidImagesForThread(
       const settings = db.getSettings()
       gmailAuthPromise = getAuthorizedGoogleClient(
         account.id,
-        settings.googleOAuthClientId || '',
-        getGoogleOAuthClientSecret(settings, secrets),
+        settings,
         secrets
       )
     }

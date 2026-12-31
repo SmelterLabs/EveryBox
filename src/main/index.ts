@@ -10,7 +10,7 @@ import { cleanDateFormat, cleanFirstDay, cleanWorkingHours, configureRegion } fr
 import { messagesFileNeedsUpdate } from './db/messages-layout'
 import { runMessagesUpdateInWorker } from './db/messages-layout-runner'
 import { seedDemoDataIfEmpty } from './db/seed'
-import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from './security/secrets'
+import { GOOGLE_OAUTH_SECRET_KEY, SecretStore } from './security/secrets'
 import { isAppRendererFile, isAppRendererUrl } from './security/navigation'
 import {
   FileIconLruCache,
@@ -66,6 +66,7 @@ import {
   selectFirstRunningLocalAI,
   setOllamaCloudRefusedHandler
 } from './ai/provider'
+import { builtInGoogleClient, resolveGoogleClient } from './oauth/googleClient'
 import { parseGoogleOAuthClientJson } from './oauth/googleJson'
 import { DECISION_SECRET_KEYS, readDecisionApiKeys, testDecisionProvider } from './ai/decisions'
 import { TriageWorker } from './ai/triage-worker'
@@ -707,7 +708,8 @@ function registerIpc(): void {
     const { googleOAuthClientSecret: _scrubbed, ...safeSettings } = s
     return {
       ...safeSettings,
-      hasGoogleOAuthClientSecret: secrets.has(GOOGLE_OAUTH_SECRET_KEY)
+      hasGoogleOAuthClientSecret: secrets.has(GOOGLE_OAUTH_SECRET_KEY),
+      hasBuiltInGoogleClient: Boolean(builtInGoogleClient())
     }
   })
   ipcMain.handle('settings:save', async (event, settings: AppSettings) => {
@@ -762,7 +764,7 @@ function registerIpc(): void {
       const saved = secrets.trySet(GOOGLE_OAUTH_SECRET_KEY, incomingSecret)
       if (!saved.ok) return saved
     }
-    const { googleOAuthClientSecret: _scrubbed, hasGoogleOAuthClientSecret: _flag, ...persistable } = settings
+    const { googleOAuthClientSecret: _scrubbed, hasGoogleOAuthClientSecret: _flag, hasBuiltInGoogleClient: _builtIn, ...persistable } = settings
     // Never allow agent CLI providers as unattended background failover targets.
     if (persistable.ai?.backgroundProvider && isAgentCliProvider(persistable.ai.backgroundProvider)) {
       persistable.ai = { ...persistable.ai, backgroundProvider: undefined }
@@ -934,19 +936,15 @@ function registerIpc(): void {
   })
 
   ipcMain.handle('accounts:connect-gmail', async (event) => {
-    const settings = db.getSettings()
-    const clientSecret = getGoogleOAuthClientSecret(settings, secrets)
-    if (!settings.googleOAuthClientId || !clientSecret) {
+    const client = resolveGoogleClient(db.getSettings(), secrets)
+    if (!client) {
       return {
         ok: false,
         error: 'Please enter your free Google Cloud Desktop OAuth Client ID and Secret in Settings › Accounts first.'
       }
     }
     try {
-      const { email, name, tokens } = await runGoogleOAuthLoopback(
-        settings.googleOAuthClientId,
-        clientSecret
-      )
+      const { email, name, tokens } = await runGoogleOAuthLoopback(client.clientId, client.clientSecret)
       // Remove demo accounts when user connects first real account
       db.clearDemoAccounts()
       const existing = db.listAccounts().find((a) => a.email.toLowerCase() === email.toLowerCase())
@@ -1641,8 +1639,7 @@ function registerIpc(): void {
           const settings = db.getSettings()
           const auth = getAuthorizedGoogleClient(
             acc.id,
-            settings.googleOAuthClientId || '',
-            getGoogleOAuthClientSecret(settings, secrets),
+            settings,
             secrets
           )
           if (auth) {
@@ -1951,8 +1948,7 @@ function registerIpc(): void {
         const settings = db.getSettings()
         const auth = getAuthorizedGoogleClient(
           account.id,
-          settings.googleOAuthClientId || '',
-          getGoogleOAuthClientSecret(settings, secrets),
+          settings,
           secrets
         )
         if (!auth) return { ok: false, error: 'Gmail authorization missing.' }

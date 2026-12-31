@@ -34,7 +34,7 @@ vi.mock('../src/main/mail/google-apis', () => ({
 }))
 
 vi.mock('../src/main/mail/gmail-oauth', () => ({
-  getAuthorizedGoogleClient: vi.fn((accountId: string, _cid: string, _secret: string, secrets: SecretStore) => {
+  getAuthorizedGoogleClient: vi.fn((accountId: string, _settings: unknown, secrets: SecretStore) => {
     return secrets.get(`gmail_tokens:${accountId}`) ? ({ accountId } as unknown) : null
   })
 }))

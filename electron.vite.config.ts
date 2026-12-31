@@ -6,6 +6,11 @@ import tailwindcss from '@tailwindcss/vite'
 export default defineConfig({
   main: {
     plugins: [externalizeDepsPlugin()],
+    // EveryBox's Google registration; the release workflow sets both, other builds have none
+    define: {
+      __EVERYBOX_GOOGLE_CLIENT_ID__: JSON.stringify(process.env.EVERYBOX_GOOGLE_CLIENT_ID || ''),
+      __EVERYBOX_GOOGLE_CLIENT_SECRET__: JSON.stringify(process.env.EVERYBOX_GOOGLE_CLIENT_SECRET || '')
+    },
     build: {
       rollupOptions: {
         input: {

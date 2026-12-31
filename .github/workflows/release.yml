@@ -27,6 +27,9 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run package -- --publish never
+        env:
+          EVERYBOX_GOOGLE_CLIENT_ID: ${{ secrets.EVERYBOX_GOOGLE_CLIENT_ID }}
+          EVERYBOX_GOOGLE_CLIENT_SECRET: ${{ secrets.EVERYBOX_GOOGLE_CLIENT_SECRET }}
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
@@ -68,6 +71,9 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run package:linux -- --publish never
+        env:
+          EVERYBOX_GOOGLE_CLIENT_ID: ${{ secrets.EVERYBOX_GOOGLE_CLIENT_ID }}
+          EVERYBOX_GOOGLE_CLIENT_SECRET: ${{ secrets.EVERYBOX_GOOGLE_CLIENT_SECRET }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-package

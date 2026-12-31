@@ -17,6 +17,7 @@ import {
   getAuthorizedGoogleClient,
   type GoogleTokens
 } from '../src/main/mail/gmail-oauth'
+import { resolveGoogleClient } from '../src/main/oauth/googleClient'
 import type { SecretStore } from '../src/main/security/secrets'
 import type { Account, SendEmailPayload } from '../src/shared/types'
 
@@ -376,6 +377,8 @@ describe('Gmail Drafts API upsert', () => {
   })
 })
 
+const OWN_CLIENT = { googleOAuthClientId: 'cid', googleOAuthClientSecret: 'csec' }
+
 describe('Gmail OAuth client caching and refresh mutex', () => {
   function makeMemorySecrets(initial: Record<string, string> = {}): SecretStore {
     const store = new Map(Object.entries(initial))
@@ -400,14 +403,14 @@ describe('Gmail OAuth client caching and refresh mutex', () => {
       'google_tokens:acc-1': JSON.stringify(initialTokens)
     })
 
-    const clientA = getAuthorizedGoogleClient('acc-1', 'cid', 'csec', secrets)
-    const clientB = getAuthorizedGoogleClient('acc-1', 'cid', 'csec', secrets)
+    const clientA = getAuthorizedGoogleClient('acc-1', OWN_CLIENT, secrets)
+    const clientB = getAuthorizedGoogleClient('acc-1', OWN_CLIENT, secrets)
     expect(clientA).not.toBeNull()
     expect(clientA).toBe(clientB)
 
     // Stub underlying refreshAccessToken on a fresh client to verify mutex deduplication
     clearAuthorizedGoogleClientCache()
-    const client = getAuthorizedGoogleClient('acc-1', 'cid', 'csec', secrets)!
+    const client = getAuthorizedGoogleClient('acc-1', OWN_CLIENT, secrets)!
     let refreshCalls = 0
     // Spy on the underlying token refresh by replacing refreshTokenNoCache / emitting tokens
     const fakeEmitter = client as unknown as EventEmitter & {
@@ -430,7 +433,7 @@ describe('Gmail OAuth client caching and refresh mutex', () => {
 
     try {
       clearAuthorizedGoogleClientCache()
-      const shared = getAuthorizedGoogleClient('acc-1', 'cid', 'csec', secrets)!
+      const shared = getAuthorizedGoogleClient('acc-1', OWN_CLIENT, secrets)!
       const [r1, r2, r3] = await Promise.all([
         shared.refreshAccessToken(),
         shared.refreshAccessToken(),
@@ -451,13 +454,28 @@ describe('Gmail OAuth client caching and refresh mutex', () => {
     }
   })
 
+  it('keeps each sign-in on the Google client that made it', () => {
+    const builtIn = { clientId: 'everybox', clientSecret: 'everybox-secret' }
+    const own = { clientId: 'cid', clientSecret: 'csec' }
+    const none = makeMemorySecrets()
+    // Nothing set up by the person: the built-in client, or nothing in a build without one
+    expect(resolveGoogleClient({}, none, undefined, builtIn)).toEqual(builtIn)
+    expect(resolveGoogleClient({}, none, undefined, null)).toBeNull()
+    expect(resolveGoogleClient({ googleOAuthClientId: 'cid' }, none, undefined, builtIn)).toEqual(builtIn)
+    // Their own credentials win for new sign-ins and for ones from before the client was recorded
+    expect(resolveGoogleClient(OWN_CLIENT, none, undefined, builtIn)).toEqual(own)
+    expect(resolveGoogleClient(OWN_CLIENT, none, 'cid', builtIn)).toEqual(own)
+    // An account that signed in through EveryBox keeps working after they add their own
+    expect(resolveGoogleClient(OWN_CLIENT, none, 'everybox', builtIn)).toEqual(builtIn)
+  })
+
   it('evicts cached client when tokens are removed from SecretStore', () => {
     const secrets = makeMemorySecrets({
       'google_tokens:acc-2': JSON.stringify({ access_token: 'tok', refresh_token: 'ref' })
     })
-    const c1 = getAuthorizedGoogleClient('acc-2', 'cid', 'csec', secrets)
+    const c1 = getAuthorizedGoogleClient('acc-2', OWN_CLIENT, secrets)
     expect(c1).not.toBeNull()
     secrets.delete('google_tokens:acc-2')
-    expect(getAuthorizedGoogleClient('acc-2', 'cid', 'csec', secrets)).toBeNull()
+    expect(getAuthorizedGoogleClient('acc-2', OWN_CLIENT, secrets)).toBeNull()
   })
 })
