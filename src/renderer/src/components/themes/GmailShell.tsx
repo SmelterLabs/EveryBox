@@ -670,7 +670,7 @@ export const GmailShell: React.FC<{
     const raf1 = requestAnimationFrame(() => {
       raf2 = requestAnimationFrame(() => {
         if (msgs.length > 1 && latestMsgRef.current) {
-          latestMsgRef.current.scrollIntoView({ block: 'start', behavior: 'auto' })
+          latestMsgRef.current.scrollIntoView?.({ block: 'start', behavior: 'auto' })
         } else if (scrollContainerRef.current) {
           scrollContainerRef.current.scrollTop = 0
         }
