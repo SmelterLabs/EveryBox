@@ -3199,14 +3199,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     const mark = async (spam: boolean): Promise<{ ok: boolean }> => {
       const res = await window.glassmail.markSpam(threadIds, spam)
       if (res.ok && res.change) {
-        const { change } = res
-        offerUndo(spamNotice(spam, threadIds.length, change.added), () =>
-          window.glassmail.undoSpam(
-            sourceFolders.map(({ id, folderRole, folderName: name }) => ({ id, folderRole, folderName: name })),
-            change,
-            spam
-          )
-        )
+        const { change, moved = [] } = res
+        offerUndo(spamNotice(spam, threadIds.length, change.added), () => window.glassmail.undoSpam(moved, change, spam))
       } else {
         get().showToast(res.error || 'That did not work.')
       }

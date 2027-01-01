@@ -59,7 +59,7 @@ import { createGraphClient, microsoftClientId, microsoftSecretKey, runMicrosoftS
 import { fetchMicrosoftAttachment, saveMicrosoftDraft } from './mail/microsoft-sync'
 import { isLocalOnlyDraft, isOpenDraft, latestMessageIndex } from '../../packages/shared/src/message-folder'
 import { parseSenderRules, type SenderRuleChange } from '../../packages/shared/src/sender-rules'
-import { getSenderRules, markSpam, saveSenderRules, undoSpam } from './mail/spam'
+import { getSenderRules, markSpam, saveSenderRules, undoSpam, type MovedMessage } from './mail/spam'
 import { SyncManager, moveSnapshot, type ThreadMutationSnapshot } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager, shouldBroadcastCalendarSync } from './calendar/calendar-manager'
@@ -1440,21 +1440,24 @@ function registerIpc(): void {
   const areIds = (v: unknown): v is string[] => Array.isArray(v) && v.every((id) => typeof id === 'string')
   ipcMain.handle('mail:mark-spam', (event, threadIds: string[], spam: boolean) => {
     if (!areIds(threadIds)) return { ok: false, error: 'No conversation was chosen.' }
-    const { threadIds: moved, change, snapshots } = markSpam(db, threadIds, spam === true)
+    const { threadIds: ids, change, moved, snapshots } = markSpam(db, threadIds, spam === true)
     broadcastDataUpdated(['threads', 'counts'], getMainWindowMutationExcludeOpts(event.sender))
-    void syncManager.syncThreadMutationToRemote(moved, 'move', spam === true ? 'junk' : 'inbox', snapshots)
-    return { ok: true, change }
+    void syncManager.syncThreadMutationToRemote(ids, 'move', spam === true ? 'junk' : 'inbox', snapshots)
+    return { ok: true, change, moved }
   })
   ipcMain.handle(
     'mail:undo-spam',
-    (_, threads: { id: string; folderRole: Folder['role']; folderName?: string }[], change: SenderRuleChange, wasSpam: boolean) => {
-      if (!Array.isArray(threads) || !threads.every((t) => typeof t?.id === 'string' && ALLOWED_FOLDER_ROLES.has(t.folderRole))) {
-        return { ok: false, error: 'Invalid conversation.' }
+    (_, moved: MovedMessage[], change: SenderRuleChange, wasSpam: boolean) => {
+      if (
+        !Array.isArray(moved) ||
+        !moved.every((m) => typeof m?.id === 'string' && typeof m.threadId === 'string' && ALLOWED_FOLDER_ROLES.has(m.folderRole))
+      ) {
+        return { ok: false, error: 'Invalid message.' }
       }
       undoSpam(
         db,
         syncManager,
-        threads,
+        moved,
         { added: parseSenderRules(change?.added), removed: parseSenderRules(change?.removed) },
         wasSpam === true
       )

@@ -151,7 +151,8 @@ function toStoredMessage(
   }
 }
 
-const JUNK_LISTED = 100
+// Microsoft's most for one answer is 1,000, and it empties Junk by itself
+const JUNK_LISTED = 500
 const JUNK_DOWNLOADED = 25
 
 /**

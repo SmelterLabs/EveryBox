@@ -342,7 +342,11 @@ async function sortNewMail(account: StoredAccount, threads: StoredThreadRecord[]
   try {
     const sorted = sortArrivals(account.id, threads.map((t) => t.id))
     if (sorted.size === 0) return
-    for (const t of threads) t.folderRole = sorted.get(t.id) ?? t.folderRole
+    for (const t of threads) {
+      // At Microsoft a message taken out of Junk is a new one in the Inbox; that one is announced when it comes in
+      if (account.provider === 'microsoft' && sorted.get(t.id) === 'inbox') continue
+      t.folderRole = sorted.get(t.id) ?? t.folderRole
+    }
     await drainOfflineQueue(account)
   } catch (err) {
     console.warn('[EveryBox] New mail could not be sorted by sender:', err instanceof Error ? err.message : String(err))
@@ -1348,6 +1352,10 @@ async function syncAccountNow(
       const { threads, messages } = buildRecordsFromNormalized(account, [...res.messages, ...junk.messages])
       if (threads.length > 0 || messages.length > 0) {
         upsertSyncedThreadsAndMessages(threads, messages)
+        forgetMovedCopies(
+          account.id,
+          messages.map((m) => ({ ...m, messageId: m.messageIdHeader, folderRole: m.folderRole ?? '' }))
+        )
       }
       await judgeStoredSenders(account, MICROSOFT_AUTH_SERVER, fetchMicrosoftSenderHeaders)
       await sortNewMail(account, threads)
@@ -1756,12 +1764,8 @@ async function syncAccountNow(
       upsertSyncedThreadsAndMessages(threadRecords, messageRecords)
       forgetMovedCopies(
         account.id,
-        res.messages.map((m) => ({
-          messageId: (m.messageId ?? '').trim(),
-          fromEmail: m.fromEmail || '',
-          folderRole: m.folderRole,
-          folderPath: m.folderPath
-        }))
+        messageRecords.map((m) => ({ ...m, messageId: m.messageIdHeader, folderRole: m.folderRole ?? '' })),
+        (role) => res.specialFolders[role] ?? (role === 'inbox' ? 'INBOX' : undefined)
       )
       await sortNewMail({ ...account, specialFoldersJson: JSON.stringify(res.specialFolders) }, threadRecords)
     }

@@ -53,6 +53,7 @@ const { useMobileStore } = await import('../apps/mobile/src/store/useMobileStore
 const T0 = Date.UTC(2026, 11, 1)
 const SPECIAL = { inbox: 'INBOX', junk: 'Junk', trash: 'Trash' }
 const requests: { method: string; path: string; body?: unknown }[] = []
+let graphInbox: { id: string; from: string; headers: string; name: string }[] = []
 let graphJunk: { id: string; from: string; headers: string }[] = []
 let refuses: (path: string) => number | undefined = () => undefined
 
@@ -115,6 +116,15 @@ function serverHas(messages: { uid: number; name: string; from: string; folder: 
   })
 }
 
+const graphMessage = (m: { id: string; from: string; headers: string }, name: string) => ({
+  id: m.id,
+  conversationId: 'talk',
+  internetMessageId: `<${name}@mail.example>`,
+  from: { emailAddress: { address: m.from } },
+  receivedDateTime: new Date(Date.now() + 1000).toISOString(),
+  internetMessageHeaders: [{ name: 'Authentication-Results', value: m.headers }]
+})
+
 beforeEach(async () => {
   await db.openMobileDb()
   for (const table of ['offline_queue', 'mutation_guards', 'messages', 'threads', 'accounts', 'kv_settings']) raw.exec(`DELETE FROM ${table};`)
@@ -131,6 +141,7 @@ beforeEach(async () => {
   desktop.companionSenderRules.mockResolvedValue([])
   requests.length = 0
   graphJunk = []
+  graphInbox = []
   refuses = () => undefined
   vi.stubGlobal('fetch', async (url: unknown, init?: RequestInit) => {
     const path = String(url).replace(/^.*?\/me(?=\/)/, '')
@@ -140,16 +151,10 @@ beforeEach(async () => {
     if (refused) return new Response('{}', { status: refused })
     if (path.startsWith('/mailFolders/junkemail/messages')) return json({ value: graphJunk.map((m) => ({ id: m.id })) })
     if (path.startsWith('/mailFolders/inbox/messages/delta')) return json({ value: [], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/next' })
+    if (path === '/next') return json({ value: graphInbox.map((m) => graphMessage(m, m.name)), '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/next' })
     const junked = graphJunk.find((m) => path.startsWith(`/messages/${m.id}?`))
     if (junked) {
-      return json({
-        id: junked.id,
-        conversationId: 'talk',
-        internetMessageId: `<${junked.id}@mail.example>`,
-        from: { emailAddress: { address: junked.from } },
-        receivedDateTime: new Date(Date.now() + 1000).toISOString(),
-        internetMessageHeaders: [{ name: 'Authentication-Results', value: junked.headers }]
-      })
+      return json(graphMessage(junked, junked.id))
     }
     if (path.endsWith('/reportMessage')) return new Response('{}', { status: 501 })
     return json({})
@@ -330,6 +335,23 @@ describe('mail that arrives on the phone', () => {
     graphJunk = []
     await syncSingleAccount(account('m'))
     expect(roleOf('m::junk-j1')).toBeUndefined()
+  })
+})
+
+describe('a Microsoft message taken out of Junk', () => {
+  it('is shown and announced once, although it comes back as a new one', async () => {
+    db.setKvSetting('senderRules', JSON.stringify([{ sender: 'shop.example', action: 'allow', since: T0 }]))
+    const proven = { from: 'x@shop.example', headers: 'dmarc=pass header.from=shop.example' }
+    graphJunk = [{ id: 'j1', ...proven }]
+    await syncSingleAccount(account('m'))
+    expect(requests.at(-1)).toMatchObject({ path: '/messages/j1/move', body: { destinationId: 'inbox' } })
+    expect(roleOf('m::junk-j1')).toBe('inbox')
+    graphJunk = []
+    graphInbox = [{ id: 'new-id', name: 'j1', ...proven }]
+    await syncSingleAccount(account('m'))
+    expect(raw.prepare("SELECT remote_id FROM messages WHERE account_id = 'm'").all()).toEqual([{ remote_id: 'new-id' }])
+    expect(roleOf('m::junk-j1')).toBeUndefined()
+    expect(native.showMailNotification).toHaveBeenCalledOnce()
   })
 })
 

@@ -18,10 +18,18 @@ const RULES_KEY = 'sender_rules'
 
 type RemoteMoves = Pick<SyncManager, 'syncThreadMutationToRemote'>
 
+/** A message that was moved, and where it was before. */
+export interface MovedMessage {
+  id: string
+  threadId: string
+  folderRole: Folder['role']
+  folderName?: string
+}
+
 export interface SpamResult {
-  ok: boolean
   threadIds: string[]
   change: SenderRuleChange
+  moved: MovedMessage[]
   /** The moves as the mail server is told them */
   snapshots: ThreadMutationSnapshot[]
 }
@@ -39,23 +47,23 @@ const ownEmails = (db: GlassmailDB): string[] => db.listAccounts().map((a) => a.
 const received = (thread: ThreadDetail): Message[] => thread.messages.filter((m) => !m.isSent && !m.isDraft)
 
 /**
- * Moves conversations here, message by message: into Junk go the Inbox messages and out of it the junk ones. Gmail
- * would otherwise take the whole conversation, with the person's own replies and mail that is not stored here. Gives
- * back the moves as the mail server is told them.
+ * Moves some messages of conversations here. Gives back the moves as the mail server is told them: by message, because
+ * Gmail would otherwise take the whole conversation, with the person's own replies, deleted mail, and mail that is not
+ * stored here.
  */
 function moveMessages(
   db: GlassmailDB,
-  threads: ThreadDetail[],
+  moves: { thread: ThreadDetail; messages: Message[] }[],
   role: Folder['role'],
   opts: { report?: ThreadMutationSnapshot['report']; folderName?: string; undo?: boolean } = {}
 ): ThreadMutationSnapshot[] {
   const stay: string[] = []
-  const snapshots = threads.map((t) => {
-    const moving = new Set(messagesActedOn(t.messages, t, 'move', role, true))
-    stay.push(...t.messages.filter((m) => !moving.has(m)).map((m) => m.id))
-    return { ...moveSnapshot({ ...t, messages: [...moving] }), partial: true, report: opts.report }
+  const snapshots = moves.map(({ thread, messages }) => {
+    stay.push(...thread.messages.filter((m) => !messages.includes(m)).map((m) => m.id))
+    const { folderRole, folderName } = messages[0] ?? thread
+    return { ...moveSnapshot({ ...thread, folderRole, folderName, messages }), partial: true, byMessage: true, report: opts.report }
   })
-  db.moveThreads(threads.map((t) => t.id), role, opts.folderName, { undo: opts.undo, stay })
+  db.moveThreads(moves.map((m) => m.thread.id), role, opts.folderName, { undo: opts.undo, stay })
   return snapshots
 }
 
@@ -64,49 +72,63 @@ function moveMessages(
  * the newest message of each. The caller tells the mail server, with the snapshots this gives back.
  */
 export function markSpam(db: GlassmailDB, threadIds: string[], spam: boolean, now = Date.now()): SpamResult {
-  const threads = [...new Set(threadIds)]
+  const role = spam ? 'junk' : 'inbox'
+  const moves = [...new Set(threadIds)]
     .map((id) => db.getThreadMetadata(id, { includeDuplicates: true }))
     .filter((t): t is ThreadDetail => t !== null)
-  const ids = threads.map((t) => t.id)
+    .map((thread) => ({ thread, messages: messagesActedOn(thread.messages, thread, 'move', role, true) }))
+  const moved = moves.flatMap(({ thread, messages }) =>
+    messages.map(({ id, folderRole, folderName }) => ({ id, threadId: thread.id, folderRole, folderName }))
+  )
   const before = getSenderRules(db)
   const own = ownEmails(db)
-  const after = threads.reduce((rules, t) => {
-    const mail = received(t)
+  const after = moves.reduce((rules, { thread }) => {
+    const mail = received(thread)
     const newest = (spam ? undefined : mail.filter((m) => m.folderRole === 'junk').at(-1)) ?? mail.at(-1)
     return newest ? decideSender(rules, { email: newest.from.email, verified: newest.senderVerified }, spam, own, now) : rules
   }, before)
   const snapshots = db.runTransaction(() => {
     saveSenderRules(db, after)
-    return moveMessages(db, threads, spam ? 'junk' : 'inbox', { report: spam ? 'junk' : 'notJunk' })
+    return moveMessages(db, moves, role, { report: spam ? 'junk' : 'notJunk' })
   })
-  return { ok: true, threadIds: ids, change: senderRuleChange(before, after), snapshots }
+  return { threadIds: moves.map((m) => m.thread.id), change: senderRuleChange(before, after), moved, snapshots }
 }
 
-/** Takes a Spam or Not spam back: the conversations return to where they were, and the list to what it said. */
+/** Takes a Spam or Not spam back: what it moved returns to where it was, unless moved again since, and so does the list. */
 export function undoSpam(
   db: GlassmailDB,
   sync: RemoteMoves,
-  threads: { id: string; folderRole: Folder['role']; folderName?: string }[],
+  moved: readonly MovedMessage[],
   change: SenderRuleChange,
   wasSpam: boolean
 ): void {
-  db.runTransaction(() => {
-    saveSenderRules(db, undoSenderRuleChange(getSenderRules(db), change))
-  })
-  for (const t of threads) {
-    const stored = db.getThreadMetadata(t.id, { includeDuplicates: true })
-    if (!stored) continue
-    const snapshots = moveMessages(db, [stored], t.folderRole, {
+  saveSenderRules(db, undoSenderRuleChange(getSenderRules(db), change))
+  const went = wasSpam ? 'junk' : 'inbox'
+  const byFolder = new Map<string, MovedMessage[]>()
+  for (const m of moved) {
+    const key = JSON.stringify([m.threadId, m.folderRole, m.folderName])
+    byFolder.set(key, [...(byFolder.get(key) ?? []), m])
+  }
+  for (const group of byFolder.values()) {
+    const { threadId, folderRole, folderName } = group[0]
+    const thread = db.getThreadMetadata(threadId, { includeDuplicates: true })
+    if (!thread) continue
+    const ids = new Set(group.map((m) => m.id))
+    // On IMAP the moved message may have been stored a second time by now, under the id of its new folder
+    const headers = new Set(thread.messages.flatMap((m) => (ids.has(m.id) && m.messageIdHeader ? [m.messageIdHeader] : [])))
+    const messages = thread.messages.filter((m) => m.folderRole === went && (ids.has(m.id) || headers.has(m.messageIdHeader || '')))
+    if (messages.length === 0) continue
+    const snapshots = moveMessages(db, [{ thread, messages }], folderRole, {
       report: wasSpam ? 'notJunk' : 'junk',
-      folderName: t.folderName,
+      folderName,
       undo: true
     })
-    void sync.syncThreadMutationToRemote([t.id], 'move', t.folderRole, snapshots, t.folderName)
+    void sync.syncThreadMutationToRemote([threadId], 'move', folderRole, snapshots, folderName)
   }
 }
 
 /**
- * Files conversations that a sync just brought new mail for, by the person's list of blocked and allowed senders.
+ * Files the new mail of conversations that a sync just brought some for, by the person's list of blocked and allowed senders.
  * Runs before anything is shown, announced or given to the AI. Returns whether it moved any.
  */
 export function sortArrivals(db: GlassmailDB, sync: RemoteMoves, accountId: string, threadIds: readonly string[]): boolean {
@@ -116,7 +138,7 @@ export function sortArrivals(db: GlassmailDB, sync: RemoteMoves, accountId: stri
   const stored = db.getRawKv(judgedKey)
   const known = judgedKeys(stored)
   const judged: string[] = []
-  const moves: Record<'junk' | 'inbox', ThreadDetail[]> = { junk: [], inbox: [] }
+  const moves: Record<'junk' | 'inbox', { thread: ThreadDetail; messages: Message[] }[]> = { junk: [], inbox: [] }
 
   for (const id of threadIds) {
     const thread = db.getThreadMetadata(id, { includeDuplicates: true })
@@ -124,6 +146,7 @@ export function sortArrivals(db: GlassmailDB, sync: RemoteMoves, accountId: stri
     const result = sortArrivedMail(
       rules,
       thread.messages.map((m) => ({
+        id: m.id,
         key: m.messageIdHeader || m.id,
         email: m.from.email,
         verified: m.senderVerified,
@@ -134,7 +157,9 @@ export function sortArrivals(db: GlassmailDB, sync: RemoteMoves, accountId: stri
       (key) => known.has(key)
     )
     judged.push(...result.judged)
-    if (result.moveTo) moves[result.moveTo].push(thread)
+    if (result.moveTo) {
+      moves[result.moveTo].push({ thread, messages: thread.messages.filter((m) => result.moving.includes(m.id)) })
+    }
   }
   if (judged.length === 0) return false
 
@@ -142,7 +167,7 @@ export function sortArrivals(db: GlassmailDB, sync: RemoteMoves, accountId: stri
   for (const role of ['junk', 'inbox'] as const) {
     if (moves[role].length === 0) continue
     const snapshots = moveMessages(db, moves[role], role)
-    void sync.syncThreadMutationToRemote(moves[role].map((t) => t.id), 'move', role, snapshots)
+    void sync.syncThreadMutationToRemote(moves[role].map((m) => m.thread.id), 'move', role, snapshots)
   }
   return moves.junk.length + moves.inbox.length > 0
 }

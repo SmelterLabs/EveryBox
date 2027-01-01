@@ -1672,7 +1672,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const there = decideThreadSenders(targets.filter(onDesktop).map((t) => t.id), spam, false)
       decided = [...here.added, ...there.added]
       const queued = targets.map((t) =>
-        enqueueThreadMove({ accountId: t.accountId, threadId: t.id, targetRole: folderRole, spam, holdMs: UNDO_SPAM_MS })
+        enqueueThreadMove({ accountId: t.accountId, threadId: t.id, targetRole: folderRole, spam, holdMs: 2 * UNDO_SPAM_MS })
       )
       send = () => releaseQueuedMoves(queued.map((q) => q.queueId))
       undo = () => {

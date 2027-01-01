@@ -18,6 +18,7 @@ const ME = ['me@work.example', 'me@gmail.com']
 const block = (sender: string, extra: Partial<SenderRule> = {}): SenderRule => ({ sender, action: 'block', since: 100, ...extra })
 const allow = (sender: string, extra: Partial<SenderRule> = {}): SenderRule => ({ sender, action: 'allow', since: 100, ...extra })
 const mail = (email: string, extra: Partial<ArrivedMessage> = {}): ArrivedMessage => ({
+  id: email,
   key: `<${email}>`,
   email,
   verified: true,
@@ -101,7 +102,7 @@ describe('sorting mail that arrives', () => {
   it('sends blocked mail to Junk, from sub-domains too, and leaves the rest', () => {
     const rules = [block('shop.example')]
     expect(sortArrivedMail(rules, [mail('a@news.shop.example', { verified: undefined })], never).moveTo).toBe('junk')
-    expect(sortArrivedMail(rules, [mail('a@workshop.example')], never)).toEqual({ judged: [] })
+    expect(sortArrivedMail(rules, [mail('a@workshop.example')], never)).toEqual({ moving: [], judged: [] })
   })
 
   it('lets the real sender through when only forgeries are blocked', () => {
@@ -116,28 +117,45 @@ describe('sorting mail that arrives', () => {
     const junked = { folderRole: 'junk' }
     expect(sortArrivedMail(rules, [mail('a@shop.example', junked)], never).moveTo).toBe('inbox')
     for (const verified of [false, undefined]) {
-      expect(sortArrivedMail(rules, [mail('a@shop.example', { ...junked, verified })], never)).toEqual({ judged: [] })
+      expect(sortArrivedMail(rules, [mail('a@shop.example', { ...junked, verified })], never)).toEqual({ moving: [], judged: [] })
     }
   })
 
   it('leaves mail from before the decision, and mail it decided about once', () => {
     const rules = [block('shop.example')]
-    expect(sortArrivedMail(rules, [mail('a@shop.example', { receivedAt: 50 })], never)).toEqual({ judged: [] })
+    expect(sortArrivedMail(rules, [mail('a@shop.example', { receivedAt: 50 })], never)).toEqual({ moving: [], judged: [] })
     const first = sortArrivedMail(rules, [mail('a@shop.example')], never)
     const stored = judgedKeys(rememberJudged(null, first.judged))
-    expect(sortArrivedMail(rules, [mail('a@shop.example')], (k) => stored.has(k))).toEqual({ judged: [] })
+    expect(sortArrivedMail(rules, [mail('a@shop.example')], (k) => stored.has(k))).toEqual({ moving: [], judged: [] })
   })
 
   it('remembers allowed mail that arrived in the Inbox, so junking it by hand holds', () => {
-    expect(sortArrivedMail([allow('shop.example')], [mail('a@shop.example')], never)).toEqual({ judged: ['<a@shop.example>'] })
+    expect(sortArrivedMail([allow('shop.example')], [mail('a@shop.example')], never)).toEqual({ moving: [], judged: ['<a@shop.example>'] })
   })
 
   it('keeps a conversation with other people in the Inbox', () => {
     const rules = [block('shop.example')]
     const talk = [mail('friend@home.example', { receivedAt: 10 }), mail('a@shop.example')]
-    expect(sortArrivedMail(rules, talk, never)).toEqual({ judged: ['<a@shop.example>'] })
+    expect(sortArrivedMail(rules, talk, never)).toEqual({ moving: [], judged: ['<a@shop.example>'] })
     const mine = [mail('me@work.example', { own: true }), mail('a@shop.example')]
     expect(sortArrivedMail(rules, mine, never).moveTo).toBe('junk')
+  })
+
+  it('moves only the new messages, and leaves what was there or was put back by hand', () => {
+    const rules = [block('shop.example')]
+    const older = mail('a@shop.example', { id: 'older', key: '<older>', receivedAt: 50 })
+    const back = mail('a@shop.example', { id: 'back', key: '<back>' })
+    const fresh = mail('b@shop.example', { id: 'fresh', key: '<fresh>' })
+    expect(sortArrivedMail(rules, [older, back, fresh], (k) => k === '<back>')).toEqual({ moveTo: 'junk', moving: ['fresh'], judged: ['<fresh>'] })
+  })
+
+  it('rescues only the proven message of a conversation', () => {
+    const talk = [
+      mail('a@shop.example', { id: 'inbox', key: '<1>' }),
+      mail('a@shop.example', { id: 'real', key: '<2>', folderRole: 'junk' }),
+      mail('a@shop.example', { id: 'forged', key: '<3>', folderRole: 'junk', verified: false })
+    ]
+    expect(sortArrivedMail([allow('shop.example')], talk, never)).toMatchObject({ moveTo: 'inbox', moving: ['real'] })
   })
 
   it('counts an address before its domain', () => {

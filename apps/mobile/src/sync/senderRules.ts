@@ -125,7 +125,7 @@ export function sortArrivals(accountId: string, threadIds: readonly string[]): M
     const result = sortArrivedMail(rules, loadSenderFacts(threadId), (key) => known.has(key))
     judged.push(...result.judged)
     if (!result.moveTo) continue
-    enqueueThreadMove({ accountId, threadId, targetRole: result.moveTo })
+    enqueueThreadMove({ accountId, threadId, targetRole: result.moveTo, messageIds: result.moving })
     sorted.set(threadId, result.moveTo)
   }
   if (judged.length > 0) setKvSetting(judgedKey, rememberJudged(stored, judged))

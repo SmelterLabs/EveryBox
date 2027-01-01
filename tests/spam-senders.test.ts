@@ -155,13 +155,14 @@ describe('Spam', () => {
     const thread = mail('new', 'a@shop.example', g)
     mail('filed', 'a@shop.example', { ...g, folderRole: 'archive', folderName: 'Archive', date: T0 - 5000 })
     mail('mine', 'me@gmail.com', { ...g, isSent: true, folderRole: 'sent', folderName: 'Sent', date: T0 - 4000 })
+    mail('junked', 'a@shop.example', { ...g, folderRole: 'junk', folderName: 'Spam', date: T0 - 7000, senderVerified: false })
     mail('binned', 'a@shop.example', { ...g, folderRole: 'trash', folderName: 'Trash', date: T0 - 6000 })
     const roles = () => Object.fromEntries(db.getThreadMetadata(thread, { includeDuplicates: true })!.messages.map((m) => [m.remoteId, m.folderRole]))
     const before = roles()
-    const { change, snapshots } = markSpam(db, [thread], true, T0 + 10)
-    expect(snapshots[0]).toMatchObject({ partial: true, messageRemoteIds: ['r-new'] })
+    const { change, moved, snapshots } = markSpam(db, [thread], true, T0 + 10)
+    expect(snapshots[0]).toMatchObject({ byMessage: true, messageRemoteIds: ['r-new'] })
     expect(roles()).toEqual({ ...before, 'r-new': 'junk' })
-    undoSpam(db, sync, [{ id: thread, folderRole: 'inbox', folderName: 'Inbox' }], change, true)
+    undoSpam(db, sync, moved, change, true)
     expect(remote[0].snapshots?.[0].messageRemoteIds).toEqual(['r-new'])
     expect(roles()).toEqual(before)
   })
@@ -188,11 +189,35 @@ describe('Not spam', () => {
 describe('Undo', () => {
   it('puts the mail and the list back, and tells the mail service', () => {
     const a = mail('a', 'a@shop.example')
-    const { change } = markSpam(db, [a], true, T0 + 10)
-    undoSpam(db, sync, [{ id: a, folderRole: 'inbox', folderName: 'Inbox' }], change, true)
+    const { change, moved } = markSpam(db, [a], true, T0 + 10)
+    undoSpam(db, sync, moved, change, true)
     expect(folderOf(a)).toBe('inbox')
     expect(getSenderRules(db)).toEqual([])
     expect(remote[0]).toMatchObject({ role: 'inbox', snapshots: [{ folderRole: 'junk', report: 'notJunk' }] })
+  })
+})
+
+describe('a conversation in several folders', () => {
+  it('gives back from Gmail’s Spam only the proven message, and nothing from Trash', () => {
+    markSpam(db, [mail('x', 'a@shop.example', { folderRole: 'junk', folderName: 'Junk' })], false, T0 + 10)
+    const g = { accountId: 'acc-2', threadId: 'acc-2|talk' } as const
+    const thread = mail('inbox', 'a@shop.example', g)
+    mail('binned', 'a@shop.example', { ...g, folderRole: 'trash', folderName: 'Trash' })
+    mail('forged', 'a@shop.example', { ...g, folderRole: 'junk', folderName: 'Spam', date: T0 + 20, senderVerified: false })
+    mail('real', 'a@shop.example', { ...g, folderRole: 'junk', folderName: 'Spam', date: T0 + 20 })
+    sortArrivals(db, sync, 'acc-2', [thread])
+    expect(remote.at(-1)).toMatchObject({ role: 'inbox', snapshots: [{ byMessage: true, folderRole: 'junk', messageRemoteIds: ['r-real'] }] })
+    const roles = Object.fromEntries(db.getThreadMetadata(thread, { includeDuplicates: true })!.messages.map((m) => [m.remoteId, m.folderRole]))
+    expect(roles).toEqual({ 'r-inbox': 'inbox', 'r-binned': 'trash', 'r-forged': 'junk', 'r-real': 'inbox' })
+  })
+
+  it('goes on showing in the Inbox when older mail of it stays there', () => {
+    markSpam(db, [mail('x', 'a@shop.example')], true, T0 + 10)
+    const thread = mail('older', 'a@shop.example')
+    mail('fresh', 'a@shop.example', { threadId: thread, date: T0 + 20 })
+    sortArrivals(db, sync, ACC, [thread])
+    expect(remote.at(-1)?.snapshots?.[0].messageRemoteIds).toEqual(['r-fresh'])
+    expect(folderOf(thread)).toBe('inbox')
   })
 })
 

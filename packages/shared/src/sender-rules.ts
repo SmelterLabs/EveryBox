@@ -133,6 +133,7 @@ function verdictOf(rules: readonly SenderRule[], email: string, verified: boolea
 }
 
 export interface ArrivedMessage {
+  id: string
   /** Names the message wherever it is filed (its Message-ID), so it is known again after a move */
   key: string
   email: string
@@ -146,34 +147,26 @@ export interface ArrivedMessage {
 
 /**
  * Where a conversation with newly arrived mail belongs, by the person's list. Blocked mail goes to Junk, and mail the
- * server junked comes back when its sender is allowed and proven. A conversation moves only when that is right for
- * everybody who wrote in it. `judged` are the messages this decided about: each is decided once, so mail the person
- * then files by hand stays there.
+ * server junked comes back when its sender is allowed and proven. Only the new messages (`moving`) go, and only when it
+ * would be right for everybody who wrote in the conversation. `judged` are the messages this decided about: each is
+ * decided once, so mail the person then files by hand stays there.
  */
 export function sortArrivedMail(
   rules: readonly SenderRule[],
   messages: readonly ArrivedMessage[],
   wasJudged: (key: string) => boolean
-): { moveTo?: 'junk' | 'inbox'; judged: string[] } {
-  if (rules.length === 0) return { judged: [] }
+): { moveTo?: 'junk' | 'inbox'; moving: string[]; judged: string[] } {
   const received = messages
     .filter((m) => !m.own)
     .map((m) => ({ ...m, rule: verdictOf(rules, m.email, m.verified) }))
   const fresh = received.filter((m) => m.rule && m.receivedAt >= m.rule.since && !wasJudged(m.key))
   const judged = fresh.map((m) => m.key)
-  if (
-    fresh.some((m) => m.folderRole === 'inbox' && m.rule?.action === 'block') &&
-    received.every((m) => m.rule?.action === 'block')
-  ) {
-    return { moveTo: 'junk', judged }
-  }
-  if (
-    fresh.some((m) => m.folderRole === 'junk' && m.rule?.action === 'allow') &&
-    received.every((m) => m.folderRole !== 'junk' || m.rule?.action === 'allow')
-  ) {
-    return { moveTo: 'inbox', judged }
-  }
-  return { judged }
+  const idsOf = (folderRole: string, action: SenderRule['action']): string[] =>
+    fresh.filter((m) => m.folderRole === folderRole && m.rule?.action === action).map((m) => m.id)
+  const spam = idsOf('inbox', 'block')
+  if (spam.length > 0 && received.every((m) => m.rule?.action === 'block')) return { moveTo: 'junk', moving: spam, judged }
+  const wanted = idsOf('junk', 'allow')
+  return wanted.length > 0 ? { moveTo: 'inbox', moving: wanted, judged } : { moving: [], judged }
 }
 
 // How many judged messages are remembered for each account

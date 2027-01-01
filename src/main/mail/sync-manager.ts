@@ -97,6 +97,8 @@ export interface ThreadMutationSnapshot {
   folderName?: string
   // Only the messages listed here are meant; the rest of the conversation stays as it is
   partial?: boolean
+  // On Gmail too the labels of these messages are changed, not those of the conversation (Spam, Not spam)
+  byMessage?: boolean
   // Gmail messages that go back to Trash after the conversation was taken out of it as a whole (Undo)
   keepInTrash?: string[]
   // The person called this spam, or not spam, which a mail service with a way to say so is told
@@ -470,15 +472,6 @@ export function classifyRemoteMutationError(
 
 // The messages a queued change names to the server (see messagesActedOn). Gmail moves whole conversations,
 // so only its deletes are narrowed.
-// Spam, Not spam and their Undo name the messages they mean; on Gmail the rest of the conversation is not touched
-function movesSomeThroughJunk(
-  snap: ThreadMutationSnapshot | null,
-  action: RemoteMutationAction,
-  targetRole: Folder['role'] | undefined
-): boolean {
-  return Boolean(snap?.partial) && action === 'move' && targetRole !== 'trash' && (targetRole === 'junk' || snap?.folderRole === 'junk')
-}
-
 function mutationMessages(
   provider: Account['provider'],
   action: RemoteMutationAction,
@@ -1456,6 +1449,7 @@ export class SyncManager {
           folderRole: snap.folderRole,
           folderName: snap.folderName,
           partial: snap.partial,
+          byMessage: snap.byMessage,
           keepInTrash: snap.keepInTrash,
           report: snap.report,
           messageRemoteIds,
@@ -1537,6 +1531,7 @@ export class SyncManager {
             folderRole: sourceRole,
             folderName: sourceFolderName,
             partial: snap?.partial,
+            byMessage: snap?.byMessage,
             keepInTrash: snap?.keepInTrash,
             report: snap?.report,
             messageRemoteIds,
@@ -2247,7 +2242,7 @@ export class SyncManager {
       }
     }
     const { action, targetRole, targetFolderName } = item
-    if (movesSomeThroughJunk(snap, action, targetRole)) return null
+    if (snap?.byMessage) return null
 
     if (action === 'archive' || (action === 'move' && targetRole === 'archive')) {
       return { id: item.id, kind: 'modify', remoteThreadId, addLabelIds: [], removeLabelIds: ['INBOX'] }
@@ -2420,7 +2415,7 @@ export class SyncManager {
       const remoteThreadId = item.threadId.split('|')[1]
       if (!remoteThreadId) throw new Error('Missing remote thread ID.')
 
-      if (movesSomeThroughJunk(snap, action, targetRole)) {
+      if (snap?.byMessage && action === 'move' && targetRole !== 'trash') {
         const label =
           targetRole === 'junk'
             ? 'SPAM'

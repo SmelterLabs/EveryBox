@@ -8,13 +8,14 @@ import { useAppStore } from '../src/renderer/src/store/useAppStore'
 import { spamActionFor } from '../src/renderer/src/utils/spamAction'
 
 const rule = (sender: string, extra: Partial<SenderRule> = {}): SenderRule => ({ sender, action: 'block', since: 1, ...extra })
+const moved = [{ id: 'm1', threadId: 't1', folderRole: 'inbox', folderName: 'Inbox' }]
 const initial = useAppStore.getState()
 let api: Record<string, ReturnType<typeof vi.fn>>
 
 beforeEach(() => {
   ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
   api = {
-    markSpam: vi.fn(async () => ({ ok: true, change: { added: [rule('shop.example')], removed: [] } })),
+    markSpam: vi.fn(async () => ({ ok: true, change: { added: [rule('shop.example')], removed: [] }, moved })),
     undoSpam: vi.fn(async () => ({ ok: true })),
     moveThreads: vi.fn(async () => ({ ok: true })),
     getMailboxCounts: vi.fn(async () => ({})),
@@ -42,11 +43,7 @@ describe('the Spam button', () => {
     expect(api.moveThreads).not.toHaveBeenCalled()
     expect(useAppStore.getState().toast?.message).toBe('Moved conversation to Junk. New mail from shop.example goes there too.')
     await act(async () => useAppStore.getState().performUndo())
-    expect(api.undoSpam).toHaveBeenCalledWith(
-      [{ id: 't1', folderRole: 'inbox', folderName: 'Inbox' }],
-      { added: [rule('shop.example')], removed: [] },
-      true
-    )
+    expect(api.undoSpam).toHaveBeenCalledWith(moved, { added: [rule('shop.example')], removed: [] }, true)
   })
 })
 

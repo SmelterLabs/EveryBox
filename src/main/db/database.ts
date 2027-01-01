@@ -7185,10 +7185,16 @@ export class GlassmailDB {
           const plan = planByThread.get(tid)
           if (!plan) continue
           const prev = plan.thread
-          const derived = this.deriveThreadFieldsFromMessages(plan.postMoveRows, folderRole, Number(prev.last_message_at))
+          // A conversation with a message left in the Inbox goes on showing there
+          const inInbox = folderRole === 'junk' && plan.postMoveRows.some((m) => m.folder_role === 'inbox')
+          const derived = this.deriveThreadFieldsFromMessages(
+            plan.postMoveRows,
+            inInbox ? 'inbox' : folderRole,
+            Number(prev.last_message_at)
+          )
           updateThread.run(
-            folderRole,
-            name,
+            inInbox ? 'inbox' : folderRole,
+            inInbox ? 'Inbox' : name,
             derived.receivedAt,
             derived.receivedAtAll,
             derived.sentAt,
@@ -7205,7 +7211,7 @@ export class GlassmailDB {
           } catch {
             existingLabels = []
           }
-          this.syncThreadLabels(tid, derived.receivedAtAll, name, existingLabels)
+          this.syncThreadLabels(tid, derived.receivedAtAll, inInbox ? 'Inbox' : name, existingLabels)
 
           if (plan.stayedIds.length === 0) {
             if (plan.movingIds.length > 0) moveAllInThread.run(folderRole, name, tid)

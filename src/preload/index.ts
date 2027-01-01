@@ -75,6 +75,7 @@ import type {
   Workspace
 } from '../shared/types'
 import type { SenderRule, SenderRuleChange } from '../../packages/shared/src/sender-rules'
+import type { MovedMessage } from '../main/mail/spam'
 
 const REGION_ARG = '--everybox-region='
 
@@ -237,13 +238,13 @@ const api = {
     folderName?: string,
     undo?: boolean
   ): Promise<MailMutationResult> => ipcRenderer.invoke('mail:move', threadIds, folderRole, folderName, undo),
-  markSpam: (threadIds: string[], spam: boolean): Promise<{ ok: boolean; change?: SenderRuleChange; error?: string }> =>
+  markSpam: (
+    threadIds: string[],
+    spam: boolean
+  ): Promise<{ ok: boolean; change?: SenderRuleChange; moved?: MovedMessage[]; error?: string }> =>
     ipcRenderer.invoke('mail:mark-spam', threadIds, spam),
-  undoSpam: (
-    threads: { id: string; folderRole: Folder['role']; folderName?: string }[],
-    change: SenderRuleChange,
-    wasSpam: boolean
-  ): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('mail:undo-spam', threads, change, wasSpam),
+  undoSpam: (moved: MovedMessage[], change: SenderRuleChange, wasSpam: boolean): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('mail:undo-spam', moved, change, wasSpam),
   listSenderRules: (): Promise<SenderRule[]> => ipcRenderer.invoke('sender-rules:list'),
   removeSenderRule: (sender: string): Promise<SenderRule[]> => ipcRenderer.invoke('sender-rules:remove', sender),
   moveThreadsToAccount: (
