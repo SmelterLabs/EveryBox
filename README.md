@@ -269,3 +269,9 @@ Or double-click `launch-everybox.bat` after building to launch the production El
 - [Product Spec](PRODUCT.md) — Product vision, positioning, principles, and constraints
 - [Design System](DESIGN.md) — Visual language, 5 themes, typography, and layout details
 - [Android Architecture](docs/mobile/ARCHITECTURE.md) & [Android Design Spec](docs/mobile/ANDROID-DESIGN-SPEC.md)
+
+---
+
+## License
+
+Copyright © 2026 Smelter Labs. All rights reserved. EveryBox is free to download and use. The source code is published for reading; it may not be copied, changed or redistributed without permission.

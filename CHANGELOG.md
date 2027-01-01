@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **EveryBox starts on Linux systems without a sound library:** The package did not ask for `libasound2`, so on a minimal system it installed but did not open. It is now installed along with EveryBox.
+
 ## [0.8.0] - 2026-12-31
 
 ### Added
