@@ -72,6 +72,7 @@ import {
 import { threadUnsubscribeMessage, unsubscribeMessageOf } from './unsubscribe'
 import { inviteDiffersFromEvent, isFromOrganizer } from '../calendar/invite-match'
 import { isHiddenFromAgents, parseLabels } from './agent-visibility'
+import { tightenPosixPathMode } from '../security/posix-permissions'
 
 // Counts distinct messages in a thread by normalized RFC Message-ID header so
 // duplicate folder copies (e.g. a self-sent email present in both Sent and Inbox)
@@ -1035,7 +1036,7 @@ export class GlassmailDB {
       }
       return
     }
-    mkdirSync(dirname(this.dbPath), { recursive: true })
+    mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(this.dbPath)
     this.nativePrepare = this.db.prepare
     this.db.exec('PRAGMA journal_mode = WAL;')
@@ -1054,6 +1055,12 @@ export class GlassmailDB {
        WHEN NOT EXISTS (SELECT 1 FROM kv_settings WHERE key = '${SEARCH_INDEX_STATE}' AND value = 'untidy')
        BEGIN INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('${SEARCH_INDEX_STATE}', 'untidy'); END`
     )
+    if (process.platform !== 'win32') {
+      tightenPosixPathMode(dirname(this.dbPath), 0o700, 'db')
+      for (const sqliteFile of [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`]) {
+        tightenPosixPathMode(sqliteFile, 0o600, 'db')
+      }
+    }
   }
 
   private getActiveMutation(threadId: string): RecentThreadMutation | undefined {
