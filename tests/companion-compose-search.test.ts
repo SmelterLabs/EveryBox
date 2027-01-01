@@ -12,7 +12,8 @@ import {
   COMPANION_FILE_MAX_BYTES,
   CompanionBridge,
   applySearchFilters,
-  cleanTrustedSender
+  cleanTrustedSender,
+  companionUploadStorageName
 } from '../src/main/companion/bridge'
 import { parseNaturalLanguageSearch } from '../src/main/ai/nl-search'
 import { openCompanionReply, sealCompanionRequest } from '../packages/shared/src/companion'
@@ -272,7 +273,7 @@ describe('Companion Bridge: sending with attachments', () => {
     const big = randomBytes(COMPANION_FILE_CHUNK_BYTES * 2 + 77)
     await upload(device, 'upload-aaaa-0001', Buffer.from('first file'))
     await upload(device, 'upload-aaaa-0002', big)
-    expect(readFileSync(join(uploadDir, 'upload-aaaa-0002')).equals(big)).toBe(true)
+    expect(readFileSync(join(uploadDir, companionUploadStorageName(device.deviceId, 'upload-aaaa-0002'))).equals(big)).toBe(true)
     const res = await call(device, '/send', {
       ...mail,
       attachments: [
@@ -325,9 +326,10 @@ describe('Companion Bridge: sending with attachments', () => {
     expect(over.status).toBe(413)
     // Starting again at 0 replaces what was there
     await upload(device, 'upload-bbbb-0001', Buffer.from('xy'))
-    expect(readFileSync(join(uploadDir, 'upload-bbbb-0001'), 'utf8')).toBe('xy')
+    const scopedName = companionUploadStorageName(device.deviceId, 'upload-bbbb-0001')
+    expect(readFileSync(join(uploadDir, scopedName), 'utf8')).toBe('xy')
     expect((await call(device, '/attachment/upload', { uploadId: 'upload-bbbb-0001', discard: true })).status).toBe(200)
-    expect(existsSync(join(uploadDir, 'upload-bbbb-0001'))).toBe(false)
+    expect(existsSync(join(uploadDir, scopedName))).toBe(false)
   })
 
   it('limits how many files one message carries', async () => {
@@ -348,7 +350,7 @@ describe('Companion Bridge: sending with attachments', () => {
     sendResult = { ok: false, error: 'Mail server refused the message.' }
     const res = await call(device, '/send', { ...mail, attachments: [{ uploadId: 'upload-dddd-0001', filename: 'a.txt' }] })
     expect(res.status).toBe(500)
-    expect(readdirSync(uploadDir)).toEqual(['upload-dddd-0001'])
+    expect(readdirSync(uploadDir)).toEqual([companionUploadStorageName(device.deviceId, 'upload-dddd-0001')])
   })
 
   it('clears out files a phone began sending days ago, but not ones a scheduled message still needs', async () => {
@@ -378,7 +380,9 @@ describe('Companion Bridge: sending with attachments', () => {
     })
     await upload(device, 'upload-eeee-0001', Buffer.from('new'))
     await new Promise((r) => setTimeout(r, 150))
-    expect(readdirSync(uploadDir).sort()).toEqual(['not-an-upload.txt', 'upload-eeee-0001', 'upload-old-scheduled'])
+    expect(readdirSync(uploadDir).sort()).toEqual(
+      ['not-an-upload.txt', companionUploadStorageName(device.deviceId, 'upload-eeee-0001'), 'upload-old-scheduled'].sort()
+    )
   })
 })
 
@@ -398,7 +402,7 @@ describe('Companion Bridge: scheduled send', () => {
     expect(res.status).toBe(200)
     expect(res.json.scheduledId).toBe('sched-9')
     expect(sent[0].scheduleAt).toBe(sendAt)
-    expect(readdirSync(uploadDir)).toEqual(['upload-ffff-0001'])
+    expect(readdirSync(uploadDir)).toEqual([companionUploadStorageName(device.deviceId, 'upload-ffff-0001')])
   })
 
   it('sends at once when the time has passed and refuses a time over a year away or one that is not a number', async () => {

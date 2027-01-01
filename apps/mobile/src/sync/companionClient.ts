@@ -21,6 +21,7 @@ import {
   type Workspace
 } from '@everybox/shared'
 import { meetingLink } from '../data/calendarLogic'
+import { httpsUrlOnly } from '../data/workflowLogic'
 import type { GmailNormalizedMessage } from './gmailRest'
 import type { StoredAccount, StoredCalendarEventRow } from '../db/mobileDatabase'
 import type { MobileFolder, MobileFolderRole, MobileImplicitEvent, MobileInvite } from '../data/demoData'
@@ -1744,7 +1745,11 @@ export async function companionWorkspaces(
 
 export async function listCompanionSubscriptions(account: StoredAccount): Promise<SubscriptionGroup[]> {
   const data = await bridgeCall(account, '/subscriptions/list', {}, { idempotent: true })
-  return Array.isArray(data.subscriptions) ? (data.subscriptions as SubscriptionGroup[]) : []
+  if (!Array.isArray(data.subscriptions)) return []
+  return (data.subscriptions as SubscriptionGroup[]).map((g) => ({
+    ...g,
+    unsubscribeUrl: httpsUrlOnly(g.unsubscribeUrl)
+  }))
 }
 
 /** Archives all Inbox mail from a mailing list, and for an unsubscribe also answers with its link. */
@@ -1759,7 +1764,7 @@ export async function actOnCompanionSubscription(
   })
   return {
     archived: Number(data.archived) || 0,
-    unsubscribeUrl: typeof data.unsubscribeUrl === 'string' ? data.unsubscribeUrl : undefined,
+    unsubscribeUrl: httpsUrlOnly(typeof data.unsubscribeUrl === 'string' ? data.unsubscribeUrl : undefined),
     unsubscribeMailto: typeof data.unsubscribeMailto === 'string' ? data.unsubscribeMailto : undefined
   }
 }
