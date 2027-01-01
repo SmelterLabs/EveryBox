@@ -1,7 +1,8 @@
 import { simpleParser } from 'mailparser'
 import { describe, expect, it } from 'vitest'
 import { htmlToSingleLineText, htmlToText } from '../packages/shared/src/html-text'
-import { buildReplyPrompt, stripQuotedReply } from '../src/main/ai/writer'
+import { buildReplyPrompt } from '../src/main/ai/writer'
+import { stripQuotedReply } from '../packages/shared/src/quoted-text'
 import { buildGmailRawMime, extractBodyParts } from '../src/main/mail/gmail-sync'
 import { isSafeInlineImageMime } from '../src/main/mail/inline-cid'
 import {

@@ -55,6 +55,7 @@ import {
   signInWithMicrosoftPkce
 } from '../sync/oauthClients'
 import {
+  getDateFormatContext,
   cancelQueuedMove,
   cancelQueuedMutation,
   deleteAccountById,
@@ -2346,7 +2347,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     const trimmed = body.trim()
     if (!prev || !trimmed) return
     const snapshot = { ...prev, messages: [...prev.messages] }
-    const newMsgId = `m-sent-${Date.now()}`
+    const sentAt = Date.now()
+    const { dateFmt, timeFmt } = getDateFormatContext()
+    const newMsgId = `m-sent-${sentAt}`
     const senderAcc = get().accounts.find((a) => a.id === prev.accountId)
     const fromName = senderAcc?.name || 'You'
     const isScheduled = typeof opts?.sendAfter === 'number' && opts.sendAfter > Date.now()
@@ -2372,8 +2375,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
                     initials: fromName.slice(0, 2).toUpperCase(),
                     toLabel: `to ${recipients.map((r) => r.name).join(', ')}`,
                     toAddresses: recipients,
-                    timeLabel: 'Just now',
-                    dateLabel: 'Today',
+                    timeLabel: timeFmt.format(sentAt),
+                    dateLabel: dateFmt.format(sentAt),
                     snippet: trimmed.slice(0, 80),
                     body: trimmed,
                     isSelf: true

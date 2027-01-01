@@ -2,7 +2,7 @@
 // as a trusted picture sender, how a recipient field is completed, when a message can be scheduled,
 // and what the search chips mean.
 
-import { cleanEmailAddress, stripHiddenCharacters } from '@everybox/shared'
+import { cleanEmailAddress, keptMessages, stripHiddenCharacters } from '@everybox/shared'
 
 export const ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
 export const ATTACHMENTS_MAX_COUNT = 10
@@ -155,6 +155,7 @@ export function linkRecipients(param: string | string[] | undefined): string {
 }
 
 interface AnsweredMessage {
+  folderRole?: string
   isSelf?: boolean
   fromName?: string
   fromEmail: string
@@ -182,15 +183,17 @@ export function answerRecipients(message: AnsweredMessage, accountEmail: string)
 /**
  * The message a reply answers: the newest from someone else, or the person's newest to someone else. The
  * account's own address counts as someone else only when there is neither, since any sender can write it into From.
+ * A message in Trash is answered only when nothing else is left.
  */
 export function messageToAnswer<T extends AnsweredMessage>(messages: readonly T[], accountEmail: string): T | undefined {
-  const received = messages.filter((m) => !m.isSelf)
+  const kept = keptMessages([...messages])
+  const received = kept.filter((m) => !m.isSelf)
   const others = received.filter((m) => !isSameAddress(m.fromEmail, accountEmail))
-  const written = messages.filter(
+  const written = kept.filter(
     (m) => m.isSelf && answerRecipients(m, accountEmail).some((p) => !isSameAddress(p.email, m.fromEmail))
   )
   return (
-    others[others.length - 1] ?? written[written.length - 1] ?? received[received.length - 1] ?? messages[messages.length - 1]
+    others[others.length - 1] ?? written[written.length - 1] ?? received[received.length - 1] ?? kept[kept.length - 1]
   )
 }
 
