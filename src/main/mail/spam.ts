@@ -114,7 +114,8 @@ export function undoSpam(
     // On IMAP the moved message may have been stored a second time by now, under the id of its new folder
     // (anyone can reuse a Message-ID, so a copy also has the same sender)
     const nameOf = (m: Message): string => `${m.messageIdHeader} ${m.from.email.toLowerCase()}`
-    const names = new Set(thread.messages.filter((m) => ids.has(m.id) && m.messageIdHeader).map(nameOf))
+    const copies = db.getAccount(thread.accountId)?.provider === 'imap'
+    const names = new Set(thread.messages.filter((m) => copies && ids.has(m.id) && m.messageIdHeader).map(nameOf))
     const messages = thread.messages.filter((m) => m.folderRole === went && (ids.has(m.id) || names.has(nameOf(m))))
     if (messages.length === 0) continue
     const snapshots = moveMessages(db, [{ thread, messages }], folderRole, {

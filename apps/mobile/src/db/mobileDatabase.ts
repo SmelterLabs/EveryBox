@@ -1317,14 +1317,13 @@ export function enqueueThreadMove(opts: {
 
   db.withTransactionSync(() => {
     snapshot = snapshotThreadFolders(db, opts.threadId)
-    const role = snapshot ? roleMovedThroughJunk(snapshot, opts.targetRole) : null
+    const ids = opts.messageIds ?? (snapshot && messagesMovedThroughJunk(snapshot, opts.targetRole))
     let moving = '1 = 1'
-    if (opts.messageIds) moving = 'id IN (SELECT value FROM json_each(?))'
-    else if (role) moving = `folder_role = '${role}'`
+    if (ids) moving = 'id IN (SELECT value FROM json_each(?))'
     else if (snapshot?.messages.some((m) => m.folderRole !== 'sent')) moving = "folder_role != 'sent'"
-    const movingIds = opts.messageIds ? [JSON.stringify(opts.messageIds)] : []
+    const movingIds = ids ? [JSON.stringify(ids)] : []
     const msgs = db.getAllSync<{ remote_uid: number; remote_id: string; remote_folder: string }>(
-      `SELECT remote_uid, remote_id, remote_folder FROM messages WHERE thread_id = ?${role || opts.messageIds ? ` AND ${moving}` : ''};`,
+      `SELECT remote_uid, remote_id, remote_folder FROM messages WHERE thread_id = ?${ids ? ` AND ${moving}` : ''};`,
       [opts.threadId, ...movingIds]
     )
     const payload = JSON.stringify({
@@ -1373,20 +1372,27 @@ export function enqueueThreadMove(opts: {
 }
 
 /**
- * Which messages of a conversation a move into or out of Junk takes, by the folder they are in: the Inbox ones in, the
- * junk ones out, and without any those of the folder it is shown in. Mail filed elsewhere is not carried along.
+ * Which messages of a conversation a move into or out of Junk takes: the Inbox ones in, the junk ones out, and without
+ * any those of the folder it is shown in. Mail filed elsewhere is not carried along. Null for any other move.
  */
-function roleMovedThroughJunk(thread: ThreadFolderSnapshot, targetRole: MobileFolderRole): MobileFolderRole | null {
+function messagesMovedThroughJunk(thread: ThreadFolderSnapshot, targetRole: MobileFolderRole): string[] | null {
   if (targetRole !== 'junk' && thread.folderRole !== 'junk') return null
   const first = targetRole === 'junk' ? 'inbox' : 'junk'
-  return [first, thread.folderRole].find((role) => thread.messages.some((m) => m.folderRole === role)) as MobileFolderRole | undefined ?? null
+  const inFirst = thread.messages.filter((m) => m.folderRole === first)
+  const found =
+    inFirst.length > 0
+      ? inFirst
+      : thread.messages.filter(
+          (m) => m.folderRole === thread.folderRole && (m.folderRole !== 'custom' || m.folderName === thread.folderName)
+        )
+  return found.length > 0 ? found.map((m) => m.id) : null
 }
 
 /** Who wrote the messages that Spam or Not spam moves, oldest first. */
 export function loadMarkedSenders(threadId: string, spam: boolean): ArrivedMessage[] {
   const thread = snapshotThreadFolders(getMobileDb(), threadId)
-  const role = thread && roleMovedThroughJunk(thread, spam ? 'junk' : 'inbox')
-  return loadSenderFacts(threadId).filter((m) => !m.own && (!role || m.folderRole === role))
+  const ids = thread && messagesMovedThroughJunk(thread, spam ? 'junk' : 'inbox')
+  return loadSenderFacts(threadId).filter((m) => !m.own && (!ids || ids.includes(m.id)))
 }
 
 /** Who wrote each message of a conversation, oldest first, as the list of blocked and allowed senders asks for it. */
