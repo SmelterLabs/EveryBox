@@ -677,3 +677,25 @@ describe('CompanionBridge /sync revision-guarded metadata cache', () => {
     syncManager.stop()
   })
 })
+
+describe('meetings on the phone', () => {
+  const sync = async (calendarFingerprint?: string) => {
+    const { body } = await route(bridge, '/sync', { accountId: 'acc-1', includeCalendar: true, calendarFingerprint })
+    return body as unknown as { calendarFingerprint: string; calendarEvents: CalendarEvent[] }
+  }
+
+  it('are sent again when only the answer to one changed', async () => {
+    const before = await sync()
+    const event = db.getCalendarEventById('acc-1|cal|ev-1')!
+    db.upsertCalendarEvent({ ...event, attendees: event.attendees.map((a) => ({ ...a, status: 'declined' })) })
+    const after = await sync(before.calendarFingerprint)
+    expect(after.calendarFingerprint).not.toBe(before.calendarFingerprint)
+    expect(after.calendarEvents[0]).toMatchObject({ status: 'confirmed', attendees: [{ status: 'declined' }] })
+  })
+
+  it('cannot repeat on a calendar kept only on the computer', async () => {
+    const startAt = Date.now() + HOUR
+    const res = await route(bridge, '/calendar/create', { accountId: 'acc-1', title: 'Yoga', startAt, endAt: startAt + HOUR, recurrence: 'FREQ=WEEKLY' })
+    expect(res).toMatchObject({ status: 400, body: { error: expect.stringContaining('cannot repeat') } })
+  })
+})

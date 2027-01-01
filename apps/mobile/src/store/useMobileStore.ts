@@ -1,6 +1,7 @@
 import { PermissionsAndroid } from 'react-native'
 import { create } from 'zustand'
 import {
+  connectionFailureMessage,
   cleanDateFormat,
   cleanFirstDay,
   firstDayForLocale,
@@ -42,6 +43,7 @@ import {
   configureBackgroundSync,
   deleteSecret,
   ensureNotificationChannels,
+  getSecret,
   getSystemFirstDayOfWeek,
   mailCheckFinished,
   setInstantNotifications,
@@ -49,10 +51,12 @@ import {
   testImapConnection
 } from '../../modules/everybox-mail-native/src'
 import {
+  DEFAULT_GOOGLE_ANDROID_CLIENT_ID,
   forgetOAuthAccount,
   saveOAuthTokens,
   signInWithGooglePkce,
-  signInWithMicrosoftPkce
+  signInWithMicrosoftPkce,
+  type StoredOAuthTokens
 } from '../sync/oauthClients'
 import {
   getDateFormatContext,
@@ -154,19 +158,23 @@ export interface UndoToastState {
   onUndo?: () => void
 }
 
-export interface ConnectImapInput {
-  name: string
-  email: string
+/** How to sign in to an IMAP account. */
+export interface ImapSignIn {
   username?: string
   password: string
-  color: string
-  icon: AccountIconId
   imapHost: string
   imapPort: number
   imapSecure: boolean
   smtpHost: string
   smtpPort: number
   smtpSecure: boolean
+}
+
+export interface ConnectImapInput extends ImapSignIn {
+  name: string
+  email: string
+  color: string
+  icon: AccountIconId
 }
 
 export interface ConnectOAuthInput {
@@ -336,6 +344,10 @@ interface MobileAppState {
   selectAllThreads: (ids: string[]) => void
   connectImapAccount: (input: ConnectImapInput) => Promise<void>
   connectOAuthAccount: (input: ConnectOAuthInput) => Promise<void>
+  /** Checks and saves new sign-in details of a connected IMAP account; an empty password keeps the saved one */
+  updateImapAccount: (accountId: string, input: ImapSignIn) => Promise<void>
+  /** Signs in again to a connected Google or Microsoft account, keeping its mail */
+  reconnectOAuthAccount: (accountId: string) => Promise<void>
   connectCompanionAccounts: (input: {
     baseUrl: string
     credentials: CompanionCredentials
@@ -355,7 +367,8 @@ interface MobileAppState {
     allDay: boolean
     location?: string
     description?: string
-  }) => Promise<void>
+    recurrence?: string
+  }) => Promise<boolean>
   deleteCalendarEvent: (eventId: string) => Promise<void>
   /** Saves an edit to an event; false (with a message shown) when it could not be saved. */
   updateCalendarEvent: (eventId: string, edit: CalendarEventEdit) => Promise<boolean>
@@ -594,6 +607,43 @@ function demoCalendarItem(
   }
 }
 
+function refuseConnected(email: string): void {
+  const existing = listAccounts().find((a) => a.email.toLowerCase() === email)
+  if (existing) throw new Error(`${email} is already connected, as "${existing.name}". You can change its sign-in in Settings.`)
+}
+
+const signInWith = (provider: 'gmail' | 'microsoft', clientId: string): Promise<StoredOAuthTokens> =>
+  provider === 'gmail' ? signInWithGooglePkce(clientId) : signInWithMicrosoftPkce(clientId)
+
+const signedInAgain = (account: StoredAccount, clientId: string): StoredAccount => ({
+  ...account,
+  isEnabled: true,
+  oauthClientId: clientId.trim(),
+  syncStatus: 'syncing',
+  lastError: undefined,
+  syncError: undefined
+})
+
+/** Tries both mail servers and returns what an account stores about them; throws in plain words when one refuses. */
+async function checkImapSignIn(email: string, input: ImapSignIn) {
+  const servers = {
+    username: (input.username || email).trim(),
+    imapHost: input.imapHost.trim(),
+    imapPort: input.imapPort,
+    imapSecure: input.imapSecure,
+    smtpHost: input.smtpHost.trim(),
+    smtpPort: input.smtpPort,
+    smtpSecure: input.smtpSecure
+  }
+  const tested = await testImapConnection({ email, password: input.password, ...servers }).catch((err) => {
+    // The mail engine names its own time limit in every failure to connect
+    const raw = errorText(err).replace(/timeout -?\d+;?/, '')
+    const sending = servers.smtpHost !== servers.imapHost && raw.includes(servers.smtpHost)
+    throw new Error(connectionFailureMessage(raw, servers.imapHost, sending ? servers.smtpHost : servers.imapHost))
+  })
+  return { ...servers, specialFoldersJson: JSON.stringify(tested.specialFolders || { inbox: 'INBOX' }) }
+}
+
 /** What the queue on this device says about messages that did not go out yet, and the drafts waiting to be undone. */
 function outbox(): Pick<MobileAppState, 'failedSends' | 'draftSends'> {
   const waiting = Object.entries(useMobileStore.getState().draftSends).filter(([, state]) => state === 'waiting')
@@ -714,6 +764,20 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         const msg = err instanceof Error ? err.message : String(err)
         get().showToast(`Action failed: ${msg}`, undefined, 4500)
       })
+  }
+
+  /** Stores an account whose sign-in was just checked, and fetches its mail. */
+  const connected = async (account: StoredAccount, done = 'Connected'): Promise<void> => {
+    upsertAccount(account)
+    get().reloadFromDb()
+    set({ isSyncing: true })
+    try {
+      await syncSingleAccount(account)
+      get().reloadFromDb()
+      get().showToast(`${done} ${account.name}`, undefined, 2600)
+    } finally {
+      set({ isSyncing: false })
+    }
   }
 
   return {
@@ -1081,23 +1145,31 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         ]
       }))
       get().showToast(`Added "${opts.title}"`, undefined, 2200)
-      return
+      return true
     }
     const storedAccounts = listAccounts()
     const targetAcc = opts.accountId
       ? storedAccounts.find((a) => a.id === opts.accountId)
       : storedAccounts[0]
-    await createRemoteOrLocalEvent({
-      account: targetAcc,
-      title: opts.title,
-      startAt: opts.startAt,
-      endAt: opts.endAt,
-      allDay: opts.allDay,
-      location: opts.location,
-      description: opts.description
-    })
-    get().reloadFromDb()
-    get().showToast(`Added "${opts.title}"`, undefined, 2200)
+    try {
+      const stored = await createRemoteOrLocalEvent({
+        account: targetAcc,
+        title: opts.title,
+        startAt: opts.startAt,
+        endAt: opts.endAt,
+        allDay: opts.allDay,
+        location: opts.location,
+        description: opts.description,
+        recurrence: opts.recurrence
+      })
+      if (stored) get().reloadFromDb()
+      else void get().triggerCalendarSync()
+      get().showToast(`Added "${opts.title}"`, undefined, 2200)
+      return true
+    } catch (err) {
+      get().showToast(`The event was not saved. ${errorText(err)}`, undefined, 5000)
+      return false
+    }
   },
 
   deleteCalendarEvent: async (eventId) => {
@@ -1822,91 +1894,72 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
 
   connectImapAccount: async (input) => {
     const email = input.email.trim().toLowerCase()
-    const username = (input.username || email).trim()
-    const testRes = await testImapConnection({
-      email,
-      username,
-      password: input.password,
-      imapHost: input.imapHost.trim(),
-      imapPort: input.imapPort,
-      imapSecure: input.imapSecure,
-      smtpHost: input.smtpHost.trim(),
-      smtpPort: input.smtpPort,
-      smtpSecure: input.smtpSecure
-    })
+    refuseConnected(email)
+    const signIn = await checkImapSignIn(email, input)
 
     const accountId = `acc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
     await setSecret(secretKeyForAccount(accountId), input.password)
 
-    const newAccount: StoredAccount = {
+    await connected({
       id: accountId,
       provider: 'imap',
       name: input.name.trim() || email.split('@')[0],
       email,
-      username,
+      ...signIn,
       color: input.color,
       icon: input.icon,
       signatureHtml: '',
       isEnabled: true,
-      imapHost: input.imapHost.trim(),
-      imapPort: input.imapPort,
-      imapSecure: input.imapSecure,
-      smtpHost: input.smtpHost.trim(),
-      smtpPort: input.smtpPort,
-      smtpSecure: input.smtpSecure,
-      specialFoldersJson: JSON.stringify(testRes.specialFolders || { inbox: 'INBOX' }),
       calendarEnabled: true,
       syncStatus: 'syncing'
-    }
+    })
+  },
 
-    upsertAccount(newAccount)
-    get().reloadFromDb()
-
-    set({ isSyncing: true })
-    try {
-      await syncSingleAccount(newAccount)
-      get().reloadFromDb()
-      get().showToast(`Connected ${newAccount.name}`, undefined, 2600)
-    } finally {
-      set({ isSyncing: false })
-    }
+  updateImapAccount: async (accountId, input) => {
+    const account = listAccounts().find((a) => a.id === accountId)
+    if (!account || account.provider !== 'imap') throw new Error('This account is no longer connected.')
+    const key = secretKeyForAccount(accountId)
+    const password = input.password || (await getSecret(key))
+    if (!password) throw new Error('Enter the password.')
+    // Saved only after it worked, so a mistake never breaks an account that does
+    const signIn = await checkImapSignIn(account.email, { ...input, password })
+    if (input.password) await setSecret(key, input.password)
+    await connected({ ...account, ...signIn, isEnabled: true, syncStatus: 'syncing', lastError: undefined, syncError: undefined }, 'Saved')
   },
 
   connectOAuthAccount: async (input) => {
-    const tokens =
-      input.provider === 'gmail'
-        ? await signInWithGooglePkce(input.clientId)
-        : await signInWithMicrosoftPkce(input.clientId)
-
-    const email = tokens.email || `${input.provider}@user`
-    const accountId = `acc-${input.provider}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-    await saveOAuthTokens(accountId, tokens)
-
-    const newAccount: StoredAccount = {
-      id: accountId,
+    const tokens = await signInWith(input.provider, input.clientId)
+    const email = (tokens.email || `${input.provider}@user`).toLowerCase()
+    const existing = listAccounts().find((a) => a.email.toLowerCase() === email)
+    if (existing && existing.provider !== input.provider) refuseConnected(email)
+    const account: StoredAccount = existing ?? {
+      id: `acc-${input.provider}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       provider: input.provider,
       name: input.name?.trim() || tokens.displayName || email.split('@')[0],
       email,
       color: input.color,
       icon: input.icon,
       signatureHtml: '',
-      isEnabled: true,
-      oauthClientId: input.clientId.trim(),
       calendarEnabled: true,
+      isEnabled: true,
       syncStatus: 'syncing'
     }
+    await saveOAuthTokens(account.id, tokens)
+    await connected(signedInAgain(account, input.clientId))
+  },
 
-    upsertAccount(newAccount)
-    get().reloadFromDb()
-
-    set({ isSyncing: true })
-    try {
-      await syncSingleAccount(newAccount)
-      get().reloadFromDb()
-      get().showToast(`Connected ${newAccount.name}`, undefined, 2600)
-    } finally {
-      set({ isSyncing: false })
+  reconnectOAuthAccount: async (accountId) => {
+    const account = listAccounts().find((a) => a.id === accountId)
+    if (!account || (account.provider !== 'gmail' && account.provider !== 'microsoft')) {
+      throw new Error('This account is no longer connected.')
     }
+    const clientId = account.oauthClientId || (account.provider === 'gmail' ? DEFAULT_GOOGLE_ANDROID_CLIENT_ID : '')
+    const tokens = await signInWith(account.provider, clientId)
+    if (tokens.email && tokens.email.toLowerCase() !== account.email.toLowerCase()) {
+      throw new Error(`You signed in as ${tokens.email}. Sign in as ${account.email} to reconnect this account.`)
+    }
+    await saveOAuthTokens(account.id, tokens)
+    await connected(signedInAgain(account, clientId))
   },
 
   connectCompanionAccounts: async ({ baseUrl, credentials, accounts: desktopAccounts }) => {

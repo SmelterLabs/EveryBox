@@ -1,3 +1,16 @@
+export type EventAnswer = 'accepted' | 'tentative' | 'declined'
+
+/** What the person answered to a meeting, by their line in its guest list. Undefined for one they organize or have not answered. */
+export function eventAnswer(
+  attendees: ReadonlyArray<{ email: string; status?: string; organizer?: boolean }>,
+  ownEmail: string
+): EventAnswer | undefined {
+  const own = ownEmail.trim().toLowerCase()
+  const mine = attendees.find((a) => !a.organizer && own && a.email.trim().toLowerCase() === own)
+  const status = mine?.status?.toLowerCase()
+  return status === 'accepted' || status === 'tentative' || status === 'declined' ? status : undefined
+}
+
 /** The few fields of a calendar entry that deciding a time clash needs. */
 export interface ConflictCandidate {
   id: string
@@ -7,6 +20,8 @@ export interface ConflictCandidate {
   allDay?: boolean
   status?: string
   accountId?: string
+  attendees?: ReadonlyArray<{ email: string; status?: string; organizer?: boolean }>
+  accountEmail?: string
 }
 
 export interface ConflictWindow {
@@ -29,7 +44,7 @@ function normalizeTitle(title: string | undefined): string {
 }
 
 /**
- * The timed, uncancelled calendar entries that overlap a time window, earliest first. All-day
+ * The timed calendar entries, without cancelled and declined ones, that overlap a time window, earliest first. All-day
  * entries never clash, and an all-day or malformed window has no clashes. One rule for the desktop
  * bridge and the phone, so both warn about the same meetings.
  */
@@ -48,6 +63,7 @@ export function findTimeConflicts<T extends ConflictCandidate>(window: ConflictW
   return events
     .filter((ev) => {
       if (ev.allDay || ev.status === 'cancelled') return false
+      if (ev.attendees && eventAnswer(ev.attendees, ev.accountEmail || '') === 'declined') return false
       if (excluded.has(ev.id)) return false
       if (!(ev.startAt < window.endAt && ev.endAt > window.startAt)) return false
       if (

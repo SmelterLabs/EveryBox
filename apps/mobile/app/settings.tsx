@@ -52,6 +52,7 @@ import {
 } from '../src/ai/mobileAi'
 import { DEFAULT_GOOGLE_ANDROID_CLIENT_ID } from '../src/sync/oauthClients'
 import { systemFirstDay, useMobileStore } from '../src/store/useMobileStore'
+import { EmailStart } from '../src/components/EmailStart'
 import { useExtrasStore } from '../src/store/useExtrasStore'
 import { ScheduledMessagesSheet, SnippetManagerSheet, TrustedSendersSheet } from '../src/components/SettingsSheets'
 import { AutopilotSheet } from '../src/components/AutopilotSheet'
@@ -206,6 +207,18 @@ export default function SettingsScreen() {
   const [addingFeed, setAddingFeed] = useState(false)
   const [aiApiKeyInput, setAiApiKeyInput] = useState('')
   const [googleLoading, setGoogleLoading] = useState(false)
+  const reconnectOAuthAccount = useMobileStore((s) => s.reconnectOAuthAccount)
+  const [reconnectingId, setReconnectingId] = useState<string | null>(null)
+  const reconnect = async (accountId: string): Promise<void> => {
+    setReconnectingId(accountId)
+    try {
+      await reconnectOAuthAccount(accountId)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), undefined, 5000)
+    } finally {
+      setReconnectingId(null)
+    }
+  }
 
   const hasBuiltInGoogle = DEFAULT_GOOGLE_ANDROID_CLIENT_ID.length > 0
 
@@ -276,7 +289,8 @@ export default function SettingsScreen() {
         <Text style={[styles.title, { color: theme.textPrimary }]}>Accounts &amp; Settings</Text>
       </View>
 
-      <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + 32 }]}>
+      <ScrollView
+        keyboardShouldPersistTaps="handled" contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + 32 }]}>
         {/* 5-Theme Live Switcher */}
         <View style={styles.section}>
           <View style={styles.sectionHdr}>
@@ -722,6 +736,30 @@ export default function SettingsScreen() {
                       ]}
                     />
 
+                    {(acc.provider === 'imap' || acc.provider === 'gmail' || acc.provider === 'microsoft') && !acc.isDemo && (
+                      <Pressable
+                        disabled={reconnectingId !== null}
+                        onPress={() =>
+                          acc.provider === 'imap'
+                            ? router.push({ pathname: '/add-account', params: { accountId: acc.id } })
+                            : void reconnect(acc.id)
+                        }
+                        accessibilityRole="button"
+                        style={[
+                          styles.signInBtn,
+                          {
+                            backgroundColor: theme.bgMain,
+                            borderColor: theme.borderStrong,
+                            opacity: reconnectingId === acc.id ? 0.6 : 1
+                          }
+                        ]}
+                      >
+                        <Text style={[styles.accName, { color: theme.accentText }]}>
+                          {acc.provider === 'imap' ? 'Change password or servers' : 'Sign in again'}
+                        </Text>
+                      </Pressable>
+                    )}
+
                     <Text style={[styles.editorLabel, { color: theme.textSecondary }]}>Color</Text>
                     <View style={styles.swatchGrid}>
                       {COLOR_SWATCHES.map((hex) => {
@@ -852,6 +890,7 @@ export default function SettingsScreen() {
 
           {showAddAccount && (
             <>
+              <EmailStart theme={theme} onGoogle={hasBuiltInGoogle ? () => void handleOneTapGoogle() : undefined} />
               {hasBuiltInGoogle && (
                 <Pressable
                   disabled={googleLoading}
@@ -1322,6 +1361,7 @@ export default function SettingsScreen() {
 }
 
 const styles = StyleSheet.create({
+  signInBtn: { minHeight: 46, borderRadius: 10, borderWidth: 1, paddingHorizontal: 14, justifyContent: 'center' },
   container: { flex: 1 },
   topBar: {
     flexDirection: 'row',
