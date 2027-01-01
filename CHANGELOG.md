@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **EveryBox starts on minimal Linux systems:** The package did not ask for two system libraries it needs (`libasound2` and `libgbm1`), so on a system without them it installed but did not open. They are now installed along with EveryBox.
+
 ## [0.8.0] - 2026-12-31
 
 ### Added
