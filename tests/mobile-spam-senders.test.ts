@@ -239,6 +239,17 @@ describe('a conversation in several folders on the phone', () => {
     expect(raw.prepare("SELECT folder_role FROM messages WHERE id = 'g|filed'").get()).toEqual({ folder_role: 'archive' })
     expect(getSenderRules().map((r) => r.sender)).toEqual(['shop.example'])
   })
+
+  it('touches no message and no sender when none is in the folder it is shown in', () => {
+    const id = store('g', 'filed', 'a@shop.example', 'archive')
+    raw.prepare("UPDATE threads SET folder_role = 'custom', folder_name = 'Projects' WHERE id = ?").run(id)
+    reload()
+    state().markSpam([id], true)
+    const payload = JSON.parse((raw.prepare('SELECT payload_json AS p FROM offline_queue').get() as { p: string }).p)
+    expect(payload.targets).toEqual([])
+    expect(raw.prepare('SELECT folder_role FROM messages WHERE thread_id = ?').get(id)).toEqual({ folder_role: 'archive' })
+    expect(getSenderRules()).toEqual([])
+  })
 })
 
 describe('when something goes wrong', () => {

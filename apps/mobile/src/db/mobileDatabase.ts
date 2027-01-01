@@ -1373,19 +1373,21 @@ export function enqueueThreadMove(opts: {
 
 /**
  * Which messages of a conversation a move into or out of Junk takes: the Inbox ones in, the junk ones out, and without
- * any those of the folder it is shown in. Mail filed elsewhere is not carried along. Null for any other move.
+ * any those of the folder it is shown in. Mail filed elsewhere is not carried along, not even when that leaves nothing
+ * to move. Null for any other move.
  */
 function messagesMovedThroughJunk(thread: ThreadFolderSnapshot, targetRole: MobileFolderRole): string[] | null {
   if (targetRole !== 'junk' && thread.folderRole !== 'junk') return null
   const first = targetRole === 'junk' ? 'inbox' : 'junk'
   const inFirst = thread.messages.filter((m) => m.folderRole === first)
+  const nameOf = (f: { folderName: string | null }): string => (f.folderName || '').toLowerCase()
   const found =
     inFirst.length > 0
       ? inFirst
       : thread.messages.filter(
-          (m) => m.folderRole === thread.folderRole && (m.folderRole !== 'custom' || m.folderName === thread.folderName)
+          (m) => m.folderRole === thread.folderRole && (m.folderRole !== 'custom' || nameOf(m) === nameOf(thread))
         )
-  return found.length > 0 ? found.map((m) => m.id) : null
+  return found.map((m) => m.id)
 }
 
 /** Who wrote the messages that Spam or Not spam moves, oldest first. */
