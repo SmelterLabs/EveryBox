@@ -57,7 +57,7 @@ export const UndoFuseSnackbar: React.FC<UndoFuseSnackbarProps> = ({ bottomOffset
         ]}
       >
         <Text
-          numberOfLines={1}
+          numberOfLines={3}
           style={[styles.message, { color: theme.textPrimary }]}
         >
           {toast.message}

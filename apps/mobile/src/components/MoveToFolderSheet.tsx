@@ -297,7 +297,7 @@ export const MoveToFolderSheet: React.FC<{
                 }}
                 accessibilityRole="button"
                 accessibilityLabel={`${spamAction.label}. ${spamAction.detail}`}
-                style={styles.row}
+                style={[styles.row, { paddingLeft: 14 }]}
               >
                 <ShieldAlert size={18} color={theme.textSecondary} strokeWidth={2} />
                 <View style={styles.spamText}>
