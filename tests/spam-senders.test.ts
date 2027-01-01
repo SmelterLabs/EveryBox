@@ -10,6 +10,14 @@ import { SyncManager, type ThreadMutationSnapshot } from '../src/main/mail/sync-
 import type { SecretStore } from '../src/main/security/secrets'
 import type { Account, Message } from '../src/shared/types'
 
+// Gmail's own calls, as far as these tests make any
+const gmailCalls = vi.hoisted(() => ({ modify: (_args: unknown): void => undefined }))
+vi.mock('../src/main/mail/gmail-oauth', async (original) => ({ ...(await original<object>()), getAuthorizedGoogleClient: () => ({}) }))
+vi.mock('../src/main/mail/google-apis', async (original) => ({
+  ...(await original<object>()),
+  createGmailClient: () => ({ users: { messages: { modify: async (args: unknown) => gmailCalls.modify(args) } } })
+}))
+
 const T0 = Date.UTC(2026, 11, 1)
 const ACC = 'acc-1'
 
@@ -141,6 +149,22 @@ describe('Spam', () => {
     mail('reply', 'me@work.example', { threadId: thread, isSent: true, folderRole: 'sent', folderName: 'Sent', date: T0 + 5 })
     expect(markSpam(db, [thread], true, T0 + 10).change.added.map((r) => r.sender)).toEqual(['shop.example'])
   })
+
+  it('takes only the Inbox messages of a Gmail conversation, and Undo only those back', async () => {
+    const g = { accountId: 'acc-2', threadId: 'acc-2|talk' } as const
+    const thread = mail('new', 'a@shop.example', g)
+    mail('filed', 'a@shop.example', { ...g, folderRole: 'archive', folderName: 'Archive', date: T0 - 5000 })
+    mail('mine', 'me@gmail.com', { ...g, isSent: true, folderRole: 'sent', folderName: 'Sent', date: T0 - 4000 })
+    mail('binned', 'a@shop.example', { ...g, folderRole: 'trash', folderName: 'Trash', date: T0 - 6000 })
+    const roles = () => Object.fromEntries(db.getThreadMetadata(thread, { includeDuplicates: true })!.messages.map((m) => [m.remoteId, m.folderRole]))
+    const before = roles()
+    const { change, snapshots } = markSpam(db, [thread], true, T0 + 10)
+    expect(snapshots[0]).toMatchObject({ partial: true, messageRemoteIds: ['r-new'] })
+    expect(roles()).toEqual({ ...before, 'r-new': 'junk' })
+    undoSpam(db, sync, [{ id: thread, folderRole: 'inbox', folderName: 'Inbox' }], change, true)
+    expect(remote[0].snapshots?.[0].messageRemoteIds).toEqual(['r-new'])
+    expect(roles()).toEqual(before)
+  })
 })
 
 describe('Not spam', () => {
@@ -204,6 +228,27 @@ describe('around a sync', () => {
     expect(db.getRawKv(`sender_judged:${ACC}`)).toContain('later@mail.example')
     db.deleteAccount(ACC)
     expect(db.getRawKv(`sender_judged:${ACC}`)).toBeNull()
+  })
+})
+
+describe('what Gmail is told', () => {
+  it('names the messages, never the whole conversation', async () => {
+    const calls: unknown[] = []
+    gmailCalls.modify = (args) => void calls.push(args)
+    const secrets = { get: () => null, has: () => false } as unknown as SecretStore
+    const manager = new SyncManager(db, secrets, () => undefined)
+    const thread = mail('new', 'a@shop.example', { accountId: 'acc-2', threadId: 'acc-2|talk' })
+    const send = async (spam: boolean): Promise<void> => {
+      const { threadIds, snapshots } = markSpam(db, [thread], spam)
+      await manager.syncThreadMutationToRemote(threadIds, 'move', spam ? 'junk' : 'inbox', snapshots)
+    }
+    await send(true)
+    await send(false)
+    manager.stop()
+    expect(calls).toEqual([
+      { userId: 'me', id: 'r-new', requestBody: { addLabelIds: ['SPAM'], removeLabelIds: ['INBOX'] } },
+      { userId: 'me', id: 'r-new', requestBody: { addLabelIds: ['INBOX'], removeLabelIds: ['SPAM'] } }
+    ])
   })
 })
 

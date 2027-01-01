@@ -970,6 +970,7 @@ export function deleteAccountById(accountId: string): void {
     // Calendar events have no foreign key to the account, so they are removed with it here
     db.runSync('DELETE FROM calendar_events WHERE account_id = ?;', [accountId])
     db.runSync('DELETE FROM accounts WHERE id = ?;', [accountId])
+    db.runSync('DELETE FROM kv_settings WHERE key = ?;', [`senderJudged:${accountId}`])
     rebuildContactsCache(db)
   })
 }
@@ -1300,6 +1301,8 @@ export function enqueueThreadMove(opts: {
   targetFolderName?: string | null
   /** The person said the mail is spam (true) or is not (false), and the mail service is told so */
   spam?: boolean
+  /** How long the move can still be undone; until then it is not sent, whoever syncs */
+  holdMs?: number
 }): { queueId: string; snapshot: ThreadFolderSnapshot | null } {
   const db = getMobileDb()
   const now = Date.now()
@@ -1314,9 +1317,14 @@ export function enqueueThreadMove(opts: {
     snapshot = snapshotThreadFolders(db, opts.threadId)
     // Into Junk go the Inbox messages, and out of it the junk ones, so mail filed elsewhere is not carried along
     const from = opts.targetRole === 'junk' ? 'inbox' : snapshot?.folderRole === 'junk' ? 'junk' : null
-    const only = from && snapshot?.messages.some((m) => m.folderRole === from) ? from : null
+    const role = from && snapshot?.messages.some((m) => m.folderRole === from) ? from : null
+    const moving = role
+      ? `folder_role = '${role}'`
+      : snapshot?.messages.some((m) => m.folderRole !== 'sent')
+        ? "folder_role != 'sent'"
+        : '1 = 1'
     const msgs = db.getAllSync<{ remote_uid: number; remote_id: string; remote_folder: string }>(
-      `SELECT remote_uid, remote_id, remote_folder FROM messages WHERE thread_id = ?${only ? ` AND folder_role = '${only}'` : ''};`,
+      `SELECT remote_uid, remote_id, remote_folder FROM messages WHERE thread_id = ?${from ? ` AND ${moving}` : ''};`,
       [opts.threadId]
     )
     const payload = JSON.stringify({
@@ -1337,23 +1345,15 @@ export function enqueueThreadMove(opts: {
       storedName,
       opts.threadId
     ])
-    const nonSent = db.getFirstSync<{ cnt: number }>(
-      "SELECT COUNT(*) AS cnt FROM messages WHERE thread_id = ? AND folder_role != 'sent';",
-      [opts.threadId]
-    )
     db.runSync(
-      only
-        ? `UPDATE messages SET folder_role = ?, folder_name = ? WHERE thread_id = ? AND folder_role = '${only}';`
-        : (nonSent?.cnt ?? 0) > 0
-          ? "UPDATE messages SET folder_role = ?, folder_name = ? WHERE thread_id = ? AND folder_role != 'sent';"
-          : 'UPDATE messages SET folder_role = ?, folder_name = ? WHERE thread_id = ?;',
+      `UPDATE messages SET folder_role = ?, folder_name = ? WHERE thread_id = ? AND ${moving};`,
       [opts.targetRole, storedName, opts.threadId]
     )
 
     db.runSync(
       `INSERT INTO offline_queue (id, account_id, entity_type, entity_id, action, payload_json, status, attempts, next_retry_at, send_after, created_at)
-       VALUES (?, ?, 'thread', ?, 'move', ?, 'pending', 0, 0, 0, ?);`,
-      [queueId, opts.accountId, opts.threadId, payload, now]
+       VALUES (?, ?, 'thread', ?, 'move', ?, 'pending', 0, 0, ?, ?);`,
+      [queueId, opts.accountId, opts.threadId, payload, opts.holdMs ? now + opts.holdMs : 0, now]
     )
     db.runSync(
       `INSERT INTO mutation_guards (guard_key, account_id, folder_role, folder_name, is_deleted, is_read, is_starred, queue_id, recorded_at, expires_at)
@@ -1401,33 +1401,45 @@ export function loadSenderFacts(threadId: string): ArrivedMessage[] {
  * On IMAP a moved message is a new one in the folder it went to. Once that one is stored, this removes the row that
  * stood for it since the move: filed here in a folder it is not in on the server.
  */
-export function forgetMovedCopies(accountId: string, arrived: Array<{ messageId: string; folderRole: string; folderPath: string }>): void {
+export function forgetMovedCopies(
+  accountId: string,
+  arrived: Array<{ messageId: string; fromEmail: string; folderRole: string; folderPath: string }>
+): void {
   const db = getMobileDb()
   db.withTransactionSync(() => {
+    const touched: string[] = []
     for (const m of arrived) {
       if (!m.messageId) continue
-      db.runSync(
-        'DELETE FROM messages WHERE account_id = ? AND message_id_header = ? AND folder_role = ? AND remote_folder <> ?;',
-        [accountId, m.messageId, m.folderRole, m.folderPath]
+      // Anyone can reuse a Message-ID, so a copy also has the same sender
+      const copies = db.getAllSync<{ id: string; thread_id: string }>(
+        `SELECT id, thread_id FROM messages
+         WHERE account_id = ? AND message_id_header = ? AND LOWER(from_email) = ? AND folder_role = ? AND remote_folder <> ?;`,
+        [accountId, m.messageId, m.fromEmail.toLowerCase(), m.folderRole, m.folderPath]
       )
+      for (const copy of copies) {
+        db.runSync('DELETE FROM messages WHERE id = ?;', [copy.id])
+        touched.push(copy.thread_id)
+      }
     }
+    recomputeThreadsFromMessages(db, touched)
   })
 }
 
-/**
- * What is stored as being in an account's Junk, by the id the mail service gives each message. `moving` is mail that
- * was filed here a moment ago, which the service may not have in Junk yet.
- */
-export function listStoredJunk(accountId: string, now = Date.now()): Array<{ remoteId: string; moving: boolean }> {
+/** The Junk of a Microsoft account as it was read from there, by message id; not what was only filed in Junk here. */
+export function listStoredJunk(accountId: string): string[] {
   return getMobileDb()
-    .getAllSync<{ remote_id: string; moving: number }>(
-      `SELECT remote_id, EXISTS (
-         SELECT 1 FROM mutation_guards WHERE guard_key = 'thread:' || thread_id AND (expires_at IS NULL OR expires_at >= ?)
-       ) AS moving
-       FROM messages WHERE account_id = ? AND folder_role = 'junk';`,
-      [now, accountId]
+    .getAllSync<{ remote_id: string }>(
+      `SELECT remote_id FROM messages
+       WHERE account_id = ? AND folder_role = 'junk' AND thread_id = account_id || '::junk-' || remote_id;`,
+      [accountId]
     )
-    .map((r) => ({ remoteId: r.remote_id, moving: Number(r.moving) === 1 }))
+    .map((r) => r.remote_id)
+}
+
+/** Lets a move go out that was held back while it could be undone. */
+export function releaseQueuedMoves(queueIds: readonly string[]): void {
+  const db = getMobileDb()
+  for (const id of queueIds) db.runSync('UPDATE offline_queue SET send_after = 0 WHERE id = ?;', [id])
 }
 
 /** Undo of a queued move: drops the queue entry and its guard and files every message where it was. */

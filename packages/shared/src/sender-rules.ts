@@ -107,10 +107,20 @@ export function senderRuleChange(before: readonly SenderRule[], after: readonly 
   return { added: after.filter((r) => !before.includes(r)), removed: before.filter((r) => !after.includes(r)) }
 }
 
+// Whether two entries can be about the same mail: equal, or one within the other's domain
+function overlap(a: string, b: string): boolean {
+  if (a.includes('@') && b.includes('@')) return a === b
+  const [x, y] = [domainOf(a), domainOf(b)]
+  return x === y || x.endsWith(`.${y}`) || y.endsWith(`.${x}`)
+}
+
 /** Takes back a change, and leaves alone what was decided about the same sender since. */
 export function undoSenderRuleChange(rules: readonly SenderRule[], change: SenderRuleChange): SenderRule[] {
-  const kept = rules.filter((r) => !change.added.some((a) => a.sender === r.sender && a.since === r.since))
-  return [...change.removed.filter((r) => !kept.some((k) => k.sender === r.sender)), ...kept]
+  const undone = rules.filter((r) => change.added.some((a) => a.sender === r.sender && a.since === r.since))
+  const kept = rules.filter((r) => !undone.includes(r))
+  // Only what one of these replaced comes back: when it is gone, somebody decided about the sender again
+  const back = change.removed.filter((r) => undone.some((u) => overlap(u.sender, r.sender)))
+  return [...back.filter((r) => !kept.some((k) => k.sender === r.sender)), ...kept]
 }
 
 /** What the list says about a message: an address counts before a domain, and a sub-domain before its parent. */
@@ -185,7 +195,7 @@ export function judgedKeys(stored: string | null | undefined): Set<string> {
 
 /** What the list of senders says about one of them. */
 export function senderRuleMeaning(rule: SenderRule): string {
-  return rule.action === 'allow' ? 'Stays out of Junk' : rule.forgedOnly ? 'Forged mail goes to Junk' : 'Goes to Junk'
+  return rule.action === 'allow' ? 'Proven mail stays out of Junk' : rule.forgedOnly ? 'Forged mail goes to Junk' : 'Goes to Junk'
 }
 
 /** What the person reads after Spam or Not spam. */

@@ -76,8 +76,19 @@ export function removeSenderRule(sender: string): SenderRule[] {
   return getSenderRules()
 }
 
-/** Tells the desktop what was decided here, then takes its list, which is the one that counts. */
-export async function shareSenderRules(account: StoredAccount): Promise<void> {
+let sharing: Promise<void> = Promise.resolve()
+
+/**
+ * Tells the desktop what was decided here, then takes its list, which is the one that counts. One at a time: a slow
+ * answer must not replace what a later one brought.
+ */
+export function shareSenderRules(account: StoredAccount): Promise<void> {
+  const mine = sharing.then(() => shareNow(account))
+  sharing = mine.catch(() => undefined)
+  return mine
+}
+
+async function shareNow(account: StoredAccount): Promise<void> {
   const told = readUntold()
   const entries = Object.entries(told)
   const answer = await companionSenderRules(

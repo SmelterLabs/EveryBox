@@ -1354,6 +1354,7 @@ describe('6. PR Review Regression Fixes: Autopilot delete toasts, intranet/IPv6 
         pairingExpiresAt: null
       }),
       getContactCount: vi.fn().mockResolvedValue(0),
+      listSenderRules: vi.fn().mockResolvedValue([]),
       copyMcpConfig: vi.fn().mockResolvedValue(undefined)
     }
 

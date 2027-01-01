@@ -54,6 +54,7 @@ const T0 = Date.UTC(2026, 11, 1)
 const SPECIAL = { inbox: 'INBOX', junk: 'Junk', trash: 'Trash' }
 const requests: { method: string; path: string; body?: unknown }[] = []
 let graphJunk: { id: string; from: string; headers: string }[] = []
+let refuses: (path: string) => number | undefined = () => undefined
 
 function store(accountId: string, name: string, from: string, folderRole = 'inbox', verified: boolean | undefined = true): string {
   const threadId = `${accountId}::${name}`
@@ -69,6 +70,11 @@ const account = (id: string) => db.listAccounts().find((a) => a.id === id)!
 const roleOf = (threadId: string) =>
   (raw.prepare('SELECT folder_role AS r FROM threads WHERE id = ?').get(threadId) as { r: string } | undefined)?.r
 const state = () => useMobileStore.getState()
+/** The time for Undo is over, and what was held back goes out. */
+const sent = async (accountId: string) => {
+  raw.exec('UPDATE offline_queue SET send_after = 0;')
+  return flushAccountQueue(accountId)
+}
 const reload = () => useMobileStore.setState({ threads: db.loadThreadsForUi(db.listAccounts()) })
 
 /** What the native engine finds on the server: new messages, each in its folder. */
@@ -125,10 +131,13 @@ beforeEach(async () => {
   desktop.companionSenderRules.mockResolvedValue([])
   requests.length = 0
   graphJunk = []
+  refuses = () => undefined
   vi.stubGlobal('fetch', async (url: unknown, init?: RequestInit) => {
     const path = String(url).replace(/^.*?\/me(?=\/)/, '')
     requests.push({ method: init?.method ?? 'GET', path, body: init?.body ? JSON.parse(String(init.body)) : undefined })
     const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200 })
+    const refused = refuses(path)
+    if (refused) return new Response('{}', { status: refused })
     if (path.startsWith('/mailFolders/junkemail/messages')) return json({ value: graphJunk.map((m) => ({ id: m.id })) })
     if (path.startsWith('/mailFolders/inbox/messages/delta')) return json({ value: [], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/next' })
     const junked = graphJunk.find((m) => path.startsWith(`/messages/${m.id}?`))
@@ -166,12 +175,12 @@ describe('Spam and Not spam on the phone', () => {
     const id = store('g', 'deal', 'a@shop.example')
     reload()
     state().markSpam([id], true)
-    expect(await flushAccountQueue('g')).toEqual({ flushed: 1, errors: [] })
+    expect(await sent('g')).toEqual({ flushed: 1, errors: [] })
     state().markSpam([id], false)
-    await flushAccountQueue('g')
-    expect(requests.map((r) => r.body)).toEqual([
-      { addLabelIds: ['SPAM'], removeLabelIds: ['INBOX'] },
-      { addLabelIds: ['INBOX'], removeLabelIds: ['SPAM', 'TRASH'] }
+    await sent('g')
+    expect(requests).toMatchObject([
+      { path: expect.stringMatching(/\/messages\/deal\/modify$/), body: { addLabelIds: ['SPAM'], removeLabelIds: ['INBOX'] } },
+      { path: expect.stringMatching(/\/messages\/deal\/modify$/), body: { addLabelIds: ['INBOX'], removeLabelIds: ['SPAM'] } }
     ])
   })
 
@@ -180,7 +189,7 @@ describe('Spam and Not spam on the phone', () => {
     const id = store('m', 'deal', 'a@shop.example')
     reload()
     state().markSpam([id], true)
-    expect(await flushAccountQueue('m')).toEqual({ flushed: 1, errors: [] })
+    expect(await sent('m')).toEqual({ flushed: 1, errors: [] })
     expect(requests.map((r) => r.path)).toEqual(['/messages/deal/reportMessage', '/messages/deal/move'])
     expect(requests[1].body).toEqual({ destinationId: 'junkemail' })
     warn.mockRestore()
@@ -190,7 +199,7 @@ describe('Spam and Not spam on the phone', () => {
     const id = store('i', 'deal', 'a@shop.example')
     reload()
     state().markSpam([id], true)
-    expect(await flushAccountQueue('i')).toEqual({ flushed: 1, errors: [] })
+    expect(await sent('i')).toEqual({ flushed: 1, errors: [] })
     expect(native.applyImapMutations).toHaveBeenCalledWith(expect.anything(), 'archive', 'INBOX', [5], 'Junk')
   })
 
@@ -200,10 +209,46 @@ describe('Spam and Not spam on the phone', () => {
     state().markSpam([id], true)
     expect(getSenderRules()).toEqual([])
     expect(state().toast?.message).toContain('shop.example')
-    await flushAccountQueue('c')
+    await sent('c')
     expect(desktop.moveCompanionThreads).toHaveBeenCalledWith(
       expect.objectContaining({ desktopThreadIds: ['deal'], folderRole: 'junk', spam: true })
     )
+  })
+})
+
+describe('when something goes wrong', () => {
+  it('does not send a move that can still be undone, whoever syncs', async () => {
+    const id = store('i', 'deal', 'a@shop.example')
+    reload()
+    serverHas([])
+    state().markSpam([id], true)
+    await syncSingleAccount(account('i'))
+    expect(native.applyImapMutations).not.toHaveBeenCalled()
+    state().triggerUndo()
+    expect(roleOf(id)).toBe('inbox')
+    // Once the time is over it goes out at once
+    state().markSpam([id], true)
+    state().dismissToast()
+    await vi.waitFor(() => expect(native.applyImapMutations).toHaveBeenCalledOnce())
+  })
+
+  it('keeps mail on the phone that Microsoft refused to move', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const id = store('m', 'deal', 'a@shop.example')
+    reload()
+    state().markSpam([id], true)
+    refuses = (path) => (path.endsWith('/move') ? 400 : undefined)
+    expect((await sent('m')).errors).toHaveLength(1)
+    await syncSingleAccount(account('m'))
+    expect(roleOf(id)).toBeDefined()
+    warn.mockRestore()
+  })
+
+  it('goes on after a try that stopped halfway', async () => {
+    const id = store('m', 'deal', 'a@shop.example')
+    db.enqueueThreadMove({ accountId: 'm', threadId: id, targetRole: 'junk' })
+    refuses = (path) => (path.endsWith('/move') ? 404 : undefined)
+    expect(await sent('m')).toEqual({ flushed: 1, errors: [] })
   })
 })
 
@@ -248,10 +293,31 @@ describe('mail that arrives on the phone', () => {
     const id = store('i', 'deal', 'a@shop.example')
     reload()
     state().markSpam([id], true)
+    await sent('i')
     serverHas([{ uid: 41, name: 'deal', from: 'a@shop.example', folder: 'junk', passes: true, at: T0 }])
     await syncSingleAccount(account('i'))
     expect(raw.prepare("SELECT id, folder_role FROM messages WHERE account_id = 'i'").all()).toEqual([{ id: 'i|Junk|8|41', folder_role: 'junk' }])
     expect(roleOf(id)).toBe('junk')
+  })
+
+  it('keeps mail whose Message-ID somebody else used', async () => {
+    const id = store('i', 'deal', 'a@shop.example')
+    reload()
+    state().markSpam([id], true)
+    await sent('i')
+    serverHas([{ uid: 42, name: 'deal', from: 'x@other.example', folder: 'junk', passes: false }])
+    await syncSingleAccount(account('i'))
+    expect(roleOf(id)).toBe('junk')
+    expect(raw.prepare("SELECT COUNT(*) AS n FROM messages WHERE account_id = 'i'").get()).toEqual({ n: 2 })
+  })
+
+  it('forgets an account’s sorted mail with the account', async () => {
+    rules([{ sender: 'shop.example', action: 'block', since: T0 }])
+    serverHas([{ uid: 11, name: 'spam', from: 'x@shop.example', folder: 'inbox', passes: true }])
+    await syncSingleAccount(account('i'))
+    expect(db.getKvSetting('senderJudged:i')).toContain('spam@mail.example')
+    db.deleteAccountById('i')
+    expect(db.getKvSetting('senderJudged:i')).toBeNull()
   })
 
   it('reads Junk of a Microsoft account, and drops what left it', async () => {

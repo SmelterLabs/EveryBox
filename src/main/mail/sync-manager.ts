@@ -42,6 +42,7 @@ import {
   GMAIL_BATCH_MAX_REQUESTS,
   type GmailBatchThreadRequest,
   insertGmailRawMessage,
+  modifyGmailMessages,
   modifyGmailThread,
   renameGmailLabel,
   sendGmailMessage,
@@ -469,6 +470,15 @@ export function classifyRemoteMutationError(
 
 // The messages a queued change names to the server (see messagesActedOn). Gmail moves whole conversations,
 // so only its deletes are narrowed.
+// Spam, Not spam and their Undo name the messages they mean; on Gmail the rest of the conversation is not touched
+function movesSomeThroughJunk(
+  snap: ThreadMutationSnapshot | null,
+  action: RemoteMutationAction,
+  targetRole: Folder['role'] | undefined
+): boolean {
+  return Boolean(snap?.partial) && action === 'move' && targetRole !== 'trash' && (targetRole === 'junk' || snap?.folderRole === 'junk')
+}
+
 function mutationMessages(
   provider: Account['provider'],
   action: RemoteMutationAction,
@@ -2237,6 +2247,7 @@ export class SyncManager {
       }
     }
     const { action, targetRole, targetFolderName } = item
+    if (movesSomeThroughJunk(snap, action, targetRole)) return null
 
     if (action === 'archive' || (action === 'move' && targetRole === 'archive')) {
       return { id: item.id, kind: 'modify', remoteThreadId, addLabelIds: [], removeLabelIds: ['INBOX'] }
@@ -2409,7 +2420,23 @@ export class SyncManager {
       const remoteThreadId = item.threadId.split('|')[1]
       if (!remoteThreadId) throw new Error('Missing remote thread ID.')
 
-      if (action === 'archive' || (action === 'move' && targetRole === 'archive')) {
+      if (movesSomeThroughJunk(snap, action, targetRole)) {
+        const label =
+          targetRole === 'junk'
+            ? 'SPAM'
+            : targetRole === 'inbox'
+              ? 'INBOX'
+              : targetRole === 'custom' && targetFolderName
+                ? this.db.getFolderByName(account.id, targetFolderName)?.remoteId
+                : undefined
+        await modifyGmailMessages(
+          auth,
+          messageRemoteIds.filter((id) => !id.startsWith('local-draft-')),
+          label ? [label] : [],
+          ['INBOX', 'SPAM'].filter((l) => l !== label),
+          account.id
+        )
+      } else if (action === 'archive' || (action === 'move' && targetRole === 'archive')) {
         await modifyGmailThread(auth, remoteThreadId, [], ['INBOX'], account.id)
       } else if (action === 'delete') {
         // Named one by one: the server can hold more of the conversation than is stored here

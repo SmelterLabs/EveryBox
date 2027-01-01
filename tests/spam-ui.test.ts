@@ -69,7 +69,7 @@ describe('the list in Settings', () => {
     await act(async () => root.render(React.createElement(SenderRulesList)))
     const rows = () => [...box.querySelectorAll('li')].map((li) => li.textContent)
     expect(rows()).toEqual([
-      'friend.exampleStays out of JunkRemove',
+      'friend.exampleProven mail stays out of JunkRemove',
       'bank.exampleForged mail goes to JunkRemove',
       'shop.exampleGoes to JunkRemove'
     ])

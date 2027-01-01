@@ -7099,13 +7099,14 @@ export class GlassmailDB {
     for (const tid of [...this.trashedBefore.keys()].slice(0, -1000)) this.trashedBefore.delete(tid)
   }
 
-  moveThreads(threadIds: string[], folderRole: Folder['role'], folderName?: string, opts?: { undo?: boolean }): void {
+  /** `stay` are messages of these conversations that are left where they are. */
+  moveThreads(threadIds: string[], folderRole: Folder['role'], folderName?: string, opts?: { undo?: boolean; stay?: readonly string[] }): void {
     if (threadIds.length === 0) return
     const uniqueThreadIds = Array.from(new Set(threadIds))
     const name = folderName || folderRole.charAt(0).toUpperCase() + folderRole.slice(1)
 
     this.runInTransaction(() => {
-      const stay = new Set(opts?.undo ? uniqueThreadIds.flatMap((tid) => [...this.messagesTrashedBefore(tid)]) : [])
+      const stay = new Set([...(opts?.stay ?? []), ...(opts?.undo ? uniqueThreadIds.flatMap((tid) => [...this.messagesTrashedBefore(tid)]) : [])])
       const planByThread = this.planThreadMessageMoves(uniqueThreadIds, folderRole, stay)
       if (folderRole === 'trash') this.rememberTrashed(uniqueThreadIds)
 

@@ -92,6 +92,8 @@ describe('marking mail', () => {
     ])
     const later = decideSender(after, { email: 'a@shop.example', verified: true }, true, ME, 9)
     expect(undoSenderRuleChange(later, change)).toEqual(later)
+    // Removed in Settings meanwhile: it stays removed
+    expect(undoSenderRuleChange([block('other.example')], change)).toEqual([block('other.example')])
   })
 })
 

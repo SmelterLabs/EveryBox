@@ -151,26 +151,30 @@ function toStoredMessage(
   }
 }
 
-const JUNK_LIMIT = 25
+const JUNK_LISTED = 100
+const JUNK_DOWNLOADED = 25
 
-/** The newest mail in Junk that is not stored yet, and the ids of all of it when that is no more than is read here. */
+/**
+ * Mail in Junk that is not stored yet, newest first and a part at a time, and the ids of all of it when that is no more
+ * than is listed here.
+ */
 export async function fetchMicrosoftJunk(
   accountId: string,
   stored: ReadonlySet<string>
 ): Promise<{ messages: GmailNormalizedMessage[]; allIds: string[] | null }> {
   const list = await graphFetch<{ value?: Array<{ id?: string }> }>(
     accountId,
-    `/mailFolders/junkemail/messages?$top=${JUNK_LIMIT}&$orderby=receivedDateTime%20desc&$select=id`
+    `/mailFolders/junkemail/messages?$top=${JUNK_LISTED}&$orderby=receivedDateTime%20desc&$select=id`
   )
   const ids = (list.value || []).flatMap((m) => (m.id ? [m.id] : []))
   const messages: GmailNormalizedMessage[] = []
-  for (const id of ids.filter((i) => !stored.has(i))) {
+  for (const id of ids.filter((i) => !stored.has(i)).slice(0, JUNK_DOWNLOADED)) {
     const m = await graphFetch<GraphMessage>(accountId, `/messages/${encodeURIComponent(id)}?$select=${MESSAGE_FIELDS}`)
     if (m.id && m.from?.emailAddress?.address) {
       messages.push(toStoredMessage({ ...m, id: m.id }, { ...m.from.emailAddress, address: m.from.emailAddress.address }, 'junk'))
     }
   }
-  return { messages, allIds: ids.length < JUNK_LIMIT ? ids : null }
+  return { messages, allIds: ids.length < JUNK_LISTED ? ids : null }
 }
 
 /** Files messages in Junk or the Inbox. With `report`, Microsoft's filter is told that the person said so. */
@@ -192,6 +196,9 @@ export async function moveMicrosoftMessages(
     await graphFetch(accountId, `${path}/move`, {
       method: 'POST',
       body: JSON.stringify({ destinationId: to === 'junk' ? 'junkemail' : 'inbox' })
+    }).catch((err) => {
+      // A moved message has a new id, so after a try that stopped halfway this one is where it should be
+      if ((err as { status?: number })?.status !== 404) throw err
     })
   }
 }

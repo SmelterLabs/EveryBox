@@ -73,7 +73,7 @@ import {
 import {
   applyGmailMutation,
   applyGmailThreadMutation,
-  moveGmailThread,
+  moveGmailMessages,
   deleteGmailDraftMessage,
   fetchGmailDraftContent,
   fetchGmailSenderHeaders,
@@ -312,19 +312,13 @@ async function flushMicrosoftMutationRun(
 
 async function moveBetweenInboxAndJunk(
   account: StoredAccount,
-  threadId: string,
   targets: Array<{ uid?: number; remoteId?: string; folderPath?: string }>,
   to: 'junk' | 'inbox',
   report: boolean
 ): Promise<void> {
-  if (account.provider === 'gmail') {
-    await moveGmailThread(account.id, threadId.slice(threadId.indexOf('::') + 2), to)
-    return
-  }
-  if (account.provider === 'microsoft') {
-    await moveMicrosoftMessages(account.id, targets.flatMap((t) => (t.remoteId ? [t.remoteId] : [])), to, report)
-    return
-  }
+  const remoteIds = targets.flatMap((t) => (t.remoteId ? [t.remoteId] : []))
+  if (account.provider === 'gmail') return moveGmailMessages(account.id, remoteIds, to)
+  if (account.provider === 'microsoft') return moveMicrosoftMessages(account.id, remoteIds, to, report)
   const folders = parseSpecialFolders(account.specialFoldersJson)
   const destination = to === 'junk' ? folders.junk : folders.inbox || 'INBOX'
   if (!destination) throw new Error('This account has no Junk folder, so the message was left where it is.')
@@ -584,7 +578,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           if (payload.targetRole !== 'junk' && payload.targetRole !== 'inbox') {
             throw new Error('This account cannot be moved to that folder from this device.')
           }
-          await moveBetweenInboxAndJunk(account, item.entityId, payload.targets || [], payload.targetRole, payload.spam !== undefined)
+          await moveBetweenInboxAndJunk(account, payload.targets || [], payload.targetRole, payload.spam !== undefined)
           markQueueItemComplete(item.id)
           flushed += 1
           continue
@@ -1342,13 +1336,13 @@ async function syncAccountNow(
         updateMessagesByRemoteId(account.id, res.flagUpdates)
       }
       const storedJunk = listStoredJunk(account.id)
-      const junk = await fetchMicrosoftJunk(account.id, new Set(storedJunk.map((m) => m.remoteId))).catch((err) => {
+      const junk = await fetchMicrosoftJunk(account.id, new Set(storedJunk)).catch((err) => {
         console.warn('[EveryBox] Junk could not be read:', err instanceof Error ? err.message : String(err))
         return { messages: [], allIds: null }
       })
       if (junk.allIds) {
         const inJunk = new Set(junk.allIds)
-        const gone = storedJunk.filter((m) => !m.moving && !inJunk.has(m.remoteId)).map((m) => m.remoteId)
+        const gone = storedJunk.filter((id) => !inJunk.has(id))
         if (gone.length > 0) removedCount += deleteMessagesByRemoteIds(account.id, gone)
       }
       const { threads, messages } = buildRecordsFromNormalized(account, [...res.messages, ...junk.messages])
@@ -1762,7 +1756,12 @@ async function syncAccountNow(
       upsertSyncedThreadsAndMessages(threadRecords, messageRecords)
       forgetMovedCopies(
         account.id,
-        res.messages.map((m) => ({ messageId: (m.messageId ?? '').trim(), folderRole: m.folderRole, folderPath: m.folderPath }))
+        res.messages.map((m) => ({
+          messageId: (m.messageId ?? '').trim(),
+          fromEmail: m.fromEmail || '',
+          folderRole: m.folderRole,
+          folderPath: m.folderPath
+        }))
       )
       await sortNewMail({ ...account, specialFoldersJson: JSON.stringify(res.specialFolders) }, threadRecords)
     }

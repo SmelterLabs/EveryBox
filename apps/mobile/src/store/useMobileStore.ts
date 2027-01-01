@@ -84,6 +84,7 @@ import {
   listDraftSends,
   listFailedSends,
   listQueuedFileUris,
+  releaseQueuedMoves,
   removeFailedSend,
   retryFailedSend,
   listFolders,
@@ -1663,13 +1664,17 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
 
     let decided: SenderRule[] = []
     let undo = (): void => {}
+    let send = (): void => {}
     if (!isDemoMode) {
       // An account that syncs through the desktop is decided about there, which has its mail
       const onDesktop = (t: MobileThreadItem): boolean => accounts.some((a) => a.id === t.accountId && a.provider === 'companion')
       const here = decideThreadSenders(targets.filter((t) => !onDesktop(t)).map((t) => t.id), spam, true)
       const there = decideThreadSenders(targets.filter(onDesktop).map((t) => t.id), spam, false)
       decided = [...here.added, ...there.added]
-      const queued = targets.map((t) => enqueueThreadMove({ accountId: t.accountId, threadId: t.id, targetRole: folderRole, spam }))
+      const queued = targets.map((t) =>
+        enqueueThreadMove({ accountId: t.accountId, threadId: t.id, targetRole: folderRole, spam, holdMs: UNDO_SPAM_MS })
+      )
+      send = () => releaseQueuedMoves(queued.map((q) => q.queueId))
       undo = () => {
         for (const { queueId, snapshot } of queued) cancelQueuedMove(queueId, snapshot)
         undoDecision(here)
@@ -1695,6 +1700,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     if (isDemoMode) return
     activeUndoFlushKey = flushKey
     scheduleBackgroundFlush(flushKey, UNDO_SPAM_MS + 100, () => {
+      send()
       for (const accountId of new Set(targets.map((t) => t.accountId))) flushQueueWithErrorToast(accountId)
     })
   },
