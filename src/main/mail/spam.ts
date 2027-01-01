@@ -44,8 +44,6 @@ export function saveSenderRules(db: GlassmailDB, rules: readonly SenderRule[]): 
 
 const ownEmails = (db: GlassmailDB): string[] => db.listAccounts().map((a) => a.email)
 
-const received = (thread: ThreadDetail): Message[] => thread.messages.filter((m) => !m.isSent && !m.isDraft)
-
 /**
  * Moves some messages of conversations here. Gives back the moves as the mail server is told them: by message, because
  * Gmail would otherwise take the whole conversation, with the person's own replies, deleted mail, and mail that is not
@@ -69,7 +67,7 @@ function moveMessages(
 
 /**
  * Spam or Not spam: files the conversations in Junk or the Inbox here, and remembers what that says about who wrote
- * the newest message of each. The caller tells the mail server, with the snapshots this gives back.
+ * the newest message it moves of each. The caller tells the mail server, with the snapshots this gives back.
  */
 export function markSpam(db: GlassmailDB, threadIds: string[], spam: boolean, now = Date.now()): SpamResult {
   const role = spam ? 'junk' : 'inbox'
@@ -82,9 +80,8 @@ export function markSpam(db: GlassmailDB, threadIds: string[], spam: boolean, no
   )
   const before = getSenderRules(db)
   const own = ownEmails(db)
-  const after = moves.reduce((rules, { thread }) => {
-    const mail = received(thread)
-    const newest = (spam ? undefined : mail.filter((m) => m.folderRole === 'junk').at(-1)) ?? mail.at(-1)
+  const after = moves.reduce((rules, { messages }) => {
+    const newest = messages.filter((m) => !m.isSent && !m.isDraft).at(-1)
     return newest ? decideSender(rules, { email: newest.from.email, verified: newest.senderVerified }, spam, own, now) : rules
   }, before)
   const snapshots = db.runTransaction(() => {
@@ -115,8 +112,10 @@ export function undoSpam(
     if (!thread) continue
     const ids = new Set(group.map((m) => m.id))
     // On IMAP the moved message may have been stored a second time by now, under the id of its new folder
-    const headers = new Set(thread.messages.flatMap((m) => (ids.has(m.id) && m.messageIdHeader ? [m.messageIdHeader] : [])))
-    const messages = thread.messages.filter((m) => m.folderRole === went && (ids.has(m.id) || headers.has(m.messageIdHeader || '')))
+    // (anyone can reuse a Message-ID, so a copy also has the same sender)
+    const nameOf = (m: Message): string => `${m.messageIdHeader} ${m.from.email.toLowerCase()}`
+    const names = new Set(thread.messages.filter((m) => ids.has(m.id) && m.messageIdHeader).map(nameOf))
+    const messages = thread.messages.filter((m) => m.folderRole === went && (ids.has(m.id) || names.has(nameOf(m))))
     if (messages.length === 0) continue
     const snapshots = moveMessages(db, [{ thread, messages }], folderRole, {
       report: wasSpam ? 'notJunk' : 'junk',

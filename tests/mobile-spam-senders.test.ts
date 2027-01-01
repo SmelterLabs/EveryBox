@@ -221,6 +221,26 @@ describe('Spam and Not spam on the phone', () => {
   })
 })
 
+describe('a conversation in several folders on the phone', () => {
+  it('moves what it is shown by, and blocks who wrote that', () => {
+    const id = store('g', 'binned', 'a@shop.example', 'trash')
+    const other = (name: string, from: string, folderRole: string, sentAt: number) =>
+      raw
+        .prepare(
+          `INSERT INTO messages (id, thread_id, account_id, remote_uid, remote_id, remote_folder, from_name, from_email, to_label, subject, snippet, body_text, body_html, attachments_json, sent_at, folder_role, sender_verified)
+           VALUES (?, ?, 'g', 0, ?, '', '', ?, '', '', '', '', '', '[]', ?, ?, 1)`
+        )
+        .run(`g|${name}`, id, name, from, sentAt, folderRole)
+    other('filed', 'b@other.example', 'archive', T0 + 5)
+    reload()
+    state().markSpam([id], true)
+    const payload = JSON.parse((raw.prepare('SELECT payload_json AS p FROM offline_queue').get() as { p: string }).p)
+    expect(payload.targets.map((t: { remoteId: string }) => t.remoteId)).toEqual(['binned'])
+    expect(raw.prepare("SELECT folder_role FROM messages WHERE id = 'g|filed'").get()).toEqual({ folder_role: 'archive' })
+    expect(getSenderRules().map((r) => r.sender)).toEqual(['shop.example'])
+  })
+})
+
 describe('when something goes wrong', () => {
   it('does not send a move that can still be undone, whoever syncs', async () => {
     const id = store('i', 'deal', 'a@shop.example')

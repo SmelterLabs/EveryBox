@@ -421,6 +421,42 @@ function parseMutationSnapshot(json?: string | null): ThreadMutationSnapshot | n
   }
 }
 
+/**
+ * Waiting moves of a conversation and a newer one, when one of them names its messages: each older move keeps those the
+ * newer one is not about, and the newer one looks for the others where the server still has them. Null for a side with
+ * nothing left to do. Undefined when none names its messages; then the newer move stands for the whole conversation.
+ */
+function splitWaitingMoves(
+  older: { id: string; snapshot: ThreadMutationSnapshot | null }[],
+  newer: ThreadMutationSnapshot | null,
+  destRole: Folder['role'] | undefined,
+  destName: string | undefined
+): { older: { id: string; snapshot: ThreadMutationSnapshot | null }[]; newer: ThreadMutationSnapshot | null } | undefined {
+  if (!newer?.messageFolders?.length || older.length === 0 || older.some((o) => !o.snapshot?.messageFolders)) return undefined
+  if (!newer.byMessage && !older.some((o) => o.snapshot?.byMessage)) return undefined
+  type Row = NonNullable<ThreadMutationSnapshot['messageFolders']>[number]
+  const keyOf = (m: Row): string => m.id ?? m.remoteId
+  const named = (snapshot: ThreadMutationSnapshot, rows: Row[]): ThreadMutationSnapshot | null =>
+    rows.length === 0 ? null : { ...snapshot, messageFolders: rows, messageRemoteIds: rows.map((m) => m.remoteId) }
+  const inNewer = new Set(newer.messageFolders.map(keyOf))
+  const onServer = new Map(older.flatMap((o) => o.snapshot!.messageFolders!.map((m) => [keyOf(m), m] as const)))
+  const isThere = (m: Row): boolean =>
+    m.folderRole === destRole && (destRole !== 'custom' || (m.folderName || '').toLowerCase() === (destName || '').toLowerCase())
+  return {
+    older: older.map(({ id, snapshot }) => {
+      const rest = snapshot!.messageFolders!.filter((m) => !inNewer.has(keyOf(m)))
+      const cut = rest.length < snapshot!.messageFolders!.length
+      return { id, snapshot: named(cut ? { ...snapshot!, partial: true, byMessage: true } : snapshot!, rest) }
+    }),
+    newer: named(
+      newer,
+      newer.messageFolders
+        .map((m) => ({ ...m, ...onServer.get(keyOf(m)) }))
+        .filter((m) => !(onServer.has(keyOf(m)) && isThere(m)))
+    )
+  }
+}
+
 const isPartialSnapshot = (json?: string): boolean => Boolean(parseMutationSnapshot(json)?.partial)
 
 // The messages of `json`, each as the server still has it according to the move in `olderJson`
@@ -8346,7 +8382,33 @@ export class GlassmailDB {
       // server-side source folder & UIDs (the server never executed the cancelled move). Messages only
       // the older move covered are not added. If a newer move returns to the original server folder
       // (Undo), drop both rows as a server no-op.
-      if (
+      // Moves that name their messages (Spam, new mail sorted by sender) can wait beside each other for one
+      // conversation, so there only the messages both are about are taken from the older one.
+      const waiting = ['archive', 'trash', 'move'].includes(input.action)
+        ? (this.db
+            .prepare(
+              `SELECT id, snapshot_json FROM remote_mutation_outbox
+               WHERE account_id = ? AND thread_id = ? AND status = 'pending' AND action IN ('archive', 'trash', 'move')`
+            )
+            .all(input.accountId, input.threadId) as { id: string; snapshot_json: string | null }[])
+        : []
+      const split = splitWaitingMoves(
+        waiting.map((w) => ({ id: w.id, snapshot: parseMutationSnapshot(w.snapshot_json) })),
+        parseMutationSnapshot(input.snapshotJson),
+        input.action === 'move' ? input.targetRole : (input.action as Folder['role']),
+        input.targetFolderName
+      )
+      if (split) {
+        for (const older of split.older) {
+          if (older.snapshot) {
+            this.db.prepare('UPDATE remote_mutation_outbox SET snapshot_json = ? WHERE id = ?').run(JSON.stringify(older.snapshot), older.id)
+          } else {
+            this.db.prepare('DELETE FROM remote_mutation_outbox WHERE id = ?').run(older.id)
+          }
+        }
+        if (split.newer) effectiveSnapshotJson = JSON.stringify(split.newer)
+        else cancelledAsNoOp = true
+      } else if (
         input.action === 'delete' ||
         input.action === 'archive' ||
         input.action === 'trash' ||

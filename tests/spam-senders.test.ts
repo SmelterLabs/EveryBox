@@ -211,6 +211,22 @@ describe('a conversation in several folders', () => {
     expect(roles).toEqual({ 'r-inbox': 'inbox', 'r-binned': 'trash', 'r-forged': 'junk', 'r-real': 'inbox' })
   })
 
+  it('blocks who wrote what was moved, not somebody already in Junk', () => {
+    const g = { accountId: 'acc-2', threadId: 'acc-2|talk' } as const
+    const thread = mail('inbox', 'a@shop.example', g)
+    mail('junked', 'b@other.example', { ...g, folderRole: 'junk', folderName: 'Spam', date: T0 + 5 })
+    expect(markSpam(db, [thread], true, T0 + 10).change.added.map((r) => r.sender)).toEqual(['shop.example'])
+  })
+
+  it('does not take a message for the moved one because it has the same Message-ID', () => {
+    const g = { accountId: 'acc-2', threadId: 'acc-2|talk', messageIdHeader: '<same@mail.example>' } as const
+    const thread = mail('inbox', 'a@shop.example', g)
+    mail('junked', 'b@other.example', { ...g, folderRole: 'junk', folderName: 'Spam', date: T0 - 5 })
+    const { change, moved } = markSpam(db, [thread], true, T0 + 10)
+    undoSpam(db, sync, moved, change, true)
+    expect(remote.at(-1)?.snapshots?.[0].messageRemoteIds).toEqual(['r-inbox'])
+  })
+
   it('goes on showing in the Inbox when older mail of it stays there', () => {
     markSpam(db, [mail('x', 'a@shop.example')], true, T0 + 10)
     const thread = mail('older', 'a@shop.example')
@@ -253,6 +269,40 @@ describe('around a sync', () => {
     expect(db.getRawKv(`sender_judged:${ACC}`)).toContain('later@mail.example')
     db.deleteAccount(ACC)
     expect(db.getRawKv(`sender_judged:${ACC}`)).toBeNull()
+  })
+})
+
+describe('moves that wait for the server', () => {
+  const waiting = (): unknown[] =>
+    (db.db.prepare('SELECT target_role, snapshot_json FROM remote_mutation_outbox ORDER BY created_at, rowid').all() as { target_role: string; snapshot_json: string }[]).map(
+      (r) => [r.target_role, (JSON.parse(r.snapshot_json) as ThreadMutationSnapshot).messageFolders?.map((m) => `${m.remoteId} from ${m.folderRole}`)]
+    )
+  const queue = (thread: string, role: 'junk' | 'inbox', snapshots: ThreadMutationSnapshot[]): void => {
+    db.enqueueRemoteMutation({ accountId: ACC, threadId: thread, action: 'move', targetRole: role, snapshotJson: JSON.stringify(snapshots[0]) })
+  }
+
+  it('stand beside each other when they are about different messages', () => {
+    markSpam(db, [mail('x', 'a@shop.example')], true, T0 + 10)
+    const thread = mail('older', 'a@shop.example')
+    mail('fresh', 'a@shop.example', { threadId: thread, date: T0 + 20 })
+    sortArrivals(db, sync, ACC, [thread])
+    queue(thread, 'junk', remote.at(-1)!.snapshots!)
+    queue(thread, 'junk', markSpam(db, [thread], true, T0 + 30).snapshots)
+    expect(waiting()).toEqual([
+      ['junk', ['r-fresh from inbox']],
+      ['junk', ['r-older from inbox']]
+    ])
+    // Not spam takes both back before the server heard of either
+    queue(thread, 'inbox', markSpam(db, [thread], false, T0 + 40).snapshots)
+    expect(waiting()).toEqual([])
+  })
+
+  it('still move what the server has in Junk when the rest never left the Inbox', () => {
+    const thread = mail('a', 'a@shop.example')
+    mail('b', 'a@shop.example', { threadId: thread, folderRole: 'junk', folderName: 'Junk' })
+    queue(thread, 'junk', markSpam(db, [thread], true, T0 + 10).snapshots)
+    queue(thread, 'inbox', markSpam(db, [thread], false, T0 + 20).snapshots)
+    expect(waiting()).toEqual([['inbox', ['r-b from junk']]])
   })
 })
 

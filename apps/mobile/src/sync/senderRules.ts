@@ -15,6 +15,7 @@ import {
   enqueueThreadMove,
   getKvSetting,
   listAccounts,
+  loadMarkedSenders,
   loadSenderFacts,
   setKvSetting,
   type StoredAccount
@@ -49,14 +50,13 @@ function decide(after: SenderRule[], before: SenderRule[]): SenderRuleChange {
   return change
 }
 
-/** What marking these conversations says about who wrote the newest message of each; `keep` saves it. */
+/** What marking these conversations says about who wrote the newest message they move of each; `keep` saves it. */
 export function decideThreadSenders(threadIds: readonly string[], spam: boolean, keep: boolean): SenderRuleChange {
   const before = getSenderRules()
   const own = listAccounts().map((a) => a.email)
   const now = Date.now()
   const after = threadIds.reduce((rules, id) => {
-    const received = loadSenderFacts(id).filter((m) => !m.own)
-    const newest = (spam ? undefined : received.filter((m) => m.folderRole === 'junk').at(-1)) ?? received.at(-1)
+    const newest = loadMarkedSenders(id, spam).at(-1)
     return newest ? decideSender(rules, newest, spam, own, now) : rules
   }, before)
   return keep ? decide(after, before) : senderRuleChange(before, after)
