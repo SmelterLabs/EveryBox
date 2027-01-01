@@ -1601,6 +1601,16 @@ export function listFailedSends(): FailedSend[] {
     }))
 }
 
+/** The saved drafts, by message id, that are on their way out or held by this device to go out later. */
+export function listDraftSends(now = Date.now()): Record<string, 'sending' | 'scheduled'> {
+  const rows = getMobileDb().getAllSync<{ id: string; send_after: number }>(
+    `SELECT json_extract(payload_json, '$.sourceDraft.messageId') AS id, send_after FROM offline_queue
+     WHERE action = 'send' AND status IN ('pending', 'in_flight') AND json_valid(payload_json)
+       AND json_extract(payload_json, '$.sourceDraft.messageId') IS NOT NULL;`
+  )
+  return Object.fromEntries(rows.map((r) => [r.id, Number(r.send_after) > now ? 'scheduled' : 'sending']))
+}
+
 /** Puts a failed message back in line under the same id; false when it is no longer waiting for a decision. */
 export function retryFailedSend(id: string): boolean {
   const res = getMobileDb().runSync(

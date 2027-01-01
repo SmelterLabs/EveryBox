@@ -11,6 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Android no longer answers or forwards a deleted email:** When the newest message of a conversation was in Trash, **Reply All** added its recipients, **Forward** sent that message, and the quick reply box named its sender. All of them, and AI drafts, now use the newest message that was not deleted.
+- **A draft cannot go out twice from Android:** After **Send Draft** on a reply, the draft stayed in the conversation looking unsent, also once it had gone. It now shows **Sending…** with **Undo**, and leaves the conversation when it is out.
+- **Android asks before sending an empty message:** As on the computer, a message with no text and no files is sent only after you confirm.
 - **Replies from Android quote the real time:** The line above quoted text could read "On Dec 31 at Yesterday". It now always has the time.
 - **EveryBox starts on minimal Linux systems:** The package did not ask for two system libraries it needs (`libasound2` and `libgbm1`), so on a system without them it installed but did not open. They are now installed along with EveryBox.
 

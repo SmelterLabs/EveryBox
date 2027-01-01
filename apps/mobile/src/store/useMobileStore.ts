@@ -74,6 +74,7 @@ import {
   listAccounts,
   listCalendarFeeds,
   listDrafts,
+  listDraftSends,
   listFailedSends,
   listQueuedFileUris,
   removeFailedSend,
@@ -293,6 +294,8 @@ interface MobileAppState {
   openedThreadId: string | null
   /** Messages this device gave up sending, waiting for the person to decide */
   failedSends: FailedSend[]
+  /** Saved drafts on their way out, by message id; `waiting` while the send can still be undone */
+  draftSends: Record<string, 'waiting' | 'sending' | 'scheduled'>
   accounts: StoredAccount[]
   threads: MobileThreadItem[]
   calendarEvents: MobileCalendarItem[]
@@ -396,6 +399,8 @@ interface MobileAppState {
     opts?: SendReplyOptions
   ) => void
   sendComposedEmailWithUndo: (opts: SendComposedEmailInput) => void
+  /** Stops a saved draft that is `waiting` and keeps it in Drafts */
+  undoDraftSend: (messageId: string) => void
   retryFailedSend: (id: string) => void
   /** Turns a failed message back into a draft and returns the composer's route params; null when it is gone */
   editFailedSend: (id: string) => Record<string, string> | null
@@ -409,6 +414,8 @@ interface MobileAppState {
 
 let toastSeq = 1
 let toastTimeout: ReturnType<typeof setTimeout> | null = null
+/** Takes back the send of a saved draft, by message id, for as long as it can be undone. */
+const draftSendUndos = new Map<string, () => void>()
 const pendingFlushTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const pendingFlushFns = new Map<string, () => void>()
 let activeUndoFlushKey: string | null = null
@@ -587,6 +594,12 @@ function demoCalendarItem(
   }
 }
 
+/** What the queue on this device says about messages that did not go out yet, and the drafts waiting to be undone. */
+function outbox(): Pick<MobileAppState, 'failedSends' | 'draftSends'> {
+  const waiting = Object.entries(useMobileStore.getState().draftSends).filter(([, state]) => state === 'waiting')
+  return { failedSends: listFailedSends(), draftSends: { ...listDraftSends(), ...Object.fromEntries(waiting) } }
+}
+
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
 export async function checkMailQuietly(opts: {
@@ -604,7 +617,7 @@ export async function checkMailQuietly(opts: {
       state.reloadThreadsFromDb()
     }
     // A message given up during this check changes nothing that is counted above
-    if (state.initialized && !state.isDemoMode) useMobileStore.setState({ failedSends: listFailedSends() })
+    if (state.initialized && !state.isDemoMode) useMobileStore.setState({ ...outbox() })
   } finally {
     if (opts.checkId) mailCheckFinished(opts.checkId)
   }
@@ -689,9 +702,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   const flushQueueWithErrorToast = (accountId: string): void => {
     void flushAccountQueue(accountId)
       .then((result) => {
+        // A saved draft leaves its conversation when it is sent; one that was not sent is shown again
+        if (result.errors.length > 0 || Object.keys(get().draftSends).length > 0) get().reloadThreadsFromDb()
         if (result.errors.length > 0) {
-          // A saved draft leaves the list when it is sent; one that was not sent is shown again
-          get().reloadThreadsFromDb()
           const reason = sendFailureReason(result.errors[0])
           const unsent = get().failedSends.some((f) => f.message.accountId === accountId && f.reason === reason)
           get().showToast(unsent ? `Message not sent. ${reason}` : `Action failed: ${result.errors[0]}`, undefined, 4500)
@@ -728,6 +741,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   drafts: [],
   openedThreadId: null,
   failedSends: [],
+  draftSends: {},
   accounts: [],
   threads: [],
   calendarEvents: [],
@@ -793,7 +807,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           folderCounts,
           selectedThreadIds: [],
           drafts: storedDrafts,
-          failedSends: listFailedSends(),
+          ...outbox(),
           accounts: storedAccounts,
           threads: storedThreads,
           folders: storedFolders,
@@ -899,7 +913,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           unreadCountsByAccount,
           folderCounts,
           drafts: storedDrafts,
-          failedSends: listFailedSends(),
+          ...outbox(),
           focusAccountId: nextFocus
         })
       }
@@ -2445,6 +2459,17 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     attachments,
     sourceDraft
   }) => {
+    const draftKey = sourceDraft?.messageId
+    if (draftKey && get().draftSends[draftKey]) {
+      get().showToast('This draft is already being sent.', undefined, 3000)
+      return
+    }
+    const setDraftWaiting = (waiting: boolean): void => {
+      if (!draftKey) return
+      if (!waiting) draftSendUndos.delete(draftKey)
+      const { [draftKey]: _, ...others } = get().draftSends
+      set({ draftSends: waiting ? { ...others, [draftKey]: 'waiting' } : others })
+    }
     const label = scheduledLabel
       ? `Scheduled for ${scheduledLabel}`
       : `Sending to ${to || 'recipient'}…`
@@ -2474,6 +2499,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     }
 
     scheduleBackgroundFlush(sendKey, 4500, () => {
+      setDraftWaiting(false)
       if (draftId) {
         get().deleteLocalDraft(draftId)
       }
@@ -2496,27 +2522,35 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         threadId: gmailThreadId ? `${accountId}::${gmailThreadId}` : undefined,
         sendAfter: heldByDesktop ? undefined : sendAfter
       })
+      set(outbox())
       if (!isScheduled || heldByDesktop) {
         flushQueueWithErrorToast(accountId)
       }
     })
 
-    get().showToast(
-      label,
-      () => {
-        cancelBackgroundFlush(sendKey)
-        discardPickedFiles(files)
-        if (removedDraftThread) {
-          set((state) => ({
-            threads: state.threads.some((t) => t.id === removedDraftThread.id)
-              ? state.threads
-              : [removedDraftThread, ...state.threads]
-          }))
-          refreshCounts()
-        }
-      },
-      4500
-    )
+    const undo = (): void => {
+      cancelBackgroundFlush(sendKey)
+      setDraftWaiting(false)
+      discardPickedFiles(files)
+      if (removedDraftThread) {
+        set((state) => ({
+          threads: state.threads.some((t) => t.id === removedDraftThread.id)
+            ? state.threads
+            : [removedDraftThread, ...state.threads]
+        }))
+        refreshCounts()
+      }
+    }
+    get().showToast(label, undo, 4500)
+    if (draftKey) {
+      draftSendUndos.set(draftKey, undo)
+      setDraftWaiting(true)
+    }
+  },
+
+  undoDraftSend: (messageId) => {
+    draftSendUndos.get(messageId)?.()
+    get().dismissToast()
   },
 
   retryFailedSend: (id) => {
@@ -2529,7 +2563,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       get().showToast(`Sending again to ${failed.message.to.join(', ')}…`, undefined, 3000)
       flushQueueWithErrorToast(failed.message.accountId)
     }
-    set({ failedSends: listFailedSends() })
+    set({ ...outbox() })
   },
 
   editFailedSend: (id) => {
@@ -2552,7 +2586,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       referencesHeader: message.references ?? null
     })
     removeFailedSend(id)
-    set({ failedSends: listFailedSends() })
+    set({ ...outbox() })
     offerCompose({ attachments: message.attachments, keepAttachments: message.sourceDraft?.keepAttachments })
     return {
       draftId,
@@ -2565,7 +2599,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   deleteFailedSend: (id) => {
     const failed = get().failedSends.find((f) => f.id === id)
     if (failed && removeFailedSend(id)) discardPickedFiles(failed.message.attachments ?? [])
-    set({ failedSends: listFailedSends() })
+    set({ ...outbox() })
   },
 
   showToast: (message, onUndo, durationMs = 5000) => {

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { JSDOM } from 'jsdom'
 import { describe, expect, it } from 'vitest'
-import { messageToAnswer } from '../apps/mobile/src/data/composeLogic'
+import { isMessageEmpty, messageToAnswer } from '../apps/mobile/src/data/composeLogic'
 import { messagePreview } from '../apps/mobile/src/data/messagePreview'
 import { buildEmailDocument } from '../apps/mobile/src/components/emailDocument'
 import { mixHex, EVERYBOX_THEMES } from '../packages/shared/src/themes'
@@ -107,6 +107,11 @@ describe('quoted mail in the phone reader', () => {
     const whole = await settled(html, false)
     expect(await settled(html)).toEqual({ ...whole, quoted: false })
   })
+})
+
+it('counts a message with only quoted mail or invisible characters as empty', () => {
+  expect(isMessageEmpty(' \u200b\n\n\nOn Dec 31 at 1:58 PM, Dana <d@example.com> wrote:\n> Hi')).toBe(true)
+  expect(isMessageEmpty('Yes\n\nOn Dec 31 at 1:58 PM, Dana <d@example.com> wrote:\n> Hi')).toBe(false)
 })
 
 it('mixes two colors', () => {

@@ -145,6 +145,41 @@ beforeEach(async () => {
   vi.clearAllMocks()
 })
 
+describe('a draft that is on its way out', () => {
+  it('is named until it has gone, so it cannot be sent a second time', async () => {
+    gmail()
+    storeDraft('g')
+    expect(db.listDraftSends()).toEqual({})
+    queue('g', { keepAttachments: [FIRST] })
+    expect(db.listDraftSends()).toEqual({ 'g|5': 'sending' })
+    await flushAccountQueue('g')
+    expect(db.listDraftSends()).toEqual({})
+  })
+
+  it('is told apart from one this device holds for later, and offered again when it failed', async () => {
+    gmail((p) => (p.startsWith('/messages/5?') ? 404 : undefined))
+    storeDraft('g')
+    queue('g', {}, { sendAfter: Date.now() + 60_000 })
+    expect(db.listDraftSends()).toEqual({ 'g|5': 'scheduled' })
+    raw.exec('DELETE FROM offline_queue;')
+    queue('g', { preserveHtml: true, keepAttachments: [FIRST] })
+    await flushAccountQueue('g')
+    expect(queueStatus()).toEqual(['failed'])
+    expect(db.listDraftSends()).toEqual({})
+  })
+
+  it('leaves the conversation it answered with the right number of messages', async () => {
+    gmail()
+    storeDraft('g')
+    raw.exec("INSERT INTO messages (id, thread_id, account_id, remote_id, from_name, from_email, subject, snippet, body_text, sent_at, folder_role) VALUES ('g|4', 'g::t', 'g', '4', 'Dana', 'dana@example.org', 'Plan', 'Hi', 'Hi', 0, 'inbox');")
+    raw.exec("UPDATE threads SET message_count = 2 WHERE id = 'g::t';")
+    queue('g', { keepAttachments: [FIRST] })
+    await flushAccountQueue('g')
+    expect(db.loadThreadMessages('g::t').map((m) => m.id)).toEqual(['g|4'])
+    expect(raw.prepare('SELECT message_count, folder_role FROM threads').get()).toEqual({ message_count: 1, folder_role: 'inbox' })
+  })
+})
+
 describe('sending a saved draft from a Google account on the phone', () => {
   it('carries its HTML, pictures and files beside newly picked ones, then removes the draft', async () => {
     const seen = gmail()
