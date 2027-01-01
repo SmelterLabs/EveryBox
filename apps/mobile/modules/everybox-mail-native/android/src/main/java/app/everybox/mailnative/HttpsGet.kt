@@ -139,14 +139,78 @@ internal fun cancelPost(id: String) {
   running.remove(id)?.let { requestThreads.execute { it.disconnect() } }
 }
 
+private val IPV4_LITERAL_RE = Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$")
+
+/**
+ * Whether a lowercased hostname (without IPv6 brackets or trailing dot) may be reached over
+ * plain http:// once every resolved IP is also verified to be private/loopback/Tailscale.
+ */
+internal fun isAllowedCleartextHostname(host: String): Boolean {
+  if (host.isEmpty()) return false
+  if (host == "localhost" || !host.contains('.')) return true
+  return host.endsWith(".ts.net") ||
+    host.endsWith(".local") ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".home") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa")
+}
+
+private fun isIpLiteral(host: String): Boolean = host.contains(':') || IPV4_LITERAL_RE.matches(host)
+
+/**
+ * Validates the target URL and resolved IP addresses for postJson before opening a socket:
+ * - https:// is allowed for any valid host.
+ * - http:// is allowed ONLY for loopback, RFC1918 private LAN, link-local, Tailscale CGNAT
+ *   (100.64.0.0/10), IPv6 ULA, or *.ts.net / .local / single-label LAN hosts whose resolved IPs
+ *   are ALL private/loopback/Tailscale (blocking public cleartext and DNS rebinding).
+ */
+internal fun validatePostJsonTarget(
+  parsed: URL,
+  resolveAll: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) }
+) {
+  val scheme = parsed.protocol.lowercase()
+  if (scheme != "https" && scheme != "http") {
+    throw IOException("Unsupported URL scheme for postJson: $scheme")
+  }
+  val host = parsed.host.trim().lowercase().removePrefix("[").removeSuffix("]").trimEnd('.')
+  if (host.isEmpty()) {
+    throw IOException("Missing host for postJson.")
+  }
+  if (scheme == "https") return
+
+  if (!isIpLiteral(host) && !isAllowedCleartextHostname(host)) {
+    throw IOException("Plain http:// is only allowed for local network or Tailscale addresses.")
+  }
+  val resolved = try {
+    resolveAll(host)
+  } catch (e: Exception) {
+    throw IOException("Could not resolve host for postJson: $host", e)
+  }
+  if (resolved.isEmpty() || resolved.any { !isPrivateAddress(it) || it.isAnyLocalAddress }) {
+    throw IOException("Plain http:// host resolved to a non-private address.")
+  }
+}
+
 // One JSON POST for the paired computer, answered with whether a server took the connection at all, the
 // status (0 when no whole answer came) and the body. Whoever holds the address may answer, so a redirect is
 // not followed, the body is read as sent (never unpacked) up to maxBytes, and the whole call has a time
 // limit. The request goes out once: a fixed length keeps the HTTP client from sending it again by itself.
 internal fun postJson(url: String, json: String, connectTimeoutMs: Int, timeoutMs: Int, maxBytes: Int, id: String = ""): Map<String, Any?> {
+  val parsedUrl = try {
+    URL(url)
+  } catch (_: Exception) {
+    return mapOf("connected" to false, "status" to 0, "body" to "")
+  }
+  try {
+    validatePostJsonTarget(parsedUrl)
+  } catch (_: IOException) {
+    return mapOf("connected" to false, "status" to 0, "body" to "")
+  }
   val deadline = System.nanoTime() + timeoutMs * 1_000_000L
   val bytes = json.toByteArray(Charsets.UTF_8)
-  val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+  val connection = (parsedUrl.openConnection() as HttpURLConnection).apply {
     instanceFollowRedirects = false
     requestMethod = "POST"
     doOutput = true

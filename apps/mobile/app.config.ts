@@ -34,6 +34,7 @@ const config: ExpoConfig = {
     'expo-router',
     './plugins/withMailPackaging',
     './plugins/withNoDataExtraction',
+    './plugins/withHardenedManifest',
     [
       'expo-sqlite',
       {

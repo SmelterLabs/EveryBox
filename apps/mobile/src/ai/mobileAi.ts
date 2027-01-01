@@ -84,6 +84,86 @@ export async function hasAiApiKey(provider: MobileAiProvider): Promise<boolean> 
 }
 
 const AI_REQUEST_TIMEOUT_MS = 25_000
+export const MOBILE_AI_MAX_OUTPUT_TOKENS = 1200
+export const MOBILE_AI_CLOUD_CALLS_PER_MINUTE = 15
+export const MOBILE_AI_CLOUD_CALLS_PER_DAY = 500
+export const MOBILE_AI_CLOUD_CALLS_KEY = 'ai_mobile_cloud_calls'
+
+const ONE_MINUTE_MS = 60_000
+const ONE_DAY_MS = 86_400_000
+
+export interface MobileAiCallStore {
+  load: () => Promise<string | null>
+  save: (value: string) => Promise<unknown>
+}
+
+let mobileCloudCallStore: MobileAiCallStore | null = null
+let mobileCloudCallsLoaded = false
+let mobileCloudCalls: number[] = []
+
+function defaultMobileCallStore(): MobileAiCallStore {
+  return {
+    load: () => getSecret(MOBILE_AI_CLOUD_CALLS_KEY),
+    save: (value) => setSecret(MOBILE_AI_CLOUD_CALLS_KEY, value)
+  }
+}
+
+function parseMobileCallTimestamps(raw: string | null): number[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0)
+      .sort((a, b) => a - b)
+      .slice(-MOBILE_AI_CLOUD_CALLS_PER_DAY)
+  } catch {
+    return []
+  }
+}
+
+export function setMobileAiCallStore(store: MobileAiCallStore | null): void {
+  mobileCloudCallStore = store
+  mobileCloudCallsLoaded = false
+  mobileCloudCalls = []
+}
+
+export function resetMobileAiCloudCalls(): void {
+  mobileCloudCallsLoaded = false
+  mobileCloudCalls = []
+}
+
+async function enforceMobileCloudAiLimits(now = Date.now()): Promise<void> {
+  const store = mobileCloudCallStore ?? defaultMobileCallStore()
+  if (!mobileCloudCallsLoaded) {
+    try {
+      mobileCloudCalls = parseMobileCallTimestamps(await store.load())
+    } catch {
+      mobileCloudCalls = []
+    }
+    mobileCloudCallsLoaded = true
+  }
+
+  mobileCloudCalls = mobileCloudCalls.filter((at) => at > now - ONE_DAY_MS)
+  const recentMinute = mobileCloudCalls.filter((at) => at > now - ONE_MINUTE_MS)
+  if (recentMinute.length >= MOBILE_AI_CLOUD_CALLS_PER_MINUTE) {
+    throw new Error(
+      `Too many cloud AI requests right now (limit ${MOBILE_AI_CLOUD_CALLS_PER_MINUTE} per minute). Wait a moment and try again.`
+    )
+  }
+  if (mobileCloudCalls.length >= MOBILE_AI_CLOUD_CALLS_PER_DAY) {
+    throw new Error(
+      `Daily cloud AI limit reached (${MOBILE_AI_CLOUD_CALLS_PER_DAY} requests in 24 hours). Switch to a local AI server or try again later.`
+    )
+  }
+
+  mobileCloudCalls.push(now)
+  try {
+    await store.save(JSON.stringify(mobileCloudCalls))
+  } catch {
+    // Non-fatal: keep in-memory accounting active even if persistence fails
+  }
+}
 
 async function fetchWithTimeout(
   url: string,
@@ -93,7 +173,13 @@ async function fetchWithTimeout(
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    return await fetch(url, { ...init, signal: controller.signal })
+    const resp = await fetch(url, { ...init, redirect: 'manual', signal: controller.signal })
+    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+      throw new Error(
+        `AI endpoint returned an unexpected redirect (${resp.status || 300}); redirects are blocked for security.`
+      )
+    }
+    return resp
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error('AI request timed out')
@@ -144,6 +230,10 @@ async function runCompletion(
     throw new Error(`Add your ${meta.label} API key in Settings › Private AI.`)
   }
 
+  if (config.provider !== 'local-openai') {
+    await enforceMobileCloudAiLimits()
+  }
+
   if (config.provider === 'anthropic') {
     const resp = await fetchWithTimeout(ANTHROPIC_MESSAGES_URL, {
       method: 'POST',
@@ -176,7 +266,8 @@ async function runCompletion(
       },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: 'user', parts: [{ text: userPrompt }] }]
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: { maxOutputTokens: MOBILE_AI_MAX_OUTPUT_TOKENS }
       })
     })
     if (!resp.ok) {
@@ -208,12 +299,18 @@ async function runCompletion(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`
 
+  const tokenLimit =
+    config.provider === 'openai'
+      ? { max_completion_tokens: MOBILE_AI_MAX_OUTPUT_TOKENS }
+      : { max_tokens: MOBILE_AI_MAX_OUTPUT_TOKENS }
+
   const resp = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
     method: 'POST',
     headers,
     body: JSON.stringify({
       model,
       temperature: 0.3,
+      ...tokenLimit,
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt }

@@ -168,6 +168,7 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({
           // Only the document's own nonce script runs; it reports the height and hands over taps.
           javaScriptEnabled
           setSupportMultipleWindows={false}
+          mixedContentMode="never"
           onMessage={(e) => {
             try {
               const message = JSON.parse(e.nativeEvent.data) as { height?: number; link?: string; quoted?: boolean }
