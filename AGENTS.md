@@ -1,7 +1,7 @@
 # EveryBox — Agent Instructions
 
 ## Purpose
-EveryBox is a **public / commercial Windows desktop email and combined-calendar app** ("Every inbox and calendar in one calm Windows desktop app — with multi-account focus toggles and $0 extra-cost private AI").
+EveryBox is a **public / commercial desktop email and combined-calendar app for Windows and Linux, with an Android companion in `apps/mobile`** ("Every inbox and calendar in one calm Windows desktop app — with multi-account focus toggles and $0 extra-cost private AI").
 
 ## Public Repository Rules (Non-Negotiable)
 - **Product only, nothing personal:** Every feature, UI string, default, fixture, doc, and commit message must be built for **any end user** who downloads and installs EveryBox. Never hardcode personal names, personal hardware, real email addresses, OAuth credentials, or local machine paths into tracked files.
@@ -18,7 +18,7 @@ EveryBox is a **public / commercial Windows desktop email and combined-calendar 
 - `npm run typecheck` — TypeScript check (`tsconfig.node.json` + `tsconfig.web.json`)
 - `npm test` — run the Vitest suite in `tests/`
 - `npm run build` — production build to `out/`
-- `npm run package` — build Windows NSIS installer & portable `.exe` (`dist/`)
+- `npm run package` — build Windows NSIS installer & portable `.exe` (`dist/`); `npm run package:linux` builds the Linux package
 - `npm run mcp` — run the built-in read-only local MCP server (`out/main/mcp-server.js`)
 - `launch-everybox.bat` — launch the built Electron app on Windows. From a script, service or agent, run `explorer.exe launch-everybox.bat` instead: a program started by a scheduled task or service has low disk priority and passes it on, which freezes the app whenever the computer is busy
 
@@ -32,6 +32,6 @@ EveryBox is a **public / commercial Windows desktop email and combined-calendar 
 - **Every change ships via a GitHub PR and syncs live to `origin/main`:**
   1. Create a feature/fix branch from latest `main` (`feat/...` or `fix/...`), commit cleanly, and push to `origin`.
   2. Run `npm run typecheck && npm test && npm run build` locally and verify the live app before merging.
-  3. Open a GitHub PR with `gh pr create` and squash-merge immediately once local checks pass (do not block waiting on long CI jobs — GitHub Actions `ci` and `security` run asynchronously on `main` after merge).
+  3. Open a GitHub PR with `gh pr create` and turn on `gh pr merge --auto --squash`: GitHub merges it once every required check has passed (`main` refuses a merge before that, for admins too).
   4. Bring local `main` to the tip (`git checkout main && git pull --ff-only origin main`) and restart the local Electron build so local and GitHub stay in lockstep.
 - Never commit `%APPDATA%\everybox\`, SQLite files, `.env*`, `.local/`, `journal/`, or OAuth client secrets.
