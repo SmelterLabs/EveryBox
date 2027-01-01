@@ -35,6 +35,7 @@ const config: ExpoConfig = {
     './plugins/withMailPackaging',
     './plugins/withNoDataExtraction',
     './plugins/withHardenedManifest',
+    './plugins/withReleaseSigning',
     [
       'expo-sqlite',
       {
