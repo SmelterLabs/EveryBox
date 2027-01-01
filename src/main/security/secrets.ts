@@ -1,6 +1,7 @@
 import { app, safeStorage } from 'electron'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
+import { tightenPosixPathMode } from './posix-permissions'
 
 export const GOOGLE_OAUTH_SECRET_KEY = 'google_oauth_client_secret'
 
@@ -32,9 +33,16 @@ export class SecretStore {
   }
 
   private persist(): void {
-    mkdirSync(dirname(this.filePath), { recursive: true })
+    const dir = dirname(this.filePath)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    if (process.platform !== 'win32') {
+      tightenPosixPathMode(dir, 0o700, 'secrets')
+    }
     const tmpPath = `${this.filePath}.tmp`
     writeFileSync(tmpPath, JSON.stringify(this.cache, null, 2), { encoding: 'utf8', mode: 0o600 })
+    if (process.platform !== 'win32') {
+      tightenPosixPathMode(tmpPath, 0o600, 'secrets')
+    }
     renameSync(tmpPath, this.filePath)
   }
 

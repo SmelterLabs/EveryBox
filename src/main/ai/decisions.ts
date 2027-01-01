@@ -6,8 +6,10 @@ import type {
   ThreadAIBundle
 } from '../../shared/types'
 import {
+  AIProviderError,
   completeFastAI,
   countBackgroundCloudCall,
+  countInteractiveCloudCall,
   extractJsonBlock,
   fenceUntrusted,
   stripThinkingTags,
@@ -350,6 +352,18 @@ function parseSystemOneAnswers(
   }
 }
 
+function rejectDecisionRedirect(res: Response, label: string): void {
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    throw new AIProviderError(
+      `${label} returned an unexpected redirect (${res.status || 300}); redirects are blocked for security.`,
+      {
+        category: 'permanent',
+        status: res.status || 307
+      }
+    )
+  }
+}
+
 async function callJevLikeDecisionAPI(
   provider: 'jev' | 'openrouter-jev',
   input: EmailDecisionInput,
@@ -369,9 +383,11 @@ async function callJevLikeDecisionAPI(
     headers['X-Title'] = 'EveryBox'
   }
 
+  const label = provider === 'jev' ? 'TypeSafe Jev' : 'OpenRouter Jev'
   const res = await fetch(endpoint, {
     method: 'POST',
     headers,
+    redirect: 'manual',
     body: JSON.stringify({
       model,
       state: formatEmailState(input),
@@ -379,8 +395,9 @@ async function callJevLikeDecisionAPI(
     }),
     signal: AbortSignal.timeout(15_000)
   })
+  rejectDecisionRedirect(res, label)
   if (!res.ok) {
-    throw new Error(`${provider === 'jev' ? 'TypeSafe Jev' : 'OpenRouter Jev'} error (${res.status}): ${(await res.text()).slice(0, 240)}`)
+    throw new Error(`${label} error (${res.status}): ${(await res.text()).slice(0, 240)}`)
   }
   const data = (await res.json()) as SystemOneResponse
   if (!data.answers || typeof data.answers !== 'object') {
@@ -407,6 +424,7 @@ async function callGeminiDecisionAPI(
       'Content-Type': 'application/json',
       'x-goog-api-key': apiKey
     },
+    redirect: 'manual',
     body: JSON.stringify({
       model,
       input: formatEmailState(input),
@@ -414,6 +432,7 @@ async function callGeminiDecisionAPI(
     }),
     signal: AbortSignal.timeout(15_000)
   })
+  rejectDecisionRedirect(res, 'Gemini Decisions')
   if (!res.ok) {
     throw new Error(`Gemini Decisions error (${res.status}): ${(await res.text()).slice(0, 240)}`)
   }
@@ -544,6 +563,7 @@ async function callOpenAIDecisionAPI(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`
     },
+    redirect: 'manual',
     body: JSON.stringify({
       model,
       input: formatEmailState(input),
@@ -551,6 +571,7 @@ async function callOpenAIDecisionAPI(
     }),
     signal: AbortSignal.timeout(15_000)
   })
+  rejectDecisionRedirect(res, 'OpenAI Decisions')
   if (!res.ok) {
     throw new Error(`OpenAI Decisions error (${res.status}): ${(await res.text()).slice(0, 240)}`)
   }
@@ -736,7 +757,10 @@ export async function evaluateEmailDecisions(
 
   const resolved = resolveDecisionProvider(decision)
 
-  if (resolved !== 'local-fast' && (input.priority ?? 'background') === 'background') countBackgroundCloudCall()
+  if (resolved !== 'local-fast') {
+    if ((input.priority ?? 'background') === 'background') countBackgroundCloudCall()
+    else countInteractiveCloudCall()
+  }
 
   const runProvider = async (provider: ResolvedDecisionProvider): Promise<EmailDecisionResult> => {
     switch (provider) {

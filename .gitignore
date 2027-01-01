@@ -18,3 +18,4 @@ apps/mobile/modules/*/.gradle/
 *.apk
 *.aab
 *.keystore
+*.jks

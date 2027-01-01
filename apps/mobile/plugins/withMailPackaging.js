@@ -33,6 +33,11 @@ module.exports = function withMailPackaging(config) {
   config = withAndroidManifest(config, (mod) => {
     const app = mod.modResults.manifest.application?.[0]
     if (app && app.$) {
+      // Android's network_security_config.xml cannot whitelist arbitrary RFC1918/Tailscale IP
+      // literals (192.168.x.x, 10.x.x.x, 100.64.x.x) needed for the LAN Companion Bridge and
+      // local-IP AI servers. Keep usesCleartextTraffic="true" here and enforce cleartext-only
+      // for loopback/LAN/Tailscale at both the native layer (HttpsGet.kt) and JS layer
+      // (mobileAi.ts / companionClient.ts).
       app.$['android:usesCleartextTraffic'] = 'true'
     }
     return mod

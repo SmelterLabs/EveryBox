@@ -177,6 +177,10 @@ class EveryBoxMailNativeModule : Module() {
       withContext(Dispatchers.IO) { postJson(url, json, connectTimeoutMs, timeoutMs, maxBytes, id) }
     }
 
+    AsyncFunction("postJsonWithHeaders") Coroutine { url: String, json: String, headers: Map<String, String>, connectTimeoutMs: Int, timeoutMs: Int, maxBytes: Int, id: String ->
+      withContext(Dispatchers.IO) { postJson(url, json, connectTimeoutMs, timeoutMs, maxBytes, id, headers) }
+    }
+
     AsyncFunction("cancelPost") { id: String ->
       cancelPost(id)
       true

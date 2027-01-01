@@ -64,8 +64,11 @@ jobs:
           node-version: 22
       - name: Audit desktop production dependencies for high/critical vulnerabilities
         run: npm audit --omit=dev --workspaces=false --audit-level=high
-      # The Android app is not released yet and its bundler toolchain carries known advisories,
-      # so this reports without failing the job. Make it blocking before the first mobile release.
-      - name: Report mobile production dependency advisories (not blocking yet)
+      # Remaining high advisory is bundler-only image-size@1.2.1 under react-native@0.79.7 -> metro@0.82.5:
+      # metro/src/Assets.js calls require('image-size')(content) as a CJS function, whereas image-size@2.0.3+
+      # (the only fixed range) changed to named exports ({ imageSize }). Metro is build-time only (never
+      # shipped in the Android APK) and does not pass JXL/HEIF/ICNS to image-size. Keep continue-on-error
+      # solely for this advisory until the Expo/RN major upgrade, then make this step blocking.
+      - name: Report mobile production dependency advisories (bundler-only image-size remaining)
         continue-on-error: true
         run: npm audit --omit=dev --workspace=@everybox/mobile --audit-level=high

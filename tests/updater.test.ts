@@ -1,4 +1,4 @@
-import { createHash } from 'crypto'
+import { createHash, createPublicKey } from 'crypto'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { basename, dirname, join } from 'path'
@@ -17,6 +17,7 @@ import {
   normalizeVersion,
   parseGitDescribe,
   resolveRunningBuildIdentity,
+  selectSignatureAssetUrl,
   selectWindowsInstallerAsset,
   type ExecCommandResult,
   type UpdaterDeps
@@ -772,22 +773,68 @@ describe('Stable installer verification', () => {
 
 describe('Linux package update', () => {
   const PACKAGE = Buffer.from('package bytes')
+  const SIGNATURE = Buffer.from([0x30, 0x45, 0x02, 0x21, 0x01, 0x02, 0x03, 0x04])
   const HASH = createHash('sha256').update(PACKAGE).digest('hex')
   const BASE = 'https://github.com/SmelterLabs/EveryBox/releases/download/v0.4.0'
   const NAME = 'everybox_0.4.0_amd64.deb'
+  const SIG_NAME = `${NAME}.sig`
+  const downloadDirs = (): string[] =>
+    readdirSync(tempRoot).filter((name) => name.startsWith(UPDATE_TEMP_DIR_PREFIX))
 
-  async function applyPackage(sums: string, installPackage: UpdaterDeps['installPackage']) {
+  let tempRoot: string
+
+  beforeEach(() => {
+    tempRoot = mkdtempSync(join(tmpdir(), 'everybox-linux-update-test-'))
+    for (const name of ['TEMP', 'TMP', 'TMPDIR']) vi.stubEnv(name, tempRoot)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  })
+
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.restoreAllMocks()
+    rmSync(tempRoot, { recursive: true, force: true })
+  })
+
+  interface LinuxPackageOptions {
+    /** Custom URL for the .sig asset; null omits it from the release. */
+    sigAssetUrl?: string | null
+    /** Signature response bytes or custom handler for the .sig download. */
+    sigResponse?: Buffer | (() => Promise<Response>)
+  }
+
+  async function applyPackage(
+    sums: string,
+    installPackage: UpdaterDeps['installPackage'],
+    options: LinuxPackageOptions = {}
+  ) {
     const relaunchAndExit = vi.fn()
     const quitApp = vi.fn()
+    const requested: string[] = []
+    const sigUrl = options.sigAssetUrl === undefined ? `${BASE}/${SIG_NAME}` : options.sigAssetUrl
+    const assets = [
+      { name: NAME, browser_download_url: `${BASE}/${NAME}` },
+      { name: 'SHA256SUMS.txt', browser_download_url: `${BASE}/SHA256SUMS.txt` },
+      ...(sigUrl === null ? [] : [{ name: SIG_NAME, browser_download_url: sigUrl }])
+    ]
+
     const fetchFn = vi.fn(async (input: string) => {
-      if (input.startsWith('https://api.github.com/')) {
+      const url = String(input)
+      requested.push(url)
+      if (url.startsWith('https://api.github.com/')) {
         return mockResponse(200, {
           tag_name: 'v0.4.0',
           html_url: 'https://github.com/SmelterLabs/EveryBox/releases/tag/v0.4.0',
-          assets: [NAME, 'SHA256SUMS.txt'].map((name) => ({ name, browser_download_url: `${BASE}/${name}` }))
+          assets
         })
       }
-      return new Response(input.endsWith('.txt') ? sums : new Uint8Array(PACKAGE))
+      if (url.endsWith('.txt')) return new Response(sums)
+      if (sigUrl && url === sigUrl) {
+        if (typeof options.sigResponse === 'function') return options.sigResponse()
+        const body = options.sigResponse ?? SIGNATURE
+        return new Response(new Uint8Array(body), { headers: { 'content-length': String(body.length) } })
+      }
+      if (url === `${BASE}/${NAME}`) return new Response(new Uint8Array(PACKAGE))
+      return new Response(null, { status: 404 })
     })
     const result = await applyAppUpdate(
       { appVersion: '0.3.0', channel: 'stable', isPackaged: true },
@@ -800,32 +847,115 @@ describe('Linux package update', () => {
         quitApp
       }
     )
-    return { result, relaunchAndExit, quitApp }
+    return { result, relaunchAndExit, quitApp, requested }
   }
 
-  it('installs the checked package, restarts EveryBox and removes the download', async () => {
-    const installed: { path: string; sha256: string; bytes: Buffer }[] = []
-    const run = await applyPackage(`${HASH}  ${NAME}\n`, async (path, sha256) => {
-      installed.push({ path, sha256, bytes: readFileSync(path) })
+  it('selects only a unique matching .deb.sig asset on trusted hosts', () => {
+    const trusted = `${BASE}/${SIG_NAME}`
+    expect(
+      selectSignatureAssetUrl(
+        [
+          { name: NAME, browser_download_url: `${BASE}/${NAME}` },
+          { name: SIG_NAME, browser_download_url: trusted }
+        ],
+        NAME
+      )
+    ).toBe(trusted)
+
+    expect(
+      selectSignatureAssetUrl(
+        [{ name: SIG_NAME, browser_download_url: 'https://evil.example.com/everybox.deb.sig' }],
+        NAME
+      )
+    ).toBeUndefined()
+
+    expect(
+      selectSignatureAssetUrl(
+        [{ name: SIG_NAME, browser_download_url: 'https://github.com/OtherOrg/OtherRepo/releases/download/v0.4.0/everybox.deb.sig' }],
+        NAME
+      )
+    ).toBeUndefined()
+
+    expect(
+      selectSignatureAssetUrl(
+        [
+          { name: SIG_NAME, browser_download_url: trusted },
+          { name: SIG_NAME, browser_download_url: trusted }
+        ],
+        NAME
+      )
+    ).toBeUndefined()
+
+    expect(
+      selectSignatureAssetUrl([{ name: 'other.deb.sig', browser_download_url: `${BASE}/other.deb.sig` }], NAME)
+    ).toBeUndefined()
+  })
+
+  it('downloads the detached signature alongside the package, passes sigPath to installPackage, restarts and cleans up both files', async () => {
+    const installed: { path: string; sigPath: string; sha256: string; bytes: Buffer; sigBytes: Buffer }[] = []
+    const run = await applyPackage(`${HASH}  ${NAME}\n`, async (path, sigPath, sha256) => {
+      installed.push({
+        path,
+        sigPath,
+        sha256,
+        bytes: readFileSync(path),
+        sigBytes: readFileSync(sigPath)
+      })
     })
     expect(run.result).toEqual({ ok: true, applyMode: 'installer', relaunching: true })
     expect(installed).toHaveLength(1)
-    expect(installed[0]).toMatchObject({ sha256: HASH, bytes: PACKAGE })
+    expect(installed[0]).toMatchObject({ sha256: HASH, bytes: PACKAGE, sigBytes: SIGNATURE })
     expect(basename(installed[0].path)).toBe(NAME)
+    expect(basename(installed[0].sigPath)).toBe(SIG_NAME)
+    expect(dirname(installed[0].sigPath)).toBe(dirname(installed[0].path))
+    expect(existsSync(installed[0].path)).toBe(false)
+    expect(existsSync(installed[0].sigPath)).toBe(false)
     expect(existsSync(dirname(installed[0].path))).toBe(false)
+    expect(downloadDirs()).toEqual([])
     expect(run.relaunchAndExit).toHaveBeenCalledTimes(1)
     expect(run.quitApp).not.toHaveBeenCalled()
   })
 
-  it('keeps running and says why when the password window is closed', async () => {
-    let path = ''
-    const run = await applyPackage(`${HASH}  ${NAME}\n`, async (p) => {
-      path = p
+  it('keeps running and removes both package and signature when installPackage fails', async () => {
+    let pkgPath = ''
+    let sigPath = ''
+    const run = await applyPackage(`${HASH}  ${NAME}\n`, async (p, s) => {
+      pkgPath = p
+      sigPath = s
       throw new Error('The password window was closed.')
     })
     expect(run.result).toMatchObject({ ok: false, error: 'The password window was closed.' })
     expect(run.relaunchAndExit).not.toHaveBeenCalled()
-    expect(existsSync(path)).toBe(false)
+    expect(existsSync(pkgPath)).toBe(false)
+    expect(existsSync(sigPath)).toBe(false)
+    expect(existsSync(dirname(pkgPath))).toBe(false)
+    expect(downloadDirs()).toEqual([])
+  })
+
+  it.each<[string, LinuxPackageOptions, RegExp]>([
+    ['is missing from the release', { sigAssetUrl: null }, /has no signature/],
+    ['points to a disallowed host', { sigAssetUrl: 'https://evil.example.com/everybox.deb.sig' }, /has no signature/],
+    [
+      'redirects to a disallowed host',
+      {
+        sigResponse: async () =>
+          new Response(null, { status: 302, headers: { location: 'https://evil.example.com/everybox.deb.sig' } })
+      },
+      /could not download the signature/
+    ],
+    ['returns an HTTP error', { sigResponse: async () => new Response(null, { status: 500 }) }, /could not download the signature/],
+    ['exceeds 4096 bytes', { sigResponse: Buffer.alloc(4097, 0xaa) }, /could not download the signature/],
+    ['is empty', { sigResponse: Buffer.alloc(0) }, /empty or unreadable/]
+  ])('refuses without calling installPackage when the .deb.sig asset %s', async (_label, options, message) => {
+    const installPackage = vi.fn(async () => undefined)
+    const run = await applyPackage(`${HASH}  ${NAME}\n`, installPackage, options)
+    expect(run.result.ok).toBe(false)
+    expect(run.result.error).toMatch(message)
+    expect(run.result.error).toContain('The update was not installed')
+    expect(run.requested.some((url) => url.endsWith('.deb'))).toBe(false)
+    expect(installPackage).not.toHaveBeenCalled()
+    expect(run.relaunchAndExit).not.toHaveBeenCalled()
+    expect(downloadDirs()).toEqual([])
   })
 
   it('never asks for a password for a package with the wrong checksum', async () => {
@@ -834,15 +964,57 @@ describe('Linux package update', () => {
     expect(run.result.error).toMatch(/does not match the checksum/)
     expect(installPackage).not.toHaveBeenCalled()
     expect(run.relaunchAndExit).not.toHaveBeenCalled()
+    expect(downloadDirs()).toEqual([])
   })
 
-  it('ships the installer where the updater and the password prompt look for it', () => {
+  it('ships the helper, signing public key, openssl dependency, and hardened install-update.sh', () => {
     const helper = '/opt/EveryBox/resources/install-update.sh'
+    const pubkeyPath = '/opt/EveryBox/resources/update-signing-pub.pem'
     const { linux, deb, productName } = JSON.parse(readFileSync('package.json', 'utf8')).build
-    expect(`/opt/${productName}/resources/${linux.extraResources[0].to}`).toBe(helper)
+    const resourceTargets = (linux.extraResources as Array<{ from: string; to: string }>).map(
+      (entry) => ({ from: entry.from, installed: `/opt/${productName}/resources/${entry.to}` })
+    )
+    expect(resourceTargets).toContainEqual({ from: 'build/linux/install-update.sh', installed: helper })
+    expect(resourceTargets).toContainEqual({ from: 'build/linux/update-signing-pub.pem', installed: pubkeyPath })
+    expect(deb.depends).toContain('openssl')
     expect(deb.fpm[0]).toMatch(/^build\/linux\/app\.everybox\.desktop\.policy=\/usr\/share\/polkit-1\/actions\//)
     expect(readFileSync('build/linux/app.everybox.desktop.policy', 'utf8')).toContain(`>${helper}</annotate>`)
-    expect(readFileSync('build/linux/install-update.sh', 'utf8')).not.toContain('\r')
+
+    // Committed signing public key is LF-only valid ECDSA P-256 SPKI and never a private key
+    const pubkeyPem = readFileSync('build/linux/update-signing-pub.pem', 'utf8')
+    expect(pubkeyPem).not.toContain('\r')
+    expect(pubkeyPem).not.toContain('PRIVATE KEY')
+    const keyObj = createPublicKey(pubkeyPem)
+    expect(keyObj.asymmetricKeyType).toBe('ec')
+    expect(keyObj.asymmetricKeyDetails?.namedCurve).toBe('prime256v1')
+
+    // install-update.sh uses LF only and verifies signature, Package name, and sha256 inside $work before apt-get
+    const script = readFileSync('build/linux/install-update.sh', 'utf8')
+    expect(script).not.toContain('\r')
+    const copyDebIdx = script.indexOf('cp -- "$1" "$work/everybox.deb"')
+    const copySigIdx = script.indexOf('cp -- "$2" "$work/everybox.deb.sig"')
+    const verifySigIdx = script.indexOf(
+      'openssl dgst -sha256 -verify /opt/EveryBox/resources/update-signing-pub.pem -signature "$work/everybox.deb.sig" "$work/everybox.deb"'
+    )
+    const pkgCheckIdx = script.indexOf('dpkg-deb -f "$work/everybox.deb" Package')
+    const pkgEqIdx = script.indexOf('!= "everybox"')
+    const shaCheckIdx = script.indexOf('sha256sum --check')
+    const aptIdx = script.indexOf('apt-get install -y --no-remove -o DPkg::Lock::Timeout=120 "$work/everybox.deb" </dev/null')
+    expect(copyDebIdx).toBeGreaterThan(0)
+    expect(copySigIdx).toBeGreaterThan(copyDebIdx)
+    expect(verifySigIdx).toBeGreaterThan(copySigIdx)
+    expect(pkgCheckIdx).toBeGreaterThan(verifySigIdx)
+    expect(pkgEqIdx).toBeGreaterThan(pkgCheckIdx)
+    expect(shaCheckIdx).toBeGreaterThan(pkgEqIdx)
+    expect(aptIdx).toBeGreaterThan(shaCheckIdx)
+
+    // Release workflow signs .deb, verifies with the committed public key, and publishes .deb.sig
+    const workflow = readFileSync('.github/workflows/release.yml', 'utf8')
+    expect(workflow).toContain('EVERYBOX_LINUX_UPDATE_SIGNING_KEY')
+    expect(workflow).toContain('openssl dgst -sha256 -sign')
+    expect(workflow).toContain('openssl dgst -sha256 -verify build/linux/update-signing-pub.pem')
+    expect(workflow).toContain('dist/*.deb.sig')
+    expect(workflow).toContain('release-assets/*.deb.sig')
   })
 })
 

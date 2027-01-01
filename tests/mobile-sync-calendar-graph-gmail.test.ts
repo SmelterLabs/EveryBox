@@ -663,3 +663,138 @@ describe('Gmail flag-only delta sync + 35-message cap and cursor preservation', 
     expect(res.historyId).toBe('136')
   })
 })
+
+describe('Companion offline queue delete backlog under desktop 429 rate limits', () => {
+  it('waits with throttleMs without burning attempts and completes a backlog of 75 queued deletes across passes', async () => {
+    const { applyCompanionMutation } = await import('../apps/mobile/src/sync/companionClient')
+    const companionMutateMock = vi.mocked(applyCompanionMutation)
+    companionMutateMock.mockReset()
+
+    const account = {
+      id: 'comp-1',
+      provider: 'companion',
+      name: 'Work',
+      email: 'work@example.com',
+      isEnabled: true,
+      imapHost: 'http://192.168.1.10:47832',
+      username: 'desktop-acc-1',
+      specialFoldersJson: '{}'
+    }
+    mockAccounts.push(account)
+
+    const TOTAL_DELETES = 75
+    const WINDOW_LIMIT = 30
+    const allItems = Array.from({ length: TOTAL_DELETES }, (_, i) => ({
+      id: `q-del-${i + 1}`,
+      accountId: 'comp-1',
+      action: 'delete',
+      entityId: `comp-1::t-${i + 1}`,
+      payloadJson: JSON.stringify({
+        threadId: `comp-1::t-${i + 1}`,
+        targets: [{ remoteId: `t-${i + 1}` }]
+      }),
+      attempts: 0
+    }))
+
+    // Track remaining pending items across simulated rate-limit windows
+    let remaining = [...allItems]
+    let callsInCurrentWindow = 0
+    let totalMutateCalls = 0
+    const completedDesktopThreads = new Set<string>()
+
+    companionMutateMock.mockImplementation(async (args) => {
+      totalMutateCalls += 1
+      if (callsInCurrentWindow >= WINDOW_LIMIT) {
+        const err = Object.assign(
+          new Error('Too many delete requests from this device. Please wait a minute and try again.'),
+          { status: 429, retryable: true, retryAfterMs: 60_000 }
+        )
+        throw err
+      }
+      callsInCurrentWindow += 1
+      completedDesktopThreads.add(args.desktopThreadId)
+      return { ok: true } as never
+    })
+
+    // Pass 1: 30 succeed, item 31 hits 429 -> remaining 45 deferred with throttleMs=60s and NO further network calls
+    pendingQueue.splice(0, pendingQueue.length, ...remaining)
+    const pass1 = await flushAccountQueue('comp-1')
+    expect(pass1.flushed).toBe(30)
+    expect(totalMutateCalls).toBe(31) // 30 OK + 1 HTTP 429, then stopped sending deletes for this pass
+    expect(failedPermanentIds).toHaveLength(0)
+    expect(retriedIds).toHaveLength(45)
+    expect(retriedIds.every((r) => r.throttleMs === 60_000)).toBe(true)
+
+    // Advance past the 60s desktop rate-limit window; attempts were never incremented
+    remaining = remaining.filter((item) => !completedIds.includes(item.id))
+    expect(remaining).toHaveLength(45)
+    retriedIds.length = 0
+    callsInCurrentWindow = 0
+
+    // Pass 2: next 30 succeed, item 61 hits 429 -> last 15 deferred with throttleMs=60s
+    pendingQueue.splice(0, pendingQueue.length, ...remaining)
+    const pass2 = await flushAccountQueue('comp-1')
+    expect(pass2.flushed).toBe(30)
+    expect(totalMutateCalls).toBe(31 + 31)
+    expect(failedPermanentIds).toHaveLength(0)
+    expect(retriedIds).toHaveLength(15)
+    expect(retriedIds.every((r) => r.throttleMs === 60_000)).toBe(true)
+
+    // Pass 3: final 15 succeed (simulate 429 without retryAfterMs earlier wouldn't matter; all 15 succeed now)
+    remaining = remaining.filter((item) => !completedIds.includes(item.id))
+    expect(remaining).toHaveLength(15)
+    retriedIds.length = 0
+    callsInCurrentWindow = 0
+
+    pendingQueue.splice(0, pendingQueue.length, ...remaining)
+    const pass3 = await flushAccountQueue('comp-1')
+    expect(pass3.flushed).toBe(15)
+    expect(completedIds).toHaveLength(TOTAL_DELETES)
+    expect(completedDesktopThreads.size).toBe(TOTAL_DELETES)
+    expect(failedPermanentIds).toHaveLength(0)
+    expect(retriedIds).toHaveLength(0)
+  })
+
+  it('defaults throttleMs to 60s when a 429 error does not include retryAfterMs', async () => {
+    const { applyCompanionMutation } = await import('../apps/mobile/src/sync/companionClient')
+    const companionMutateMock = vi.mocked(applyCompanionMutation)
+    companionMutateMock.mockReset()
+    companionMutateMock.mockRejectedValue(Object.assign(new Error('Rate limited'), { status: 429 }))
+
+    mockAccounts.push({
+      id: 'comp-2',
+      provider: 'companion',
+      name: 'Personal',
+      email: 'me@example.com',
+      isEnabled: true,
+      imapHost: 'http://192.168.1.10:47832',
+      username: 'desktop-acc-2',
+      specialFoldersJson: '{}'
+    })
+    pendingQueue.push(
+      {
+        id: 'q-d1',
+        accountId: 'comp-2',
+        action: 'delete',
+        entityId: 'comp-2::t1',
+        payloadJson: JSON.stringify({ threadId: 'comp-2::t1', targets: [{ remoteId: 't1' }] }),
+        attempts: 0
+      },
+      {
+        id: 'q-d2',
+        accountId: 'comp-2',
+        action: 'delete',
+        entityId: 'comp-2::t2',
+        payloadJson: JSON.stringify({ threadId: 'comp-2::t2', targets: [{ remoteId: 't2' }] }),
+        attempts: 0
+      }
+    )
+
+    const res = await flushAccountQueue('comp-2')
+    expect(res.flushed).toBe(0)
+    expect(companionMutateMock).toHaveBeenCalledTimes(1)
+    expect(failedPermanentIds).toHaveLength(0)
+    expect(retriedIds).toHaveLength(2)
+    expect(retriedIds.every((r) => r.throttleMs === 60_000)).toBe(true)
+  })
+})

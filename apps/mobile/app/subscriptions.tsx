@@ -129,9 +129,10 @@ export default function SubscriptionsScreen(): React.JSX.Element {
 
   const openUnsubscribe = async (g: MobileSubscription, archive: boolean): Promise<void> => {
     void Haptics.selectionAsync()
-    if (g.unsubscribeUrl) {
+    const safeUrl = httpsUrlOnly(g.unsubscribeUrl)
+    if (safeUrl) {
       try {
-        await Linking.openURL(g.unsubscribeUrl)
+        await Linking.openURL(safeUrl)
       } catch {
         showToast('The unsubscribe page could not be opened.')
         return
@@ -144,13 +145,16 @@ export default function SubscriptionsScreen(): React.JSX.Element {
         pathname: '/compose',
         params: { to: g.unsubscribeMailto, subject: 'Unsubscribe', body: 'Please remove this address from your mailing list.' }
       })
+    } else {
+      showToast('The unsubscribe link is not secure and was not opened.')
+      return
     }
     if (archive) await archiveAll(g, true)
     else setHandled((prev) => new Set(prev).add(g.key))
   }
 
   const confirmUnsubscribe = (g: MobileSubscription): void => {
-    const how = g.unsubscribeUrl
+    const how = httpsUrlOnly(g.unsubscribeUrl)
       ? "This opens the sender's unsubscribe page in your browser, where you confirm."
       : 'This sender only takes requests by email, so a message to them is put ready for you to send.'
     Alert.alert(`Unsubscribe from ${g.senderName}?`, how, [
@@ -204,7 +208,7 @@ export default function SubscriptionsScreen(): React.JSX.Element {
           )}
           {groups.map((g) => {
             const account = accounts.find((a) => a.id === g.accountId)
-            const canUnsubscribe = Boolean(g.unsubscribeUrl || g.unsubscribeMailto)
+            const canUnsubscribe = Boolean(httpsUrlOnly(g.unsubscribeUrl) || g.unsubscribeMailto)
             const busy = busyKey === g.key
             return (
               <View key={g.key} style={[styles.card, { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }]}>

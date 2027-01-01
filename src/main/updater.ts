@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'child_process'
 import { createHash } from 'crypto'
 import { createReadStream, createWriteStream, existsSync } from 'fs'
-import { mkdtemp, readFile, rm, rmdir } from 'fs/promises'
+import { mkdtemp, readFile, rm, rmdir, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { basename, dirname, join } from 'path'
 import type {
@@ -30,10 +30,13 @@ const MAX_REDIRECTS = 5
 const CHECKSUMS_ASSET_NAME = 'SHA256SUMS.txt'
 const CHECKSUMS_TIMEOUT_MS = 15_000
 const MAX_CHECKSUMS_BYTES = 64 * 1024
+const SIGNATURE_TIMEOUT_MS = 15_000
+const MAX_SIGNATURE_BYTES = 4096
 
 // Installed by the Linux package together with a polkit policy that names this exact path
 const LINUX_INSTALL_DIR = '/opt/EveryBox/'
 const LINUX_INSTALL_HELPER = `${LINUX_INSTALL_DIR}resources/install-update.sh`
+const LINUX_SIGNING_PUBKEY = `${LINUX_INSTALL_DIR}resources/update-signing-pub.pem`
 const PKEXEC = '/usr/bin/pkexec'
 
 const NOT_INSTALLED = 'The update was not installed and EveryBox is unchanged.'
@@ -43,7 +46,10 @@ const UNVERIFIED_MESSAGES = {
   malformed: `This release's checksum file is not readable, so EveryBox cannot confirm the installer is genuine. ${NOT_INSTALLED}`,
   noEntry: `This release's checksum file does not list the installer, so EveryBox cannot confirm it is genuine. ${NOT_INSTALLED}`,
   ambiguous: `This release's checksum file lists the installer more than once, so EveryBox cannot confirm it is genuine. ${NOT_INSTALLED}`,
-  mismatch: `The downloaded installer does not match the checksum published with this release, so it was deleted. ${NOT_INSTALLED} Try again to download a fresh copy.`
+  mismatch: `The downloaded installer does not match the checksum published with this release, so it was deleted. ${NOT_INSTALLED} Try again to download a fresh copy.`,
+  signatureMissing: `This release has no signature for the Linux package, so EveryBox cannot confirm it is genuine. ${NOT_INSTALLED}`,
+  signatureDownloadFailed: `EveryBox could not download the signature for the Linux package. ${NOT_INSTALLED} Check your connection and try again.`,
+  signatureInvalid: `This release's signature for the Linux package is empty or unreadable, so EveryBox cannot confirm it is genuine. ${NOT_INSTALLED}`
 } as const
 
 const ALLOWED_ASSET_HOSTS = new Set([
@@ -87,9 +93,10 @@ interface GitHubCompareResponse {
   commits?: GitHubCommitItem[]
 }
 
-/** Update status plus the checksum file that belongs to the same release as the installer. */
+/** Update status plus the verification assets that belong to the same release as the installer. */
 interface ReleaseUpdateStatus extends AppUpdateStatus {
   checksumsDownloadUrl?: string
+  signatureDownloadUrl?: string
 }
 
 export interface BuildMetadata {
@@ -118,8 +125,8 @@ export interface UpdaterDeps {
   launchInstaller?: (installerPath: string) => Promise<void>
   /** Linux: whether this copy of EveryBox can install a package over itself */
   canInstallPackage?: () => boolean
-  /** Linux: installs the package and returns when it is in place */
-  installPackage?: (packagePath: string, sha256: string) => Promise<void>
+  /** Linux: installs the signed package and returns when it is in place */
+  installPackage?: (packagePath: string, signaturePath: string, sha256: string) => Promise<void>
   openExternal?: (url: string) => Promise<void>
   relaunchAndExit?: () => void
   quitApp?: () => void
@@ -332,6 +339,18 @@ export function selectWindowsInstallerAsset(assets: GitHubReleaseAsset[] | undef
 function selectChecksumsUrl(assets: GitHubReleaseAsset[] | undefined): string | undefined {
   if (!Array.isArray(assets)) return undefined
   const found = assets.filter((asset) => asset.name === CHECKSUMS_ASSET_NAME)
+  return found.length === 1 ? isAllowedAssetDownloadUrl(found[0].browser_download_url) : undefined
+}
+
+export function selectSignatureAssetUrl(
+  assets: GitHubReleaseAsset[] | undefined,
+  installerAssetName: string | undefined
+): string | undefined {
+  if (!Array.isArray(assets) || !installerAssetName) return undefined
+  const expectedName = `${installerAssetName}.sig`
+  const found = assets.filter(
+    (asset) => typeof asset.name === 'string' && asset.name.trim() === expectedName
+  )
   return found.length === 1 ? isAllowedAssetDownloadUrl(found[0].browser_download_url) : undefined
 }
 
@@ -589,14 +608,64 @@ async function fetchPublishedSha256(
   return findPublishedSha256(text, assetName)
 }
 
+async function downloadSignature(url: string, fetchFn: typeof fetch): Promise<Buffer> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), SIGNATURE_TIMEOUT_MS)
+  try {
+    const response = await fetchReleaseAsset(url, 'Signature download', fetchFn, controller.signal)
+    const contentLengthHeader = response.headers.get('content-length')
+    const declaredBytes = contentLengthHeader ? Number(contentLengthHeader) : 0
+    if (Number.isFinite(declaredBytes) && declaredBytes > MAX_SIGNATURE_BYTES) {
+      await response.body.cancel().catch(() => undefined)
+      throw new Error('Signature file exceeds maximum allowed size.')
+    }
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let receivedBytes = 0
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      receivedBytes += value.byteLength
+      if (receivedBytes > MAX_SIGNATURE_BYTES) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error('Signature file exceeds maximum allowed size.')
+      }
+      chunks.push(value)
+    }
+    return Buffer.concat(chunks)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function fetchPublishedSignature(
+  signatureUrl: string | undefined,
+  fetchFn: typeof fetch
+): Promise<Buffer> {
+  if (!signatureUrl) throw new Error(UNVERIFIED_MESSAGES.signatureMissing)
+  let bytes: Buffer
+  try {
+    bytes = await downloadSignature(signatureUrl, fetchFn)
+  } catch (err) {
+    console.error('[EveryBox updater] signature download failed', err)
+    throw new Error(UNVERIFIED_MESSAGES.signatureDownloadFailed)
+  }
+  if (bytes.length === 0) throw new Error(UNVERIFIED_MESSAGES.signatureInvalid)
+  return bytes
+}
+
 async function sha256OfFile(filePath: string): Promise<string> {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(filePath)) hash.update(chunk as Buffer)
   return hash.digest('hex')
 }
 
-/** Deletes a downloaded installer, and its folder when nothing else is in it. */
-async function discardInstaller(installerPath: string): Promise<void> {
+/** Deletes a downloaded installer (and any detached signature), and its folder when nothing else is in it. */
+async function discardInstaller(installerPath: string, sigPath?: string): Promise<void> {
+  if (sigPath) {
+    await rm(sigPath, { force: true, maxRetries: 3 }).catch(() => undefined)
+  }
   await rm(installerPath, { force: true, maxRetries: 3 }).catch(() => undefined)
   await rmdir(dirname(installerPath)).catch(() => undefined)
 }
@@ -678,22 +747,32 @@ async function defaultLaunchInstaller(installerPath: string): Promise<void> {
 
 /** True for the installed package. A copy run from anywhere else would start its old self again. */
 function defaultCanInstallPackage(): boolean {
-  return process.execPath.startsWith(LINUX_INSTALL_DIR) && existsSync(LINUX_INSTALL_HELPER) && existsSync(PKEXEC)
+  return (
+    process.execPath.startsWith(LINUX_INSTALL_DIR) &&
+    existsSync(LINUX_INSTALL_HELPER) &&
+    existsSync(LINUX_SIGNING_PUBKEY) &&
+    existsSync(PKEXEC)
+  )
 }
 
-/** Installs the package as root. pkexec shows the system's own password window. */
-function defaultInstallPackage(packagePath: string, sha256: string): Promise<void> {
+/** Installs the signed package as root. pkexec shows the system's own password window. */
+function defaultInstallPackage(packagePath: string, signaturePath: string, sha256: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    execFile(PKEXEC, [LINUX_INSTALL_HELPER, packagePath, sha256], { maxBuffer: 4 * 1024 * 1024 }, (err, _stdout, stderr) => {
-      if (!err) return resolve()
-      console.error('[EveryBox updater] package install failed', err.code, stderr)
-      // pkexec's own codes: the password window was closed, the password was wrong, or no window could be shown
-      if (err.code === 126 || err.code === 127) {
-        return reject(new Error(`Linux needs your password to install the update and did not get it. ${NOT_INSTALLED}`))
+    execFile(
+      PKEXEC,
+      [LINUX_INSTALL_HELPER, packagePath, signaturePath, sha256],
+      { maxBuffer: 4 * 1024 * 1024 },
+      (err, _stdout, stderr) => {
+        if (!err) return resolve()
+        console.error('[EveryBox updater] package install failed', err.code, stderr)
+        // pkexec's own codes: the password window was closed, the password was wrong, or no window could be shown
+        if (err.code === 126 || err.code === 127) {
+          return reject(new Error(`Linux needs your password to install the update and did not get it. ${NOT_INSTALLED}`))
+        }
+        const reason = stderr.trim().split('\n').pop() || 'unknown error'
+        reject(new Error(`Linux could not install the update: ${reason}`))
       }
-      const reason = stderr.trim().split('\n').pop() || 'unknown error'
-      reject(new Error(`Linux could not install the update: ${reason}`))
-    })
+    )
   })
 }
 
@@ -867,6 +946,7 @@ async function checkStableChannel(
       installerAssetName: installer?.name,
       installerDownloadUrl: installer?.downloadUrl,
       checksumsDownloadUrl: selectChecksumsUrl(data.assets),
+      signatureDownloadUrl: selectSignatureAssetUrl(data.assets, installer?.name),
       publishedAt: typeof data.published_at === 'string' ? data.published_at : undefined,
       canAutoApply,
       applyMode,
@@ -1255,15 +1335,21 @@ export async function applyAppUpdate(
           ((url, filename, onPct) => defaultDownloadInstaller(url, filename, onPct, deps.fetchFn))
         const launchFn = deps.launchInstaller || defaultLaunchInstaller
 
+        const fetchFn = deps.fetchFn || fetch
+        const isLinuxPackage = /\.deb$/i.test(status.installerAssetName || '')
+
         emit('downloading', `Downloading ${status.installerAssetName || 'EveryBox installer'}…`, {
           percent: 0
         })
-        // Read first: without a usable checksum there is no reason to download the installer
+        // Read first: without a usable checksum (and detached signature on Linux) there is no reason to download the installer
         const expectedSha256 = await fetchPublishedSha256(
           status.checksumsDownloadUrl,
           status.installerAssetName || '',
-          deps.fetchFn || fetch
+          fetchFn
         )
+        const signatureBytes = isLinuxPackage
+          ? await fetchPublishedSignature(status.signatureDownloadUrl, fetchFn)
+          : undefined
         const installerPath = await downloadFn(
           status.installerDownloadUrl,
           status.installerAssetName || `EveryBox-${status.latestVersion || 'Setup'}.exe`,
@@ -1274,6 +1360,7 @@ export async function applyAppUpdate(
           }
         )
 
+        let sigPath: string | undefined
         try {
           emit('downloading', 'Checking the downloaded installer…', { percent: 100 })
           // Hash what is on disk now, since that is the file that will run
@@ -1281,16 +1368,24 @@ export async function applyAppUpdate(
             throw new Error(UNVERIFIED_MESSAGES.mismatch)
           }
           if (installerPath.endsWith('.deb')) {
-            emit('restarting', 'Enter your password when Linux asks. EveryBox restarts when the update is installed.')
-            await (deps.installPackage || defaultInstallPackage)(installerPath, expectedSha256)
-            await discardInstaller(installerPath)
+            try {
+              if (!signatureBytes || signatureBytes.length === 0) {
+                throw new Error(UNVERIFIED_MESSAGES.signatureMissing)
+              }
+              sigPath = `${installerPath}.sig`
+              await writeFile(sigPath, signatureBytes, { flag: 'wx' })
+              emit('restarting', 'Enter your password when Linux asks. EveryBox restarts when the update is installed.')
+              await (deps.installPackage || defaultInstallPackage)(installerPath, sigPath, expectedSha256)
+            } finally {
+              await discardInstaller(installerPath, sigPath)
+            }
             deps.relaunchAndExit?.()
             return { ok: true, applyMode: 'installer', relaunching: true }
           }
           emit('restarting', 'Launching installer and closing EveryBox…', { percent: 100 })
           await launchFn(installerPath)
         } catch (err) {
-          await discardInstaller(installerPath)
+          await discardInstaller(installerPath, sigPath)
           throw err
         }
         deps.quitApp?.()

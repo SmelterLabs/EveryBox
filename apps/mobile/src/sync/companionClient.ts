@@ -21,6 +21,7 @@ import {
   type Workspace
 } from '@everybox/shared'
 import { meetingLink } from '../data/calendarLogic'
+import { httpsUrlOnly } from '../data/workflowLogic'
 import type { GmailNormalizedMessage } from './gmailRest'
 import type { StoredAccount, StoredCalendarEventRow } from '../db/mobileDatabase'
 import type { MobileFolder, MobileFolderRole, MobileImplicitEvent, MobileInvite } from '../data/demoData'
@@ -157,7 +158,7 @@ async function sendBridgeToSingleUrl(
               ? 'Too many attempts. Try again in a minute.'
               : 'EveryBox Desktop is temporarily unavailable. Retrying…'
           ),
-          { status: answer.status, retryable: true }
+          { status: answer.status, retryable: true, ...(answer.status === 429 ? { retryAfterMs: 60_000 } : {}) }
         )
         return { kind: 'fail', base, err, connected: true, priority: 2 }
       }
@@ -177,10 +178,13 @@ async function sendBridgeToSingleUrl(
       }
       const err = new Error(
         typeof reply.body.error === 'string' ? reply.body.error : `Desktop companion ${reply.status}`
-      ) as Error & { status?: number; code?: string; retryable?: boolean }
+      ) as Error & { status?: number; code?: string; retryable?: boolean; retryAfterMs?: number }
       err.status = reply.status
       if (typeof reply.body.code === 'string') err.code = reply.body.code
       if (typeof reply.body.retryable === 'boolean') err.retryable = reply.body.retryable
+      if (typeof reply.body.retryAfterMs === 'number' && Number.isFinite(reply.body.retryAfterMs) && reply.body.retryAfterMs > 0) {
+        err.retryAfterMs = reply.body.retryAfterMs
+      }
       return { kind: 'auth_error', base, err }
     }
     return { kind: 'ok', base, body: reply.body }
@@ -1744,7 +1748,11 @@ export async function companionWorkspaces(
 
 export async function listCompanionSubscriptions(account: StoredAccount): Promise<SubscriptionGroup[]> {
   const data = await bridgeCall(account, '/subscriptions/list', {}, { idempotent: true })
-  return Array.isArray(data.subscriptions) ? (data.subscriptions as SubscriptionGroup[]) : []
+  if (!Array.isArray(data.subscriptions)) return []
+  return (data.subscriptions as SubscriptionGroup[]).map((g) => ({
+    ...g,
+    unsubscribeUrl: httpsUrlOnly(g.unsubscribeUrl)
+  }))
 }
 
 /** Archives all Inbox mail from a mailing list, and for an unsubscribe also answers with its link. */
@@ -1759,7 +1767,7 @@ export async function actOnCompanionSubscription(
   })
   return {
     archived: Number(data.archived) || 0,
-    unsubscribeUrl: typeof data.unsubscribeUrl === 'string' ? data.unsubscribeUrl : undefined,
+    unsubscribeUrl: httpsUrlOnly(typeof data.unsubscribeUrl === 'string' ? data.unsubscribeUrl : undefined),
     unsubscribeMailto: typeof data.unsubscribeMailto === 'string' ? data.unsubscribeMailto : undefined
   }
 }

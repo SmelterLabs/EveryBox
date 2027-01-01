@@ -1519,9 +1519,52 @@ export class AIPreemptedError extends AIProviderError {
 }
 
 // Requests a cloud service answers for work nobody asked for (triage, Autopilot, pre-drafts) are
-// limited per day, because anyone can cause them by sending mail. Counted since the app started.
+// limited per day, because anyone can cause them by sending mail. Persisted in SQLite kv_settings
+// when registered at startup, with an automatic in-memory fallback when no store is attached.
 export const BACKGROUND_CLOUD_CALLS_PER_DAY = 1000
+export const BACKGROUND_CLOUD_CALLS_KV_KEY = 'ai_background_cloud_calls'
+export const DEFAULT_MAX_OUTPUT_TOKENS = 4096
+export const INTERACTIVE_CLOUD_CALLS_PER_MINUTE = 30
+export const INTERACTIVE_CLOUD_CALLS_PER_DAY = 2000
+
+const ONE_MINUTE_MS = 60_000
+const ONE_DAY_MS = 86_400_000
+
+export interface AICallCountKvStore {
+  getRawKv(key: string): string | null
+  setRawKv(key: string, value: string): void
+}
+
 let backgroundCloudCalls: number[] = []
+let backgroundCloudCallStore: AICallCountKvStore | null = null
+let interactiveCloudCalls: number[] = []
+
+function parsePersistedCallTimestamps(raw: string | null): number[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0)
+      .sort((a, b) => a - b)
+      .slice(-BACKGROUND_CLOUD_CALLS_PER_DAY)
+  } catch {
+    return []
+  }
+}
+
+export function setBackgroundCloudCallStore(store: AICallCountKvStore | null): void {
+  backgroundCloudCallStore = store
+  if (!store) {
+    backgroundCloudCalls = []
+    return
+  }
+  try {
+    backgroundCloudCalls = parsePersistedCallTimestamps(store.getRawKv(BACKGROUND_CLOUD_CALLS_KV_KEY))
+  } catch {
+    backgroundCloudCalls = []
+  }
+}
 
 export class BackgroundAILimitError extends AIProviderError {
   constructor(retryAfterMs: number) {
@@ -1533,17 +1576,66 @@ export class BackgroundAILimitError extends AIProviderError {
   }
 }
 
+export class InteractiveAILimitError extends AIProviderError {
+  constructor(message: string, retryAfterMs: number) {
+    super(message, { category: 'transient', status: 429, retryAfterMs })
+    this.name = 'InteractiveAILimitError'
+  }
+}
+
 export function countBackgroundCloudCall(now = Date.now()): void {
-  backgroundCloudCalls = backgroundCloudCalls.filter((at) => at > now - 86_400_000)
+  backgroundCloudCalls = backgroundCloudCalls.filter((at) => at > now - ONE_DAY_MS)
   if (backgroundCloudCalls.length >= BACKGROUND_CLOUD_CALLS_PER_DAY) {
-    throw new BackgroundAILimitError(backgroundCloudCalls[0] + 86_400_000 - now)
+    throw new BackgroundAILimitError(backgroundCloudCalls[0] + ONE_DAY_MS - now)
   }
   backgroundCloudCalls.push(now)
+  if (backgroundCloudCallStore) {
+    try {
+      backgroundCloudCallStore.setRawKv(BACKGROUND_CLOUD_CALLS_KV_KEY, JSON.stringify(backgroundCloudCalls))
+    } catch {
+      // non-fatal: keep in-memory accounting active even if persistence fails
+    }
+  }
 }
 
 export function resetBackgroundCloudCalls(): void {
   backgroundCloudCalls = []
+  backgroundCloudCallStore = null
 }
+
+export function countInteractiveCloudCall(now = Date.now()): void {
+  interactiveCloudCalls = interactiveCloudCalls.filter((at) => at > now - ONE_DAY_MS)
+  const recentMinute = interactiveCloudCalls.filter((at) => at > now - ONE_MINUTE_MS)
+  if (recentMinute.length >= INTERACTIVE_CLOUD_CALLS_PER_MINUTE) {
+    const retryAfterMs = Math.max(1_000, recentMinute[0] + ONE_MINUTE_MS - now)
+    throw new InteractiveAILimitError(
+      `Too many cloud AI requests right now (limit ${INTERACTIVE_CLOUD_CALLS_PER_MINUTE} per minute). Wait a moment and try again.`,
+      retryAfterMs
+    )
+  }
+  if (interactiveCloudCalls.length >= INTERACTIVE_CLOUD_CALLS_PER_DAY) {
+    const retryAfterMs = Math.max(1_000, interactiveCloudCalls[0] + ONE_DAY_MS - now)
+    throw new InteractiveAILimitError(
+      `Daily cloud AI safety limit reached (${INTERACTIVE_CLOUD_CALLS_PER_DAY} requests in 24 hours). Switch to a local AI model or try again later.`,
+      retryAfterMs
+    )
+  }
+  interactiveCloudCalls.push(now)
+}
+
+export function resetInteractiveCloudCalls(): void {
+  interactiveCloudCalls = []
+}
+
+const CLOUD_OR_REMOTE_PROVIDERS = new Set<string>([
+  'openai',
+  'anthropic',
+  'gemini',
+  'grok',
+  'claude-cli',
+  'codex-cli',
+  'antigravity-cli'
+])
 
 function runsOnLocalServer(ai: AISettings): boolean {
   return (
@@ -1551,6 +1643,12 @@ function runsOnLocalServer(ai: AISettings): boolean {
     ai.provider === 'lmstudio' ||
     (ai.provider === 'ollama' && !isOllamaCloudModel(ai.ollamaModel))
   )
+}
+
+function isCloudOrRemoteAI(ai: AISettings): boolean {
+  if (runsOnLocalServer(ai)) return false
+  if (ai.provider === 'ollama') return isOllamaCloudModel(ai.ollamaModel)
+  return CLOUD_OR_REMOTE_PROVIDERS.has(ai.provider)
 }
 
 export function isAgentCliProvider(provider: string | undefined | null): boolean {
@@ -1860,6 +1958,7 @@ async function runCompleteAI(
     const usedDifferentFastModel =
       Boolean(opts?.fast) && getModelForProvider(effective) !== getModelForProvider(targeted)
     if (priority === 'background' && !runsOnLocalServer(effective)) countBackgroundCloudCall()
+    else if (priority === 'interactive' && isCloudOrRemoteAI(effective)) countInteractiveCloudCall()
 
     return queueForProvider(effective.provider).enqueue(priority, async (queueSignal) => {
       try {
@@ -2176,7 +2275,7 @@ async function completeAIInner(
           model,
           stream: wantStream,
           format: req.jsonMode ? 'json' : undefined,
-          options: req.maxTokens ? { num_predict: req.maxTokens } : undefined,
+          options: { num_predict: req.maxTokens || DEFAULT_MAX_OUTPUT_TOKENS },
           messages: [
             { role: 'system', content: system },
             withImages && req.images?.length
@@ -2546,6 +2645,7 @@ async function completeAIInner(
       () =>
         fetch('https://api.x.ai/v1/chat/completions', {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${key}`
@@ -2603,6 +2703,7 @@ async function completeAIInner(
       () =>
         fetch(ANTHROPIC_MESSAGES_URL, {
           method: 'POST',
+          redirect: 'manual',
           ...request,
           signal: combineAbortSignals(60_000, effectiveSignal)
         }),
@@ -2654,9 +2755,10 @@ async function completeAIInner(
           { text: req.prompt }
         ]
       : [{ text: req.prompt }]
-    const generationConfig: Record<string, unknown> = {}
+    const generationConfig: Record<string, unknown> = {
+      maxOutputTokens: req.maxTokens || DEFAULT_MAX_OUTPUT_TOKENS
+    }
     if (req.jsonMode) generationConfig.responseMimeType = 'application/json'
-    if (req.maxTokens) generationConfig.maxOutputTokens = req.maxTokens
     const geminiEndpoint = wantStream
       ? `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`
       : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
@@ -2664,6 +2766,7 @@ async function completeAIInner(
       () =>
         fetch(geminiEndpoint, {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             'Content-Type': 'application/json',
             'x-goog-api-key': key
@@ -2671,7 +2774,7 @@ async function completeAIInner(
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: system }] },
             contents: [{ role: 'user', parts: geminiParts }],
-            generationConfig: Object.keys(generationConfig).length > 0 ? generationConfig : undefined
+            generationConfig
           }),
           signal: combineAbortSignals(60_000, effectiveSignal)
         }),
@@ -2705,13 +2808,14 @@ async function completeAIInner(
     () =>
       fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${key}`
         },
         body: JSON.stringify({
           model: openAiModel,
-          max_completion_tokens: req.maxTokens || undefined,
+          max_completion_tokens: req.maxTokens || DEFAULT_MAX_OUTPUT_TOKENS,
           stream: wantStream ? true : undefined,
           response_format: req.jsonMode ? { type: 'json_object' } : undefined,
           messages: [

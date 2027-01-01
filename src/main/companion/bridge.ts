@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { networkInterfaces, hostname } from 'os'
 import { createHash, randomBytes, randomUUID } from 'crypto'
 import { mkdir, open, readdir, rm, stat } from 'fs/promises'
-import { join } from 'path'
+import { isAbsolute, join, relative, resolve, sep } from 'path'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { SyncManager, ThreadMutationSnapshot } from '../mail/sync-manager'
@@ -72,6 +72,13 @@ const MAX_BODY_BYTES = 1_048_576 // 1 MiB
 // Requests that do not open (wrong key, replayed, garbage) allowed per source address per minute.
 // Failures never cancel the active pairing secret, so a stranger cannot stop a phone pairing.
 const MAX_FAILED_PER_MINUTE = 10
+// Per-device sliding-window rate limit for Companion Bridge AI routes (/assistant/ask, /autopilot/compile).
+export const COMPANION_AI_RATE_LIMIT_MAX = 15
+export const COMPANION_AI_RATE_LIMIT_WINDOW_MS = 60_000
+// Per-device sliding-window rate limit for destructive Companion Bridge actions
+// (/calendar/delete, /autopilot/delete, and /mutate with action === 'delete').
+export const COMPANION_DESTRUCTIVE_RATE_LIMIT_MAX = 30
+export const COMPANION_DESTRUCTIVE_RATE_LIMIT_WINDOW_MS = 60_000
 // Files cross the bridge in pieces, because one request or reply stays under MAX_BODY_BYTES once sealed
 export const COMPANION_FILE_CHUNK_BYTES = 256 * 1024
 export const COMPANION_FILE_FETCH_MAX_CHUNK_BYTES = 1024 * 1024
@@ -738,6 +745,37 @@ function cleanUploadId(value: unknown): string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(value) ? value : ''
 }
 
+function cleanUploadDeviceScope(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  if (!trimmed) return ''
+  const safe = trimmed.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32) || 'device'
+  const hash = createHash('sha256').update(trimmed).digest('hex').slice(0, 12)
+  return `dev-${safe}-${hash}`
+}
+
+/** Canonical on-disk storage name for a device-scoped companion attachment upload. */
+export function companionUploadStorageName(deviceId: string, uploadId: string): string {
+  const scope = cleanUploadDeviceScope(deviceId)
+  const cleanId = cleanUploadId(uploadId)
+  if (!scope || !cleanId) return ''
+  return `${scope}__${cleanId}`
+}
+
+function isManagedUploadFilename(name: string): boolean {
+  if (cleanUploadId(name)) return true
+  const sepIdx = name.indexOf('__')
+  if (sepIdx <= 0) return false
+  const scope = name.slice(0, sepIdx)
+  const uploadId = name.slice(sepIdx + 2)
+  return /^dev-[A-Za-z0-9_-]{1,32}-[0-9a-f]{12}$/.test(scope) && Boolean(cleanUploadId(uploadId))
+}
+
+function isPathInsideDir(filePath: string, dirPath: string): boolean {
+  const rel = relative(dirPath, filePath)
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
 function cleanUploadFilename(value: unknown): string {
   const raw = typeof value === 'string' ? value : ''
   const name = raw
@@ -819,6 +857,8 @@ export class CompanionBridge {
   // Cached decrypted paired devices so requests do not call DPAPI safeStorage.decryptString per HTTP hit
   private cachedDevices: readonly CompanionDevice[] | null = null
   private failures = new Map<string, { count: number; since: number }>()
+  private aiCallsByDevice = new Map<string, number[]>()
+  private destructiveCallsByDevice = new Map<string, number[]>()
   private lastSeenByDeviceId = new Map<string, number>()
   private lastSeenPersistedAt = new Map<string, number>()
   private lastSeenPersistTimer: ReturnType<typeof setTimeout> | null = null
@@ -925,9 +965,28 @@ export class CompanionBridge {
     return this.db.listSubscriptions(accountIds, (t) => this.isWithheld(t, hidden))
   }
 
-  private uploadPath(uploadId: string): string | null {
-    // The id passed cleanUploadId, so it has no separators and stays inside the upload folder
-    return this.fileAccess ? join(this.fileAccess.uploadDir, uploadId) : null // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- both callers pass an id that cleanUploadId limited to letters, digits, _ and -
+  private uploadPath(deviceId: string | undefined, uploadId: string): string | null {
+    if (!this.fileAccess || !deviceId) return null
+    const storageName = companionUploadStorageName(deviceId, uploadId)
+    if (!storageName) return null
+    // Both device scope and uploadId are limited to [A-Za-z0-9_-], so there are no separators and it stays inside uploadDir
+    return join(this.fileAccess.uploadDir, storageName) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- both parts are restricted to [A-Za-z0-9_-]
+  }
+
+  private isScheduledAttachmentInUse(filePath: string): boolean {
+    if (typeof this.db.listScheduledEmails !== 'function') return false
+    for (const item of this.db.listScheduledEmails()) {
+      const status = item.status as string
+      const active =
+        status === 'pending' ||
+        status === 'sending' ||
+        Boolean(this.syncManager?.isSendingScheduled?.(item.id))
+      if (!active) continue
+      for (const att of item.attachments || []) {
+        if (att.localPath && relative(filePath, att.localPath) === '') return true
+      }
+    }
+    return false
   }
 
   private async ensureUploadDirInventory(dir: string): Promise<Map<string, number>> {
@@ -972,7 +1031,7 @@ export class CompanionBridge {
     this.lastUploadSweepAt = now
     const waiting = new Set<string>()
     for (const item of this.db.listScheduledEmails()) {
-      for (const att of item.attachments || []) if (att.localPath) waiting.add(att.localPath)
+      for (const att of item.attachments || []) if (att.localPath) waiting.add(resolve(att.localPath))
     }
     const names = await readdir(dir).catch(() => [] as string[])
     const refreshedSizes = new Map<string, number>()
@@ -981,8 +1040,8 @@ export class CompanionBridge {
       // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- names read from the app's own upload folder
       const filePath = join(dir, name)
       const info = await stat(filePath).catch(() => null)
-      if (!info) continue
-      if (cleanUploadId(name) && !waiting.has(filePath) && now - info.mtimeMs > UPLOAD_STALE_MS) {
+      if (!info || !info.isFile()) continue
+      if (isManagedUploadFilename(name) && !waiting.has(resolve(filePath)) && now - info.mtimeMs > UPLOAD_STALE_MS) {
         await rm(filePath, { force: true }).catch(() => {})
         continue
       }
@@ -995,6 +1054,12 @@ export class CompanionBridge {
   }
 
   private async storeUploadPiece(filePath: string, offset: number, chunk: Buffer): Promise<CompanionReply> {
+    if (offset === 0 && this.isScheduledAttachmentInUse(filePath)) {
+      return {
+        status: 409,
+        body: { ok: false, error: 'This uploaded file is attached to a scheduled message and cannot be overwritten.' }
+      }
+    }
     const dir = this.fileAccess!.uploadDir
     let inventory = await this.ensureUploadDirInventory(dir)
     if (offset === 0 && Date.now() - this.lastUploadSweepAt >= UPLOAD_SWEEP_INTERVAL_MS) {
@@ -1052,7 +1117,8 @@ export class CompanionBridge {
 
   /** The uploaded files a message names, as attachments the mail sender can read. */
   private async uploadedAttachments(
-    raw: unknown
+    raw: unknown,
+    deviceId: string | undefined
   ): Promise<{ ok: true; attachments: ComposerAttachment[] } | { ok: false; error: string }> {
     if (raw === undefined || raw === null) return { ok: true, attachments: [] }
     if (!Array.isArray(raw)) return { ok: false, error: 'Attachments must be a list.' }
@@ -1065,7 +1131,7 @@ export class CompanionBridge {
     for (const item of raw) {
       const entry = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
       const uploadId = cleanUploadId(entry.uploadId)
-      const filePath = uploadId ? this.uploadPath(uploadId) : null
+      const filePath = uploadId ? this.uploadPath(deviceId, uploadId) : null
       const info = filePath ? await stat(filePath).catch(() => null) : null
       if (!uploadId || !filePath || !info || !info.isFile()) {
         return { ok: false, error: 'An attached file did not finish uploading. Attach it again.' }
@@ -1466,6 +1532,8 @@ export class CompanionBridge {
     if (!id) return this.getStatus()
     const remaining = this.loadDevices().filter((d) => d.id !== id)
     this.clearDeviceSyncStateForDevice(id)
+    this.aiCallsByDevice.delete(id)
+    this.destructiveCallsByDevice.delete(id)
     this.lastSeenByDeviceId.delete(id)
     this.lastSeenPersistedAt.delete(id)
     this.persistDeviceLastSeenNow()
@@ -1476,6 +1544,8 @@ export class CompanionBridge {
   revokeTokens(): CompanionBridgeStatus {
     this.saveDevices([])
     this.clearAllDeviceSyncState()
+    this.aiCallsByDevice.clear()
+    this.destructiveCallsByDevice.clear()
     this.lastSeenByDeviceId.clear()
     this.lastSeenPersistedAt.clear()
     this.persistDeviceLastSeenNow()
@@ -1715,6 +1785,50 @@ export class CompanionBridge {
   /** Whether a paired phone may read and change this conversation. */
   private isSharedThread<T extends FiledThread>(thread: T | null | undefined): thread is T {
     return Boolean(thread && this.isSharedAccount(thread.accountId) && !this.isWithheld(thread))
+  }
+
+  private checkAiRateLimit(deviceId: string | undefined, now = Date.now()): CompanionReply | null {
+    const key = deviceId || '__unknown__'
+    const cutoff = now - COMPANION_AI_RATE_LIMIT_WINDOW_MS
+    const recent = (this.aiCallsByDevice.get(key) ?? []).filter((at) => at > cutoff)
+    if (recent.length >= COMPANION_AI_RATE_LIMIT_MAX) {
+      this.aiCallsByDevice.set(key, recent)
+      const retryAfterMs = Math.max(1_000, (recent[0] ?? now) + COMPANION_AI_RATE_LIMIT_WINDOW_MS - now)
+      return {
+        status: 429,
+        body: {
+          ok: false,
+          error: 'Too many AI requests from this device. Please wait a minute and try again.',
+          retryable: true,
+          retryAfterMs
+        }
+      }
+    }
+    recent.push(now)
+    this.aiCallsByDevice.set(key, recent)
+    return null
+  }
+
+  private checkDestructiveRateLimit(deviceId: string | undefined, now = Date.now()): CompanionReply | null {
+    const key = deviceId || '__unknown__'
+    const cutoff = now - COMPANION_DESTRUCTIVE_RATE_LIMIT_WINDOW_MS
+    const recent = (this.destructiveCallsByDevice.get(key) ?? []).filter((at) => at > cutoff)
+    if (recent.length >= COMPANION_DESTRUCTIVE_RATE_LIMIT_MAX) {
+      this.destructiveCallsByDevice.set(key, recent)
+      const retryAfterMs = Math.max(1_000, (recent[0] ?? now) + COMPANION_DESTRUCTIVE_RATE_LIMIT_WINDOW_MS - now)
+      return {
+        status: 429,
+        body: {
+          ok: false,
+          error: 'Too many delete requests from this device. Please wait a minute and try again.',
+          retryable: true,
+          retryAfterMs
+        }
+      }
+    }
+    recent.push(now)
+    this.destructiveCallsByDevice.set(key, recent)
+    return null
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -3263,6 +3377,8 @@ export class CompanionBridge {
     }
 
     if (path === '/calendar/delete') {
+      const rateLimited = this.checkDestructiveRateLimit(phone.deviceId)
+      if (rateLimited) return rateLimited
       const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : ''
       if (!eventId) {
         return { status: 400, body: { ok: false, error: 'Missing eventId' } }
@@ -3493,6 +3609,10 @@ export class CompanionBridge {
       if (!action || !this.isSharedThread(thread)) {
         return { status: 400, body: { ok: false, error: 'Unknown thread or action' } }
       }
+      if (action === 'delete') {
+        const rateLimited = this.checkDestructiveRateLimit(phone.deviceId)
+        if (rateLimited) return rateLimited
+      }
       // Mail can only be deleted for good from Trash, as on the desktop
       if (action === 'delete' && thread.folderRole !== 'trash') {
         return { status: 400, body: { ok: false, error: 'Move the conversation to Trash first.' } }
@@ -3669,10 +3789,16 @@ export class CompanionBridge {
         return { status: 503, body: { ok: false, error: 'Attachments are not available on this computer yet.' } }
       }
       const uploadId = cleanUploadId(body.uploadId)
-      const filePath = uploadId ? this.uploadPath(uploadId) : null
+      const filePath = uploadId ? this.uploadPath(phone.deviceId, uploadId) : null
       if (!uploadId || !filePath) return { status: 400, body: { ok: false, error: 'Invalid upload' } }
       if (body.discard === true) {
         const run = this.uploadQueue.then(async (): Promise<CompanionReply> => {
+          if (this.isScheduledAttachmentInUse(filePath)) {
+            return {
+              status: 409,
+              body: { ok: false, error: 'This uploaded file is attached to a scheduled message and cannot be discarded.' }
+            }
+          }
           await rm(filePath, { force: true })
           this.recordUploadRemoved(filePath)
           return { status: 200, body: { ok: true, discarded: true } }
@@ -3742,7 +3868,7 @@ export class CompanionBridge {
       // Files that came from a phone were kept only for this message
       const uploadDir = this.fileAccess?.uploadDir
       for (const att of item.attachments || []) {
-        if (uploadDir && att.localPath && att.id.startsWith('upload-') && att.localPath.startsWith(uploadDir)) {
+        if (uploadDir && att.localPath && att.id.startsWith('upload-') && isPathInsideDir(att.localPath, uploadDir)) {
           await rm(att.localPath, { force: true }).catch(() => {})
           this.recordUploadRemoved(att.localPath)
         }
@@ -4037,8 +4163,8 @@ export class CompanionBridge {
             accountId: g.accountId,
             count: g.count,
             latestAt: g.latestAt,
-            // Only a web address is handed to the phone to open; anything else is left out
-            unsubscribeUrl: g.unsubscribeUrl && /^https?:\/\//i.test(g.unsubscribeUrl) ? g.unsubscribeUrl : undefined,
+            // Only an HTTPS address is handed to the phone to open; plain http and other schemes are left out
+            unsubscribeUrl: g.unsubscribeUrl && /^https:\/\//i.test(g.unsubscribeUrl) ? g.unsubscribeUrl : undefined,
             unsubscribeMailto: g.unsubscribeMailto,
             threadIds: g.threadIds.slice(0, 200)
           }))
@@ -4055,7 +4181,7 @@ export class CompanionBridge {
       const group = this.sharedSubscriptions([accountId]).find((g) => g.senderEmail === senderEmail)
       if (!group) return { status: 404, body: { ok: false, error: 'Unknown sender' } }
       const unsubscribeUrl =
-        group.unsubscribeUrl && /^https?:\/\//i.test(group.unsubscribeUrl) ? group.unsubscribeUrl : undefined
+        group.unsubscribeUrl && /^https:\/\//i.test(group.unsubscribeUrl) ? group.unsubscribeUrl : undefined
       if (path === '/subscriptions/unsubscribe' && !unsubscribeUrl && !group.unsubscribeMailto) {
         return { status: 400, body: { ok: false, error: 'This sender gave no way to unsubscribe.' } }
       }
@@ -4075,6 +4201,8 @@ export class CompanionBridge {
 
     if (path === '/assistant/ask') {
       if (!this.assistantAccess) return { status: 503, body: { ok: false, error: 'The assistant is not ready yet.' } }
+      const rateLimited = this.checkAiRateLimit(phone.deviceId)
+      if (rateLimited) return rateLimited
       const question = typeof body.question === 'string' ? body.question.trim().slice(0, 2000) : ''
       if (!question) return { status: 400, body: { ok: false, error: 'Ask a question first.' } }
       const accountIds = this.requestedAccountIds(body)
@@ -4099,6 +4227,8 @@ export class CompanionBridge {
 
     if (path === '/autopilot/compile') {
       if (!this.assistantAccess) return { status: 503, body: { ok: false, error: 'Rules are not ready yet.' } }
+      const rateLimited = this.checkAiRateLimit(phone.deviceId)
+      if (rateLimited) return rateLimited
       const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 2000) : ''
       if (!prompt) return { status: 400, body: { ok: false, error: 'Describe what the rule should do.' } }
       const compiled = await this.assistantAccess.compileRule(prompt)
@@ -4132,6 +4262,10 @@ export class CompanionBridge {
     }
 
     if (path === '/autopilot/toggle' || path === '/autopilot/delete') {
+      if (path === '/autopilot/delete') {
+        const rateLimited = this.checkDestructiveRateLimit(phone.deviceId)
+        if (rateLimited) return rateLimited
+      }
       const rule = this.db.listAutopilotRules().find((r) => r.id === body.id)
       if (!rule) return { status: 404, body: { ok: false, error: 'That rule is no longer there.' } }
       if (path === '/autopilot/toggle') this.db.toggleAutopilotRule(rule.id, body.enabled === true)
@@ -4159,7 +4293,7 @@ export class CompanionBridge {
       }
       const answered = requestId && this.sentRequests().find(([id]) => id === requestId)
       if (answered) return { status: 200, body: answered[1] }
-      const run = this.sendFromPhone(body).then((reply) => {
+      const run = this.sendFromPhone(body, phone.deviceId).then((reply) => {
         if (requestId && reply.status === 200) {
           this.db.setRawKv?.(COMPANION_SENT_KV, JSON.stringify([...this.sentRequests(), [requestId, reply.body]].slice(-SENT_REQUESTS_KEPT)))
         }
@@ -4183,14 +4317,14 @@ export class CompanionBridge {
     }
   }
 
-  private async sendFromPhone(body: Record<string, unknown>): Promise<CompanionReply> {
+  private async sendFromPhone(body: Record<string, unknown>, deviceId?: string): Promise<CompanionReply> {
     // Checked like a message from the desktop window: every field must be plain text
     // The phone names its files by upload id; a path on this computer is never taken from it
     const sent = parseSendEmailPayload({ ...body, attachments: undefined })
     if (sent.to.length === 0 || !this.isSharedAccount(sent.accountId)) {
       return { status: 400, body: { ok: false, error: 'Missing recipients or unknown account' } }
     }
-    const uploads = await this.uploadedAttachments(body.attachments)
+    const uploads = await this.uploadedAttachments(body.attachments, deviceId)
     if (!uploads.ok) return { status: 400, body: { ok: false, error: uploads.error } }
     const scheduleAt =
       typeof sent.scheduleAt === 'number' && sent.scheduleAt > Date.now() + 10_000 ? sent.scheduleAt : undefined

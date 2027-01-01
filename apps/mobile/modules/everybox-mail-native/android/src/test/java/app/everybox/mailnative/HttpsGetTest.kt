@@ -10,6 +10,7 @@ import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -229,5 +230,151 @@ class HttpsGetTest {
     }
     val closed = ServerSocket(0).use { it.localPort }
     assertEquals(mapOf("connected" to false, "status" to 0, "body" to ""), postJson("http://127.0.0.1:$closed/", "{}", 1_000, 5_000, 1000))
+  }
+
+  @Test
+  fun postJsonAllowsHttpsAndPrivateOrTailscaleHttp() {
+    val privateResolver: (String) -> Array<InetAddress> = { host ->
+      when (host) {
+        "desktop.tail1234.ts.net" -> arrayOf(InetAddress.getByName("100.100.1.1"))
+        "studio.local" -> arrayOf(InetAddress.getByName("192.168.1.25"))
+        "workstation" -> arrayOf(InetAddress.getByName("10.0.0.9"))
+        else -> InetAddress.getAllByName(host)
+      }
+    }
+
+    // HTTPS is allowed for any valid host (public or private)
+    for (url in listOf(
+      "https://api.example.com/v1/chat/completions",
+      "https://93.184.216.34/api/companion",
+      "https://desktop.tail1234.ts.net/api/companion"
+    )) {
+      assertFalse(url, fails { validatePostJsonTarget(URL(url), privateResolver) })
+    }
+
+    // Plain HTTP is allowed for loopback, RFC1918, link-local, Tailscale CGNAT, IPv6 ULA, and local/Tailscale names resolving to private IPs
+    for (url in listOf(
+      "http://127.0.0.1:47832/api/companion",
+      "http://[::1]:47832/api/companion",
+      "http://10.0.0.5:47832/api/companion",
+      "http://172.20.1.5:47832/api/companion",
+      "http://192.168.1.42:47832/api/companion",
+      "http://169.254.1.5:47832/api/companion",
+      "http://100.100.1.1:47832/api/companion",
+      "http://[fd7a:115c:a1e0::1]:47832/api/companion",
+      "http://desktop.tail1234.ts.net:47832/api/companion",
+      "http://studio.local:47832/api/companion",
+      "http://workstation:47832/api/companion"
+    )) {
+      assertFalse(url, fails { validatePostJsonTarget(URL(url), privateResolver) })
+    }
+  }
+
+  @Test
+  fun postJsonRejectsPublicHttpAndDnsRebinding() {
+    val rebindingResolver: (String) -> Array<InetAddress> = { host ->
+      when (host) {
+        "rebind.ts.net" -> arrayOf(InetAddress.getByName("93.184.216.34"))
+        "mixed.ts.net" -> arrayOf(InetAddress.getByName("100.64.1.2"), InetAddress.getByName("93.184.216.34"))
+        "spoofed.local" -> arrayOf(InetAddress.getByName("8.8.8.8"))
+        "workstation" -> arrayOf(InetAddress.getByName("93.184.216.34"))
+        else -> InetAddress.getAllByName(host)
+      }
+    }
+
+    for (url in listOf(
+      "http://example.com/api/companion",
+      "http://93.184.216.34/api/companion",
+      "http://8.8.8.8:8080/api",
+      "http://100.128.0.1:47832/api",
+      "http://172.32.0.1:47832/api",
+      "http://[2606:4700::1]:47832/api",
+      "http://0.0.0.0:47832/api",
+      "http://rebind.ts.net:47832/api",
+      "http://mixed.ts.net:47832/api",
+      "http://spoofed.local:47832/api",
+      "http://workstation:47832/api",
+      "file:///etc/hosts"
+    )) {
+      assertTrue(url, fails { validatePostJsonTarget(URL(url), rebindingResolver) })
+    }
+
+    // postJson refuses public cleartext immediately without connecting
+    assertEquals(
+      mapOf("connected" to false, "status" to 0, "body" to ""),
+      postJson("http://93.184.216.34:47832/api/companion", "{}", 1_000, 1_000, 1000)
+    )
+    assertEquals(
+      mapOf("connected" to false, "status" to 0, "body" to ""),
+      postJson("http://example.com/api/companion", "{}", 1_000, 1_000, 1000)
+    )
+  }
+
+  @Test
+  fun postJsonWithHeadersSendsCustomHeadersAndBlocks307Redirect() {
+    val redirectTargetHits = AtomicInteger(0)
+    var seenRedirectRequest = ""
+    withServer({
+      readRequest(it)
+      redirectTargetHits.incrementAndGet()
+      answer(it, "200 OK", "", "{\"stolen\":true}".toByteArray())
+    }) { targetPort ->
+      withServer({
+        seenRedirectRequest = readRequest(it)
+        answer(
+          it,
+          "307 Temporary Redirect",
+          "Location: http://127.0.0.1:$targetPort/v1/chat/completions\r\n",
+          ByteArray(0)
+        )
+      }) { primaryPort ->
+        val reply = postJson(
+          "http://127.0.0.1:$primaryPort/v1/chat/completions",
+          "{\"messages\":[{\"role\":\"user\",\"content\":\"sensitive mail\"}]}",
+          1_000,
+          5_000,
+          10_000,
+          "ai-redirect-check",
+          mapOf("Authorization" to "Bearer secret-token", "x-goog-api-key" to "gem-secret")
+        )
+        assertEquals(mapOf("connected" to true, "status" to 307, "body" to ""), reply)
+      }
+    }
+    assertEquals(0, redirectTargetHits.get())
+    assertTrue(seenRedirectRequest, seenRedirectRequest.contains("Authorization: Bearer secret-token", ignoreCase = true))
+    assertTrue(seenRedirectRequest, seenRedirectRequest.contains("x-goog-api-key: gem-secret", ignoreCase = true))
+
+    // Normal 200 OK carries custom headers and returns the JSON body
+    var seenOkRequest = ""
+    withServer({
+      seenOkRequest = readRequest(it)
+      answer(it, "200 OK", "", "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}".toByteArray())
+    }) { port ->
+      val reply = postJson(
+        "http://127.0.0.1:$port/v1/chat/completions",
+        "{\"model\":\"qwen\"}",
+        1_000,
+        5_000,
+        10_000,
+        "ai-ok-check",
+        mapOf("x-api-key" to "key-123", "anthropic-version" to "2023-06-01")
+      )
+      assertEquals(200, reply["status"])
+      assertEquals("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}", reply["body"])
+      assertTrue(seenOkRequest, seenOkRequest.contains("x-api-key: key-123", ignoreCase = true))
+      assertTrue(seenOkRequest, seenOkRequest.contains("anthropic-version: 2023-06-01", ignoreCase = true))
+    }
+
+    // Header injection (CR/LF) is rejected before connecting
+    val injected = postJson(
+      "http://127.0.0.1:9/v1/chat/completions",
+      "{}",
+      1_000,
+      1_000,
+      10_000,
+      "ai-crlf",
+      mapOf("Authorization" to "Bearer ok\r\nX-Injected: bad")
+    )
+    assertEquals(mapOf("connected" to false, "status" to 0, "body" to ""), injected)
   }
 }
