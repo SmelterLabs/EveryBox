@@ -6,12 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   exportEventsToIcs,
   ingestIcsText,
-  isSameRegistrableDomain,
   mailPasswordCalendarHost,
   sendItipReplyEmail,
   syncImapAccountCalendars,
   updateCalDavEvent
 } from '../src/main/calendar/caldav-sync'
+import { isSameRegistrableDomain } from '../packages/shared/src/domains'
 import { normalizeEventDescription } from '../src/main/calendar/calendar-utils'
 import { GlassmailDB } from '../src/main/db/database'
 import type { SecretStore } from '../src/main/security/secrets'

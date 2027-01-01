@@ -175,6 +175,16 @@ export function isGmailAccount(account: { provider: string; desktopProvider?: st
   return (account?.desktopProvider ?? account?.provider) === 'gmail'
 }
 
+/** What Spam does for these conversations; undefined where there is nothing to say about a sender. */
+export function spamActionFor(
+  targets: ReadonlyArray<Pick<MobileThreadItem, 'folderRole'>>
+): { spam: boolean; label: string; detail: string } | undefined {
+  if (targets.length === 0 || targets.every((t) => t.folderRole === 'sent' || t.folderRole === 'drafts')) return undefined
+  return targets.every((t) => t.folderRole === 'junk')
+    ? { spam: false, label: 'Not spam', detail: 'To the Inbox, and keep mail from this sender out of Junk' }
+    : { spam: true, label: 'Spam', detail: 'To Junk, with new mail from this sender' }
+}
+
 /** The system folders a conversation of this account can be moved to from this device. */
 export function systemMoveRoles(
   account: Pick<Account, 'provider' | 'isDemo'>

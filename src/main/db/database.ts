@@ -347,6 +347,21 @@ export const DEFAULT_SETTINGS: AppSettings = {
   }
 }
 
+// What kv_settings holds for one account, under `<kind>:<account id>`; it goes when the account does
+const ACCOUNT_KV_KINDS = [
+  'imap_folder_state',
+  'imap_auth_servers',
+  'outlook_auth_servers',
+  'outlook_first_read',
+  'microsoft_delta',
+  'microsoft_cal_delta',
+  'gcal_sync_state',
+  'caldav_sync_state',
+  'ics_sync_state',
+  'gmail_secondary_bootstrap_pending',
+  'sender_judged'
+]
+
 // messages.sender_verified: 2 the server vouched for the sender, 3 it did not. Anything else is no answer: NULL,
 // and the 0 and 1 of versions that believed any server.
 const senderVerdict = (stored: unknown): boolean | undefined => (stored === 2 ? true : stored === 3 ? false : undefined)
@@ -2811,18 +2826,7 @@ export class GlassmailDB {
     ]) {
       this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(id)
     }
-    for (const kind of [
-      'imap_folder_state',
-      'imap_auth_servers',
-      'outlook_auth_servers',
-      'outlook_first_read',
-      'microsoft_delta',
-      'microsoft_cal_delta',
-      'gcal_sync_state',
-      'caldav_sync_state',
-      'ics_sync_state',
-      'gmail_secondary_bootstrap_pending'
-    ]) {
+    for (const kind of ACCOUNT_KV_KINDS) {
       this.db
         .prepare("DELETE FROM kv_settings WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || ':'")
         .run(`${kind}:${id}`)
@@ -3117,18 +3121,7 @@ export class GlassmailDB {
       ]) {
         this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(id)
       }
-      for (const kind of [
-        'imap_folder_state',
-        'imap_auth_servers',
-        'outlook_auth_servers',
-        'outlook_first_read',
-        'microsoft_delta',
-        'microsoft_cal_delta',
-        'gcal_sync_state',
-        'caldav_sync_state',
-        'ics_sync_state',
-        'gmail_secondary_bootstrap_pending'
-      ]) {
+      for (const kind of ACCOUNT_KV_KINDS) {
         this.db
           .prepare("DELETE FROM kv_settings WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || ':'")
           .run(`${kind}:${id}`)

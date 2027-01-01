@@ -195,7 +195,7 @@ internal class ImapSmtpEngine {
           targets.add("sent" to maxSentMessages)
         }
         if (maxSecondaryMessages > 0) {
-          for (secondaryRole in listOf("archive", "trash", "drafts")) {
+          for (secondaryRole in listOf("archive", "trash", "drafts", "junk")) {
             if (specialFolders.containsKey(secondaryRole)) {
               targets.add(secondaryRole to maxSecondaryMessages)
             }

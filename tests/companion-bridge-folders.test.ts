@@ -154,6 +154,7 @@ beforeEach(async () => {
     getRawKv: (k: string) => kvStore.get(k) ?? null,
     setRawKv: (k: string, v: string) => void kvStore.set(k, v),
     listAccounts: () => accounts,
+    runTransaction: (fn: () => unknown) => fn(),
     getAccount: (id: string) => accounts.find((a) => a.id === id),
     getThreadDetail: (id: string) => threads[id] ?? null,
     getThreadMetadata: (id: string) => threads[id] ?? null,
@@ -439,6 +440,30 @@ describe('moving conversations', () => {
     expect(res.json).toMatchObject({ ok: true, moved: 2 })
     expect(moved).toEqual([{ ids: ['t-inbox', 't-home'], role: 'archive', name: undefined }])
     expect(crossMoves).toEqual([])
+  })
+
+  it('files mail marked as spam on the phone in Junk and blocks its sender', async () => {
+    const device = await pair()
+    const res = await call(device, '/move', { threadIds: ['t-inbox'], folderRole: 'junk', spam: true })
+    expect(res.json).toMatchObject({ ok: true, moved: 1 })
+    expect(moved).toEqual([{ ids: ['t-inbox'], role: 'junk', name: undefined }])
+    await settle()
+    expect(remoteCalls[0].slice(0, 3)).toEqual([['t-inbox'], 'move', 'junk'])
+    expect((remoteCalls[0][3] as { report: string }[])[0].report).toBe('junk')
+    const { rules } = (await call(device, '/sender-rules/list')).json as { rules: { sender: string; action: string }[] }
+    // The account's own company: one colleague, not everybody
+    expect(rules).toMatchObject([{ sender: 'pat@example.com', action: 'block' }])
+  })
+
+  it('takes in what the phone decided about senders and answers with the whole list', async () => {
+    const device = await pair()
+    const rule = (sender: string, action = 'block') => ({ sender, action, since: 5 })
+    await call(device, '/sender-rules/change', { added: [rule('shop.example'), rule('old.example')], removed: [] })
+    const res = await call(device, '/sender-rules/change', {
+      added: [rule('shop.example', 'allow'), { sender: 'not a sender', action: 'block' }],
+      removed: ['old.example', 7]
+    })
+    expect(res.json.rules).toEqual([rule('shop.example', 'allow')])
   })
 
   it('keeps a move in the outbox when the mail server could not be reached', async () => {

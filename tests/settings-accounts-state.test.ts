@@ -176,6 +176,7 @@ describe('Settings > Accounts truth after connecting, editing, removing, and swi
       getContactCount: vi.fn().mockResolvedValue(0),
       getSettings: vi.fn().mockResolvedValue(makeSettings()),
       listAccounts: vi.fn().mockResolvedValue([]),
+      listSenderRules: vi.fn().mockResolvedValue([]),
       listFolders: vi.fn().mockResolvedValue([]),
       listWorkspaces: vi.fn().mockResolvedValue([]),
       listSnippets: vi.fn().mockResolvedValue([]),

@@ -688,6 +688,18 @@ export async function applyGmailThreadMutation(
   })
 }
 
+/** Files a conversation as spam, or takes it out of Spam. */
+export async function moveGmailThread(accountId: string, gmailThreadId: string, to: 'junk' | 'inbox'): Promise<void> {
+  await gmailFetch(accountId, `/threads/${encodeURIComponent(gmailThreadId)}/modify`, {
+    method: 'POST',
+    body: JSON.stringify(
+      to === 'junk'
+        ? { addLabelIds: ['SPAM'], removeLabelIds: ['INBOX'] }
+        : { addLabelIds: ['INBOX'], removeLabelIds: ['SPAM', 'TRASH'] }
+    )
+  })
+}
+
 export async function applyGmailMutation(
   accountId: string,
   action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar',

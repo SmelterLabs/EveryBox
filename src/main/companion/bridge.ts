@@ -27,6 +27,8 @@ import type {
 import { parseNaturalLanguageSearch } from '../ai/nl-search'
 import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calendar-utils'
 import { resolveInlineCidImagesForThread } from '../mail/inline-cid'
+import { getSenderRules, markSpam, saveSenderRules } from '../mail/spam'
+import { parseSenderRules } from '../../../packages/shared/src/sender-rules'
 import { stripHiddenCharacters } from '../../../packages/shared/src/classifier'
 import { getInviteCardActions } from '../../../packages/shared/src/invite-actions'
 import { isOpenDraft } from '../../../packages/shared/src/message-folder'
@@ -136,6 +138,7 @@ const READ_ONLY_COMPANION_PATHS = new Set([
   '/snippets/list',
   '/search',
   '/image-trust/list',
+  '/sender-rules/list',
   '/thread/inline-images',
   '/workflow/state',
   '/reminders/list',
@@ -353,7 +356,7 @@ interface HydratedCompanionThread {
     isRead: boolean
     isStarred: boolean
     isSelf: boolean
-    senderVerified: boolean
+    senderVerified?: boolean
     listUnsubscribe?: string
     calendarInvite?: Record<string, unknown>
     attachments: Array<{
@@ -2154,7 +2157,7 @@ export class CompanionBridge {
             isRead: m.isRead,
             isStarred: m.isStarred,
             isSelf: m.isSent,
-            senderVerified: m.senderVerified === true,
+            senderVerified: m.senderVerified,
             listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
             ...(invite ? { calendarInvite: invitePayload(invite, threadAccount) } : {}),
             attachments: (m.attachments || [])
@@ -3102,7 +3105,16 @@ export class CompanionBridge {
       const sameAccount = threads.filter((t) => !targetAccountId || t.accountId === targetAccountId)
       const crossAccount = threads.filter((t) => targetAccountId && t.accountId !== targetAccountId)
 
-      if (sameAccount.length > 0) {
+      if (sameAccount.length > 0 && typeof body.spam === 'boolean') {
+        // Spam or Not spam on the phone: the folder says the same, for a desktop that does not know of it yet
+        const spam = body.spam
+        const { threadIds: markedIds, snapshots } = markSpam(
+          this.db,
+          sameAccount.map((t) => t.id),
+          spam
+        )
+        this.handOffToRemote(markedIds, 'move', spam ? 'junk' : 'inbox', snapshots, undefined)
+      } else if (sameAccount.length > 0) {
         const sameIds = sameAccount.map((t) => t.id)
         const snapshots = sameAccount.map((t) => ({
           threadId: t.id,
@@ -3798,6 +3810,19 @@ export class CompanionBridge {
           threads: mail.threads
         }
       }
+    }
+
+    if (path === '/sender-rules/list' || path === '/sender-rules/change') {
+      let rules = getSenderRules(this.db)
+      if (path === '/sender-rules/change') {
+        // What was decided on the phone since it last asked: a rule, or a sender it forgot
+        const removed = Array.isArray(body.removed) ? body.removed.filter((s): s is string => typeof s === 'string') : []
+        const added = parseSenderRules(body.added)
+        const changed = new Set([...removed, ...added.map((r) => r.sender)])
+        rules = parseSenderRules([...rules.filter((r) => !changed.has(r.sender)), ...added])
+        saveSenderRules(this.db, rules)
+      }
+      return { status: 200, body: { ok: true, rules } }
     }
 
     if (

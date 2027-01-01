@@ -162,6 +162,7 @@ describe('mobile IMAP threading', () => {
         account_id TEXT NOT NULL,
         message_id_header TEXT NOT NULL DEFAULT '',
         from_email TEXT NOT NULL DEFAULT '',
+        folder_role TEXT NOT NULL DEFAULT 'inbox',
         sent_at INTEGER NOT NULL
       );
       CREATE INDEX idx_messages_thread ON messages(thread_id, sent_at ASC);

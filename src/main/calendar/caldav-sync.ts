@@ -15,6 +15,7 @@ async function getCreateDAVClient(): Promise<typeof CreateDAVClientFn> {
 
 import type { GlassmailDB } from '../db/database'
 import { createSmtpTransport, smtpPassword } from '../mail/smtp'
+import { isSameRegistrableDomain } from '../../../packages/shared/src/domains'
 import type { SecretStore } from '../security/secrets'
 import type {
   Account,
@@ -266,93 +267,6 @@ function isPublicHttps(url: URL): boolean {
 async function resolvesPublicly(host: string): Promise<boolean> {
   const addresses = await lookup(host, { all: true }).catch(() => [])
   return addresses.every((a) => isPublicAddress(a.address))
-}
-
-// Second-level labels under which country registries sell names (com.pk, co.tz, or.at). Under any
-// two-letter domain these count as part of the suffix, whether or not the list below names them.
-const REGISTRY_LABELS = new Set(['ac', 'co', 'com', 'edu', 'go', 'gob', 'gouv', 'gov', 'mil', 'ne', 'net', 'nom', 'or', 'org', 'sch'])
-
-// Hosting names whose customers sit at different depths: every host below them stands alone
-const SHARED_HOSTING = ['amazonaws.com', 'appspot.com', 'azure.com', 'cloudfront.net', 'railway.app', 'run.app', 'ts.net']
-
-// Well-known multi-label public suffixes (ccTLD second-level registries & shared hosting roots)
-// so distinct tenants under e.g. *.co.uk or *.com.au are never treated as the same domain.
-const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
-  // UK
-  'ac.uk', 'co.uk', 'gov.uk', 'ltd.uk', 'me.uk', 'net.uk', 'nhs.uk', 'org.uk', 'plc.uk', 'police.uk', 'sch.uk',
-  // Australia & New Zealand
-  'asn.au', 'com.au', 'edu.au', 'gov.au', 'id.au', 'net.au', 'org.au',
-  'ac.nz', 'co.nz', 'gen.nz', 'geek.nz', 'govt.nz', 'iwi.nz', 'kiwi.nz', 'maori.nz', 'mil.nz', 'net.nz', 'org.nz', 'school.nz',
-  // Japan & Korea
-  'ac.jp', 'ad.jp', 'co.jp', 'ed.jp', 'go.jp', 'gr.jp', 'lg.jp', 'ne.jp', 'or.jp',
-  'ac.kr', 'co.kr', 'go.kr', 'hs.kr', 'kg.kr', 'mil.kr', 'ms.kr', 'ne.kr', 'or.kr', 'pe.kr', 're.kr', 'sc.kr',
-  // Americas
-  'agr.br', 'art.br', 'blog.br', 'com.br', 'edu.br', 'emp.br', 'eng.br', 'esp.br', 'etc.br', 'gov.br', 'ind.br', 'inf.br', 'mil.br', 'net.br', 'org.br', 'rec.br', 'srv.br', 'tmp.br', 'tur.br', 'tv.br', 'vlog.br', 'wiki.br',
-  'com.ar', 'edu.ar', 'gob.ar', 'gov.ar', 'int.ar', 'mil.ar', 'net.ar', 'org.ar', 'tur.ar',
-  'com.mx', 'edu.mx', 'gob.mx', 'net.mx', 'org.mx',
-  'com.co', 'edu.co', 'gov.co', 'mil.co', 'net.co', 'nom.co', 'org.co',
-  'com.pe', 'edu.pe', 'gob.pe', 'mil.pe', 'net.pe', 'nom.pe', 'org.pe',
-  'co.ve', 'com.ve', 'edu.ve', 'gob.ve', 'info.ve', 'net.ve', 'org.ve', 'web.ve',
-  'ab.ca', 'bc.ca', 'mb.ca', 'nb.ca', 'nf.ca', 'nl.ca', 'ns.ca', 'nt.ca', 'nu.ca', 'on.ca', 'pe.ca', 'qc.ca', 'sk.ca', 'yk.ca',
-  // Asia
-  'ac.cn', 'com.cn', 'edu.cn', 'gov.cn', 'mil.cn', 'net.cn', 'org.cn',
-  'com.hk', 'edu.hk', 'gov.hk', 'idv.hk', 'net.hk', 'org.hk',
-  'club.tw', 'com.tw', 'ebiz.tw', 'edu.tw', 'game.tw', 'gov.tw', 'idv.tw', 'mil.tw', 'net.tw', 'org.tw',
-  'com.sg', 'edu.sg', 'gov.sg', 'net.sg', 'org.sg', 'per.sg',
-  'ac.in', 'co.in', 'edu.in', 'firm.in', 'gen.in', 'gov.in', 'ind.in', 'mil.in', 'net.in', 'nic.in', 'org.in', 'res.in',
-  'ac.id', 'biz.id', 'co.id', 'desa.id', 'go.id', 'mil.id', 'my.id', 'net.id', 'or.id', 'ponpes.id', 'sch.id', 'web.id',
-  'com.my', 'edu.my', 'gov.my', 'mil.my', 'name.my', 'net.my', 'org.my',
-  'com.ph', 'edu.ph', 'gov.ph', 'i.ph', 'mil.ph', 'net.ph', 'ngo.ph', 'org.ph',
-  'ac.th', 'co.th', 'go.th', 'in.th', 'mi.th', 'net.th', 'or.th',
-  'ac.vn', 'biz.vn', 'com.vn', 'edu.vn', 'gov.vn', 'health.vn', 'info.vn', 'int.vn', 'name.vn', 'net.vn', 'org.vn', 'pro.vn',
-  // Europe, Middle East, Africa
-  'ac.at', 'co.at', 'gv.at', 'or.at',
-  'com.pl', 'edu.pl', 'gov.pl', 'info.pl', 'net.pl', 'org.pl',
-  'com.tr', 'edu.tr', 'gen.tr', 'gov.tr', 'k12.tr', 'mil.tr', 'net.tr', 'org.tr', 'web.tr',
-  'com.ua', 'edu.ua', 'gov.ua', 'in.ua', 'net.ua', 'org.ua',
-  'ac.il', 'co.il', 'gov.il', 'idf.il', 'k12.il', 'muni.il', 'net.il', 'org.il',
-  'ac.za', 'co.za', 'edu.za', 'gov.za', 'law.za', 'mil.za', 'net.za', 'nom.za', 'org.za', 'web.za',
-  'com.eg', 'edu.eg', 'eun.eg', 'gov.eg', 'mil.eg', 'name.eg', 'net.eg', 'org.eg', 'sci.eg',
-  'com.sa', 'edu.sa', 'gov.sa', 'med.sa', 'net.sa', 'org.sa', 'pub.sa', 'sch.sa',
-  'com.ng', 'edu.ng', 'gov.ng', 'i.ng', 'mil.ng', 'mobi.ng', 'name.ng', 'net.ng', 'org.ng', 'sch.ng',
-  'ac.ke', 'co.ke', 'go.ke', 'info.ke', 'me.ke', 'mobi.ke', 'ne.ke', 'or.ke', 'sc.ke',
-  // Common multi-tenant hosting suffixes
-  'azurewebsites.net', 'github.io', 'gitlab.io', 'herokuapp.com', 'netlify.app', 'pages.dev', 'vercel.app', 'workers.dev',
-  'firebaseapp.com', 'fly.dev', 'onrender.com', 'web.app', 'your-storageshare.de', 'ngrok.app', 'ngrok.io', 'ngrok-free.app',
-  // Names handed out for home servers
-  'ddns.net', 'diskstation.me', 'dscloud.me', 'duckdns.org', 'dynu.net', 'dynv6.net', 'freeddns.org', 'hopto.org', 'i234.me',
-  'myds.me', 'myfritz.net', 'myqnapcloud.com', 'mywire.org', 'no-ip.org', 'selfhost.eu', 'spdns.de', 'synology.me', 'sytes.net', 'zapto.org',
-  // Names sold below a company's own domain
-  'br.com', 'cn.com', 'co.com', 'com.de', 'de.com', 'eu.com', 'gb.net', 'jpn.com', 'ru.com', 'sa.com', 'se.net', 'uk.com', 'uk.net', 'us.com', 'za.com'
-])
-
-/**
- * Returns the public-suffix-aware registrable domain (eTLD+1) for a hostname,
- * or the normalized IP literal / single-label host (e.g. localhost).
- * Returns null if the input is empty or is itself a bare public suffix (e.g. "co.uk").
- */
-export function registrableDomain(rawHost: string): string | null {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
-  if (!host) return null
-  // IPv4 or IPv6 literal
-  if (/^\d+(?:\.\d+){3}$/.test(host) || host.includes(':')) return host
-  const labels = host.split('.').filter(Boolean)
-  if (labels.length === 0) return null
-  if (labels.length === 1) return labels[0]
-  const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`
-  if (SHARED_HOSTING.some((s) => host.endsWith(`.${s}`))) return host
-  const [secondLevel, topLevel] = labels.slice(-2)
-  if (MULTI_LABEL_PUBLIC_SUFFIXES.has(lastTwo) || (topLevel.length === 2 && REGISTRY_LABELS.has(secondLevel))) {
-    if (labels.length < 3) return null
-    return `${labels[labels.length - 3]}.${lastTwo}`
-  }
-  return lastTwo
-}
-
-export function isSameRegistrableDomain(hostA: string, hostB: string): boolean {
-  const a = registrableDomain(hostA)
-  const b = registrableDomain(hostB)
-  return Boolean(a && b && a === b)
 }
 
 // Mail and calendar hosts on one provider's domain where no extra prompt is needed

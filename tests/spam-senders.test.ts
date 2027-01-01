@@ -1,0 +1,256 @@
+import { mkdtempSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { GlassmailDB } from '../src/main/db/database'
+import type { GraphClient } from '../src/main/mail/microsoft-graph'
+import { mutateMicrosoftMessages } from '../src/main/mail/microsoft-sync'
+import { getSenderRules, markSpam, sortArrivals, undoSpam } from '../src/main/mail/spam'
+import { SyncManager, type ThreadMutationSnapshot } from '../src/main/mail/sync-manager'
+import type { SecretStore } from '../src/main/security/secrets'
+import type { Account, Message } from '../src/shared/types'
+
+const T0 = Date.UTC(2026, 11, 1)
+const ACC = 'acc-1'
+
+let dir: string
+let db: GlassmailDB
+let remote: { ids: string[]; role?: string; snapshots?: ThreadMutationSnapshot[] }[]
+const sync = {
+  syncThreadMutationToRemote: async (ids: string[], _action: string, role?: string, snapshots?: ThreadMutationSnapshot[]) => {
+    remote.push({ ids, role, snapshots })
+  }
+} as unknown as Pick<SyncManager, 'syncThreadMutationToRemote'>
+
+function account(id: string, email: string, provider: Account['provider'] = 'imap'): void {
+  db.upsertAccount({
+    id,
+    name: id,
+    email,
+    provider,
+    color: '#3b82f6',
+    isEnabled: true,
+    calendarEnabled: false,
+    signatureHtml: '',
+    syncStatus: 'idle'
+  } as Account)
+}
+
+function mail(name: string, from: string, extra: Partial<Message> = {}): string {
+  const accountId = extra.accountId ?? ACC
+  const threadId = extra.threadId ?? `${accountId}|${name}`
+  db.upsertMessageAndThread(
+    {
+      id: `${accountId}|m-${name}`,
+      accountId,
+      threadId,
+      remoteId: `r-${name}`,
+      messageIdHeader: `<${name}@mail.example>`,
+      from: { name: 'Sender', email: from },
+      to: [{ name: 'Me', email: 'me@work.example' }],
+      cc: [],
+      bcc: [],
+      subject: name,
+      snippet: '',
+      bodyText: '',
+      bodyHtml: '',
+      date: T0,
+      isRead: false,
+      isStarred: false,
+      isDraft: false,
+      isSent: false,
+      folderRole: 'inbox',
+      folderName: 'Inbox',
+      labels: [],
+      category: 'people',
+      hasAttachments: false,
+      attachments: [],
+      trackersBlocked: 0,
+      senderVerified: true,
+      ...extra
+    },
+    name
+  )
+  return threadId
+}
+
+const folderOf = (threadId: string): string | undefined => db.getThreadMetadata(threadId)?.folderRole
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'everybox-spam-'))
+  db = new GlassmailDB(dir)
+  remote = []
+  account(ACC, 'me@work.example')
+  account('acc-2', 'me@gmail.com', 'gmail')
+})
+
+afterEach(() => {
+  db.db.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+describe('Spam', () => {
+  it('moves the mail to Junk, and later mail from that company in every account', () => {
+    const first = mail('first', 'deals@news.shop.example')
+    const res = markSpam(db, [first], true, T0 + 10)
+    expect(folderOf(first)).toBe('junk')
+    expect(res.snapshots[0]).toMatchObject({ folderRole: 'inbox', report: 'junk' })
+    expect(getSenderRules(db)).toEqual([{ sender: 'shop.example', action: 'block', since: T0 + 10 }])
+
+    const here = mail('later', 'other@shop.example', { date: T0 + 20 })
+    const there = mail('there', 'x@shop.example', { accountId: 'acc-2', date: T0 + 20 })
+    const friend = mail('friend', 'pat@home.example', { date: T0 + 20 })
+    expect(sortArrivals(db, sync, ACC, [here, friend])).toBe(true)
+    expect(sortArrivals(db, sync, 'acc-2', [there])).toBe(true)
+    expect([here, there, friend].map(folderOf)).toEqual(['junk', 'junk', 'inbox'])
+    expect(remote.map((r) => [r.ids, r.role])).toEqual([
+      [[here], 'junk'],
+      [[there], 'junk']
+    ])
+    // Sorting is not the person's word, so no mail service is told it is
+    expect(remote[0].snapshots?.[0].report).toBeUndefined()
+  })
+
+  it('leaves older mail of that sender, and mail the person moved back by hand', () => {
+    const old = mail('old', 'a@shop.example', { date: T0 - 1000 })
+    markSpam(db, [mail('first', 'a@shop.example')], true, T0 + 10)
+    expect(sortArrivals(db, sync, ACC, [old])).toBe(false)
+    const later = mail('later', 'a@shop.example', { date: T0 + 20 })
+    sortArrivals(db, sync, ACC, [later])
+    db.moveThreads([later], 'inbox')
+    expect(sortArrivals(db, sync, ACC, [later])).toBe(false)
+    expect(folderOf(later)).toBe('inbox')
+  })
+
+  it('does not block a company whose name a forger used', () => {
+    markSpam(db, [mail('scam', 'service@bank.example', { senderVerified: false })], true, T0 + 10)
+    const real = mail('real', 'service@bank.example', { date: T0 + 20 })
+    const scam = mail('scam2', 'help@bank.example', { date: T0 + 20, senderVerified: false })
+    sortArrivals(db, sync, ACC, [real, scam])
+    expect([real, scam].map(folderOf)).toEqual(['inbox', 'junk'])
+  })
+
+  it('moves spam in the person’s own name without blocking them', () => {
+    const own = mail('own', 'me@work.example', { senderVerified: false })
+    expect(markSpam(db, [own], true, T0 + 10).change).toEqual({ added: [], removed: [] })
+    expect(folderOf(own)).toBe('junk')
+  })
+
+  it('judges the sender of a conversation by what was received, not by the person’s reply', () => {
+    const thread = mail('ask', 'a@shop.example')
+    mail('reply', 'me@work.example', { threadId: thread, isSent: true, folderRole: 'sent', folderName: 'Sent', date: T0 + 5 })
+    expect(markSpam(db, [thread], true, T0 + 10).change.added.map((r) => r.sender)).toEqual(['shop.example'])
+  })
+})
+
+describe('Not spam', () => {
+  it('brings the mail back, lifts the block, and rescues later proven mail only', () => {
+    const junked = mail('junked', 'a@shop.example')
+    markSpam(db, [junked], true, T0 + 10)
+    const res = markSpam(db, [junked], false, T0 + 20)
+    expect(folderOf(junked)).toBe('inbox')
+    expect(res.snapshots[0]).toMatchObject({ folderRole: 'junk', report: 'notJunk' })
+    expect(getSenderRules(db)).toEqual([{ sender: 'shop.example', action: 'allow', since: T0 + 20 }])
+
+    const inJunk = { folderRole: 'junk', folderName: 'Junk', date: T0 + 30 } as const
+    const real = mail('real', 'b@shop.example', inJunk)
+    const forged = mail('forged', 'b@shop.example', { ...inJunk, senderVerified: false })
+    const unknown = mail('unknown', 'b@shop.example', { ...inJunk, senderVerified: undefined })
+    sortArrivals(db, sync, ACC, [real, forged, unknown])
+    expect([real, forged, unknown].map(folderOf)).toEqual(['inbox', 'junk', 'junk'])
+  })
+})
+
+describe('Undo', () => {
+  it('puts the mail and the list back, and tells the mail service', () => {
+    const a = mail('a', 'a@shop.example')
+    const { change } = markSpam(db, [a], true, T0 + 10)
+    undoSpam(db, sync, [{ id: a, folderRole: 'inbox', folderName: 'Inbox' }], change, true)
+    expect(folderOf(a)).toBe('inbox')
+    expect(getSenderRules(db)).toEqual([])
+    expect(remote[0]).toMatchObject({ role: 'inbox', snapshots: [{ folderRole: 'junk', report: 'notJunk' }] })
+  })
+})
+
+describe('around a sync', () => {
+  it('sorts before the new mail is shown or given to the AI', async () => {
+    markSpam(db, [mail('first', 'a@shop.example')], true, T0 + 10)
+    // Not the account's first sync, which shows mail while it is still coming in
+    db.updateAccountSyncState(ACC, 'idle')
+    const order: string[] = []
+    const secrets = { get: () => null, has: () => false } as unknown as SecretStore
+    let later = ''
+    const manager = new SyncManager(
+      db,
+      secrets,
+      (topics) => {
+        if (topics?.includes('threads')) order.push(`shown:${folderOf(later)}`)
+      },
+      () => order.push(`ai:${folderOf(later)}`)
+    )
+    // The account has no server here: what came in before the sync broke off is kept and sorted too
+    vi.spyOn(manager, 'drainRemoteMutationOutbox').mockImplementation(async () => {
+      if (!later) later = mail('later', 'a@shop.example', { date: T0 + 20 })
+      return undefined as never
+    })
+    await manager.syncAccount(ACC)
+    manager.stop()
+    expect(order).toEqual(['shown:junk', 'ai:junk'])
+  })
+
+  it('forgets an account’s sorted mail with the account', () => {
+    markSpam(db, [mail('first', 'a@shop.example')], true, T0 + 10)
+    sortArrivals(db, sync, ACC, [mail('later', 'a@shop.example', { date: T0 + 20 })])
+    expect(db.getRawKv(`sender_judged:${ACC}`)).toContain('later@mail.example')
+    db.deleteAccount(ACC)
+    expect(db.getRawKv(`sender_judged:${ACC}`)).toBeNull()
+  })
+})
+
+describe('the report to Microsoft', () => {
+  const run = async (fails: boolean): Promise<string[]> => {
+    const calls: string[] = []
+    account('acc-ms', 'me@outlook.example', 'microsoft')
+    db.upsertFolder({
+      id: 'acc-ms|junk',
+      accountId: 'acc-ms',
+      remoteId: 'junk-id',
+      name: 'Junk',
+      path: 'Junk',
+      role: 'junk',
+      unreadCount: 0,
+      totalCount: 0
+    } as never)
+    const graph = {
+      json: async (path: string, req?: { body?: { requests?: { id: string; url: string; body: unknown }[] } }) => {
+        if (path !== '/$batch') {
+          calls.push(path)
+          return {}
+        }
+        if (fails) throw new Error('no such function')
+        calls.push(...req!.body!.requests!.map((r) => `${r.url} ${JSON.stringify(r.body)}`))
+        return { responses: req!.body!.requests!.map((r) => ({ id: r.id, status: 200 })) }
+      }
+    } as unknown as GraphClient
+    const outcomes = await mutateMicrosoftMessages(db.getAccount('acc-ms')!, graph, db, {
+      remoteIds: ['m1'],
+      action: 'move',
+      targetRole: 'junk',
+      report: 'junk'
+    })
+    expect(outcomes.get('m1')).toEqual({ ok: true })
+    return calls
+  }
+
+  it('goes out before the move', async () => {
+    const calls = await run(false)
+    expect(calls[0]).toContain('/me/messages/m1/reportMessage {"IsMessageMoveRequested":false,"ReportAction":"junk"}')
+    expect(calls.at(-1)).toBe('/me/messages/m1/move')
+  })
+
+  it('does not hold up the move when it fails', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    expect(await run(true)).toEqual(['/me/messages/m1/move'])
+    warn.mockRestore()
+  })
+})

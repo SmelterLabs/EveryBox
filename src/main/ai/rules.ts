@@ -1,6 +1,6 @@
 import type { GlassmailDB } from '../db/database'
 import type { AutopilotAction, AutopilotRule, ThreadSummary } from '../../shared/types'
-import { registrableDomain } from '../calendar/caldav-sync'
+import { registrableDomain } from '../../../packages/shared/src/domains'
 import {
   BackgroundAILimitError,
   classifyAIError,

@@ -53,7 +53,7 @@ import {
 import { DEFAULT_GOOGLE_ANDROID_CLIENT_ID } from '../src/sync/oauthClients'
 import { systemFirstDay, useMobileStore } from '../src/store/useMobileStore'
 import { useExtrasStore } from '../src/store/useExtrasStore'
-import { ScheduledMessagesSheet, SnippetManagerSheet, TrustedSendersSheet } from '../src/components/SettingsSheets'
+import { ScheduledMessagesSheet, SnippetManagerSheet, SpamSendersSheet, TrustedSendersSheet } from '../src/components/SettingsSheets'
 import { AutopilotSheet } from '../src/components/AutopilotSheet'
 import { WorkspaceSheet } from '../src/components/WorkflowSheets'
 import { useActiveWorkspace, useWorkflowStore } from '../src/store/useWorkflowStore'
@@ -187,7 +187,7 @@ export default function SettingsScreen() {
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null)
   const [editNameDraft, setEditNameDraft] = useState('')
   const [showAddAccount, setShowAddAccount] = useState(false)
-  const [openSheet, setOpenSheet] = useState<'snippets' | 'scheduled' | 'trusted' | 'workspaces' | 'autopilot' | null>(null)
+  const [openSheet, setOpenSheet] = useState<'snippets' | 'scheduled' | 'trusted' | 'spam' | 'workspaces' | 'autopilot' | null>(null)
   const workspaceCount = useWorkflowStore((s) => s.workspaces.length)
   const activeWorkspace = useActiveWorkspace()
   const ensureWorkflowLoaded = useWorkflowStore((s) => s.ensureLoaded)
@@ -460,6 +460,11 @@ export default function SettingsScreen() {
                     : trustedCount === 0
                       ? 'Pictures stay hidden until you ask'
                       : `${trustedCount} trusted`
+                },
+                {
+                  key: 'spam',
+                  title: 'Spam senders',
+                  desc: 'Who you marked with Spam or Not spam'
                 }
               ] as const
             ).map((row) => (
@@ -1317,6 +1322,7 @@ export default function SettingsScreen() {
       <SnippetManagerSheet visible={openSheet === 'snippets'} theme={theme} onClose={() => setOpenSheet(null)} />
       <ScheduledMessagesSheet visible={openSheet === 'scheduled'} theme={theme} onClose={() => setOpenSheet(null)} />
       <TrustedSendersSheet visible={openSheet === 'trusted'} theme={theme} onClose={() => setOpenSheet(null)} />
+      <SpamSendersSheet visible={openSheet === 'spam'} theme={theme} onClose={() => setOpenSheet(null)} />
     </View>
   )
 }

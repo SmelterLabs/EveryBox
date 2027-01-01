@@ -58,6 +58,8 @@ import {
 import { createGraphClient, microsoftClientId, microsoftSecretKey, runMicrosoftSignIn } from './mail/microsoft-graph'
 import { fetchMicrosoftAttachment, saveMicrosoftDraft } from './mail/microsoft-sync'
 import { isLocalOnlyDraft, isOpenDraft, latestMessageIndex } from '../../packages/shared/src/message-folder'
+import { parseSenderRules, type SenderRuleChange } from '../../packages/shared/src/sender-rules'
+import { getSenderRules, markSpam, saveSenderRules, undoSpam } from './mail/spam'
 import { SyncManager, moveSnapshot, type ThreadMutationSnapshot } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager, shouldBroadcastCalendarSync } from './calendar/calendar-manager'
@@ -1433,6 +1435,38 @@ function registerIpc(): void {
     } finally {
       endMoveOp?.()
     }
+  })
+
+  const areIds = (v: unknown): v is string[] => Array.isArray(v) && v.every((id) => typeof id === 'string')
+  ipcMain.handle('mail:mark-spam', (event, threadIds: string[], spam: boolean) => {
+    if (!areIds(threadIds)) return { ok: false, error: 'No conversation was chosen.' }
+    const { threadIds: moved, change, snapshots } = markSpam(db, threadIds, spam === true)
+    broadcastDataUpdated(['threads', 'counts'], getMainWindowMutationExcludeOpts(event.sender))
+    void syncManager.syncThreadMutationToRemote(moved, 'move', spam === true ? 'junk' : 'inbox', snapshots)
+    return { ok: true, change }
+  })
+  ipcMain.handle(
+    'mail:undo-spam',
+    (_, threads: { id: string; folderRole: Folder['role']; folderName?: string }[], change: SenderRuleChange, wasSpam: boolean) => {
+      if (!Array.isArray(threads) || !threads.every((t) => typeof t?.id === 'string' && ALLOWED_FOLDER_ROLES.has(t.folderRole))) {
+        return { ok: false, error: 'Invalid conversation.' }
+      }
+      undoSpam(
+        db,
+        syncManager,
+        threads,
+        { added: parseSenderRules(change?.added), removed: parseSenderRules(change?.removed) },
+        wasSpam === true
+      )
+      broadcastDataUpdated(['threads', 'counts'])
+      return { ok: true }
+    }
+  )
+  ipcMain.handle('sender-rules:list', () => getSenderRules(db))
+  ipcMain.handle('sender-rules:remove', (_, sender: string) => {
+    const rules = getSenderRules(db).filter((r) => r.sender !== sender)
+    saveSenderRules(db, rules)
+    return rules
   })
 
   ipcMain.handle(

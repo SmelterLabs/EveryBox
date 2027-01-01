@@ -66,11 +66,10 @@ const { CalendarManager } = await import('../src/main/calendar/calendar-manager'
 const {
   buildItipReplyIcs,
   exportEventsToIcs,
-  isSameRegistrableDomain,
   patchCalDavVEventIcs,
-  registrableDomain,
   updateCalDavEvent
 } = await import('../src/main/calendar/caldav-sync')
+const { isSameRegistrableDomain, registrableDomain } = await import('../packages/shared/src/domains')
 const { normalizeExtractedEventDates } = await import('../src/main/ai/extract-event')
 
 function createTempDb(): { db: InstanceType<typeof GlassmailDB>; cleanup: () => void } {

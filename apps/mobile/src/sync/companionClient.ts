@@ -10,13 +10,15 @@ import {
   pairingCommitment,
   sealCompanionRequest
 } from '@everybox/shared/companion'
-import type {
-  AssistantHistoryTurn,
-  AssistantResponse,
-  AutopilotRule,
-  Reminder,
-  SubscriptionGroup,
-  Workspace
+import {
+  parseSenderRules,
+  type AssistantHistoryTurn,
+  type AssistantResponse,
+  type AutopilotRule,
+  type Reminder,
+  type SenderRule,
+  type SubscriptionGroup,
+  type Workspace
 } from '@everybox/shared'
 import { meetingLink } from '../data/calendarLogic'
 import type { GmailNormalizedMessage } from './gmailRest'
@@ -844,7 +846,7 @@ function normalizeCompanionThreads(
         isReplied: Boolean(t.isReplied),
         // The desktop decides by where the server filed the message; a draft is the person's own as well
         isSelf: Boolean(m.isSelf) || msgFolderRole === 'drafts',
-        senderVerified: m.senderVerified === true,
+        senderVerified: typeof m.senderVerified === 'boolean' ? m.senderVerified : undefined,
         attachments: (m.attachments || []).map((a) => ({
           id: a.id,
           filename: a.filename,
@@ -1145,6 +1147,8 @@ export async function moveCompanionThreads(opts: {
   folderRole: Exclude<MobileFolderRole, 'sent' | 'drafts'>
   folderName?: string | null
   targetAccount?: StoredAccount | null
+  /** The person said it is spam, or is not; an older desktop only moves it */
+  spam?: boolean
 }): Promise<{ pending: boolean }> {
   const { baseUrl } = companionTarget(opts.account)
   const creds = await loadCredentials(opts.account.id)
@@ -1153,6 +1157,7 @@ export async function moveCompanionThreads(opts: {
     folderRole: opts.folderRole
   }
   if (opts.folderRole === 'custom' && opts.folderName) body.folderName = opts.folderName
+  if (opts.spam !== undefined) body.spam = opts.spam
   if (opts.targetAccount) body.targetAccountId = companionTarget(opts.targetAccount).desktopAccountId
   const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/move', body, { once: true })
   return { pending: data.pending === true }
@@ -1577,6 +1582,19 @@ export async function companionImageSettings(
     senders: Array.isArray(data.senders) ? data.senders.filter((s): s is string => typeof s === 'string') : [],
     blockRemoteImages: typeof data.blockRemoteImages === 'boolean' ? data.blockRemoteImages : undefined
   }
+}
+
+/** The desktop's list of blocked and allowed senders, after it took in what was decided here. */
+export async function companionSenderRules(
+  account: StoredAccount,
+  change?: { added: SenderRule[]; removed: string[] }
+): Promise<SenderRule[]> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = change
+    ? await callBridge(baseUrl, creds.key, creds.deviceId, '/sender-rules/change', change)
+    : await callBridge(baseUrl, creds.key, creds.deviceId, '/sender-rules/list', {}, { idempotent: true })
+  return parseSenderRules((data as { rules?: unknown }).rules)
 }
 
 /** The senders whose pictures the desktop loads without asking; a change answers with the new list. */

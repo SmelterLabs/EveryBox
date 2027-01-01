@@ -832,6 +832,8 @@ export async function mutateMicrosoftMessages(
     action: RemoteMutationAction
     targetRole?: Role
     targetFolderName?: string
+    /** What the person said about the messages, for Microsoft's filter to learn from */
+    report?: 'junk' | 'notJunk'
     allowPartialFailure?: boolean
   }
 ): Promise<Map<string, MicrosoftMutationOutcome>> {
@@ -849,6 +851,8 @@ export async function mutateMicrosoftMessages(
   const role = action === 'archive' || action === 'trash' ? action : opts.targetRole
   const destinationId =
     action === 'delete' || flags[action] ? undefined : await folderIdFor(account, graph, db, role || 'inbox', opts.targetFolderName)
+
+  if (opts.report) await reportToMicrosoft(graph, ids, opts.report)
 
   if (ids.length === 1) {
     const id = ids[0]
@@ -940,6 +944,20 @@ export async function mutateMicrosoftMessages(
     }
   }
   return outcomes
+}
+
+// The move below is what the person asked for; a service that takes no report does not hold it up
+async function reportToMicrosoft(graph: GraphClient, ids: string[], report: 'junk' | 'notJunk'): Promise<void> {
+  await graphBatch(
+    graph,
+    ids.map((id, idx) => ({
+      id: String(idx),
+      method: 'POST',
+      url: `${messagePath(id)}/reportMessage`,
+      body: { IsMessageMoveRequested: false, ReportAction: report }
+    })),
+    { concurrency: GRAPH_SYNC_BATCH_CONCURRENCY }
+  ).catch((err) => console.warn('[EveryBox] Microsoft did not take the junk report:', err instanceof Error ? err.message : String(err)))
 }
 
 // A deleted message goes to a folder nobody sees, where Microsoft refuses to delete it again

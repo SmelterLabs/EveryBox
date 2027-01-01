@@ -35,6 +35,7 @@ import {
 import { useAppStore } from '../../store/useAppStore'
 import { dateGroupsKey, getDateGroupLabel } from '../../utils/dateGroups'
 import { GMAIL_TRASH_NOTE, deleteActionFor } from '../../utils/gmailDelete'
+import { spamActionFor } from '../../utils/spamAction'
 import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
@@ -366,6 +367,7 @@ export const OutlookClassicShell: React.FC<{
     setCommandPaletteOpen,
     archiveThreads,
     trashThreads,
+    markSpam,
     snoozeThreads,
     moveThreadsToFolder,
     moveThreadsToAccount,
@@ -422,6 +424,7 @@ export const OutlookClassicShell: React.FC<{
       setCommandPaletteOpen: s.setCommandPaletteOpen,
       archiveThreads: s.archiveThreads,
       trashThreads: s.trashThreads,
+      markSpam: s.markSpam,
       snoozeThreads: s.snoozeThreads,
       moveThreadsToFolder: s.moveThreadsToFolder,
       moveThreadsToAccount: s.moveThreadsToAccount,
@@ -694,6 +697,8 @@ export const OutlookClassicShell: React.FC<{
   const deleteActionOf = (ids: string[], row?: ThreadSummary) =>
     deleteActionFor(row && ids.length === 1 ? [row] : threads.filter((x) => ids.includes(x.id)), accounts, activeMailbox)
   const ribbonDelete = deleteActionOf(actionTargets)
+  const shownTargets = threads.filter((t) => actionTargets.includes(t.id))
+  const ribbonSpam = spamActionFor(shownTargets.length > 0 || !selectedThread ? shownTargets : [selectedThread], activeMailbox)
 
   const openReply = (mode: 'reply' | 'replyAll' | 'forward', targetMsg?: Message) => {
     if (!selectedThread) return
@@ -1240,6 +1245,15 @@ export const OutlookClassicShell: React.FC<{
               >
                 <Archive size={14} style={{ color: '#107c10' }} />
                 Archive
+              </button>
+              <button
+                disabled={!ribbonSpam}
+                onClick={() => ribbonSpam && void markSpam(actionTargets, ribbonSpam.spam)}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-[4px] px-2.5 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                title={ribbonSpam?.title ?? 'Spam'}
+              >
+                <ShieldAlert size={14} style={{ color: '#c19c00' }} />
+                {ribbonSpam?.label ?? 'Spam'}
               </button>
 
               <div className="mx-1.5 h-6 w-px" style={{ background: c.border }} />

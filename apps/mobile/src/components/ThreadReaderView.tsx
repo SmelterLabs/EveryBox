@@ -34,6 +34,7 @@ import {
   Reply,
   ReplyAll,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Star,
@@ -56,7 +57,7 @@ import type { MobileThreadItem, VoiceToneKey } from '../data/demoData'
 import { answerRecipients, draftKeepsHtml, draftSendProblem, findDraftMessage, isPlainAddress, messageToAnswer, recipientsIn, sendingDomain } from '../data/composeLogic'
 import { offerCompose } from '../data/composeHandoff'
 import { unsubscribeLink } from '../data/workflowLogic'
-import { isGmailAccount, messageFolderPill } from '../data/folderLogic'
+import { isGmailAccount, messageFolderPill, spamActionFor } from '../data/folderLogic'
 import { AccountBadge } from './AccountBadge'
 import { MessageAvatar, MessagePile, MessagePreview, PileRow } from './ConversationParts'
 import { FoundEventCard, InviteCard } from './InviteCard'
@@ -140,6 +141,7 @@ export function ThreadReaderView({
   const archiveThread = useMobileStore((s) => s.archiveThread)
   const unarchiveThread = useMobileStore((s) => s.unarchiveThread)
   const trashThread = useMobileStore((s) => s.trashThread)
+  const markSpam = useMobileStore((s) => s.markSpam)
   const deleteThreadPermanently = useMobileStore((s) => s.deleteThreadPermanently)
   const sendReplyWithUndo = useMobileStore((s) => s.sendReplyWithUndo)
   const sendComposedEmailWithUndo = useMobileStore((s) => s.sendComposedEmailWithUndo)
@@ -154,6 +156,8 @@ export function ThreadReaderView({
   const accountEmails = accounts.map((a) => a.email.toLowerCase())
   const rowStyle = useMobileStore((s) => s.rowStyle)
   const accountProvider = useMobileStore((s) => s.accounts.find((a) => a.id === thread?.accountId)?.provider)
+
+  const spamAction = spamActionFor(thread ? [thread] : [])
 
   const theme = getThemeTokens(themeId)
   const [moveOpen, setMoveOpen] = useState(false)
@@ -1019,6 +1023,28 @@ export function ThreadReaderView({
             >
               <MailMinus size={13} color={theme.textSecondary} strokeWidth={2.1} />
               <Text style={[styles.metaText, { color: theme.textSecondary }]}>Unsubscribe</Text>
+            </Pressable>
+          )}
+          {spamAction && (
+            <Pressable
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+                markSpam([thread.id], spamAction.spam)
+                closeAfterRemoval(thread.id)
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`${spamAction.label}. ${spamAction.detail}`}
+              style={[
+                styles.metaPill,
+                {
+                  backgroundColor: theme.bgElevated,
+                  borderWidth: 1,
+                  borderColor: theme.borderStrong
+                }
+              ]}
+            >
+              <ShieldAlert size={13} color={theme.textSecondary} strokeWidth={2.1} />
+              <Text style={[styles.metaText, { color: theme.textSecondary }]}>{spamAction.label}</Text>
             </Pressable>
           )}
         </View>

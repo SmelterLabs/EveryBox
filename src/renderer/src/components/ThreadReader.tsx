@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import { deleteActionFor } from '../utils/gmailDelete'
+import { spamActionFor } from '../utils/spamAction'
 import {
   formatLinkPreviewTitle,
   hasUrlUserInfo,
@@ -33,6 +34,7 @@ import {
   ReplyAll,
   Search,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Star,
@@ -144,6 +146,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     runSearch,
     archiveThreads,
     trashThreads,
+    markSpam,
     deletePopoutThread,
     openMoveToPopover,
     moveToPopoverAnchorOpen,
@@ -185,6 +188,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
       runSearch: s.runSearch,
       archiveThreads: s.archiveThreads,
       trashThreads: s.trashThreads,
+      markSpam: s.markSpam,
       deletePopoutThread: s.deletePopoutThread,
       openMoveToPopover: s.openMoveToPopover,
       moveToPopoverAnchorOpen: Boolean(s.moveToPopover?.anchor),
@@ -546,6 +550,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
 
   const deleteAction = deleteActionFor([selectedThread], accounts)
   const deleteLabel = deleteAction === 'trash' ? 'Move to Trash' : 'Delete'
+  const spamAction = spamActionFor([selectedThread])
   const deleteOpenThread = () => (isPopout ? deletePopoutThread() : trashThreads([selectedThread.id]))
 
   const { drafts, lead, earlier, trashed } = arrangeConversation(selectedThread.messages, viewingTrash)
@@ -1749,6 +1754,19 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
               >
                 <Trash2 size={16} className={actionIcon} />
                 <span className="hidden @[680px]:inline">{deleteLabel}</span>
+              </button>
+            )}
+
+            {spamAction && (
+              <button
+                type="button"
+                onClick={() => void markSpam([selectedThread.id], spamAction.spam, { isPopout })}
+                className={actionPill}
+                title={spamAction.title}
+                aria-label={spamAction.label}
+              >
+                <ShieldAlert size={16} className={actionIcon} />
+                <span className="hidden whitespace-nowrap @[680px]:inline">{spamAction.label}</span>
               </button>
             )}
 
