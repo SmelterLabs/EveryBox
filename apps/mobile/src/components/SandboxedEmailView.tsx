@@ -19,6 +19,8 @@ interface SandboxedEmailViewProps {
   senderVerified?: boolean
   /** Where the message is filed; in Junk and Trash no sender is trusted */
   folderRole?: string
+  /** Starts with the earlier mail quoted under a reply behind a button */
+  hideQuoted?: boolean
 }
 
 export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({
@@ -27,7 +29,8 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({
   senderEmail,
   senderName,
   senderVerified,
-  folderRole
+  folderRole,
+  hideQuoted = false
 }) => {
   const theme = getThemeTokens(themeId)
   const blockRemoteImages = useExtrasStore((s) => s.blockRemoteImages)
@@ -38,9 +41,13 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({
   const [shownOnce, setShownOnce] = useState(false)
   const [forceLightCanvas, setForceLightCanvas] = useState(false)
   const [height, setHeight] = useState(140)
+  const [quotedFound, setQuotedFound] = useState(false)
+  const [quotedShown, setQuotedShown] = useState(false)
   useEffect(() => {
     setShownOnce(false)
     setHeight(140)
+    setQuotedFound(false)
+    setQuotedShown(false)
   }, [html])
   // The first message shown after a start can come before the saved settings
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
@@ -63,9 +70,10 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({
         allowRemoteImages: allowImages,
         nonce: Crypto.randomUUID(),
         theme,
-        forceLightCanvas
+        forceLightCanvas,
+        hideQuoted: hideQuoted && !quotedShown
       }),
-    [html, allowImages, theme, forceLightCanvas]
+    [html, allowImages, theme, forceLightCanvas, hideQuoted, quotedShown]
   )
 
   return (
@@ -162,10 +170,12 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({
           setSupportMultipleWindows={false}
           onMessage={(e) => {
             try {
-              const message = JSON.parse(e.nativeEvent.data) as { height?: number; link?: string }
+              const message = JSON.parse(e.nativeEvent.data) as { height?: number; link?: string; quoted?: boolean }
               if (typeof message.link === 'string') {
                 const url = linkToOpen(message.link)
                 if (url) void Linking.openURL(url)
+              } else if (message.quoted === true) {
+                setQuotedFound(true)
               } else if (typeof message.height === 'number') {
                 setHeight((prev) => resolveWebViewHeight(prev, message.height!))
               }
@@ -178,6 +188,19 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({
           onShouldStartLoadWithRequest={(req) => req.url === 'about:blank'}
         />
       </View>
+      {hideQuoted && quotedFound && (
+        <Pressable
+          onPress={() => setQuotedShown((shown) => !shown)}
+          accessibilityRole="button"
+          accessibilityState={{ expanded: quotedShown }}
+          hitSlop={8}
+          style={[styles.quotedBtn, { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }]}
+        >
+          <Text style={[styles.canvasToggleText, { color: theme.textSecondary }]}>
+            {quotedShown ? 'Hide quoted text' : 'Show quoted text'}
+          </Text>
+        </Pressable>
+      )}
     </View>
   )
 }
@@ -216,6 +239,13 @@ const styles = StyleSheet.create({
     gap: 5,
     paddingHorizontal: 10,
     paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1
+  },
+  quotedBtn: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: 11,
+    paddingVertical: 6,
     borderRadius: 999,
     borderWidth: 1
   },

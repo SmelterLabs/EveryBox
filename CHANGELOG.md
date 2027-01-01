@@ -6,7 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Conversations on Android open with the newest email on top:** The phone and tablet now show a conversation the way the computer does: the newest email in a card with its account's color, the three before it below as short previews with **Show more**, and everything older in an **Older** tile, with deleted email in an **In Trash** tile. Everyone has their own color, quoted text waits behind **Show quoted text**, and the **earlier** button jumps past a long email.
+
 ### Fixed
+- **Android no longer answers or forwards a deleted email:** When the newest message of a conversation was in Trash, **Reply All** added its recipients, **Forward** sent that message, and the quick reply box named its sender. All of them, and AI drafts, now use the newest message that was not deleted.
+- **Replies from Android quote the real time:** The line above quoted text could read "On Dec 31 at Yesterday". It now always has the time.
 - **EveryBox starts on minimal Linux systems:** The package did not ask for two system libraries it needs (`libasound2` and `libgbm1`), so on a system without them it installed but did not open. They are now installed along with EveryBox.
 
 ## [0.8.0] - 2026-12-31

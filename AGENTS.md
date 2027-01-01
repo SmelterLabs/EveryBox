@@ -22,6 +22,11 @@ EveryBox is a **public / commercial Windows desktop email and combined-calendar 
 - `npm run mcp` — run the built-in read-only local MCP server (`out/main/mcp-server.js`)
 - `launch-everybox.bat` — launch the built Electron app on Windows. From a script, service or agent, run `explorer.exe launch-everybox.bat` instead: a program started by a scheduled task or service has low disk priority and passes it on, which freezes the app whenever the computer is busy
 
+## Desktop and Android Together
+- **Every feature, fix and design change covers both apps, in the same PR:** the desktop app (`src/`) and the Android app for phones and tablets (`apps/mobile/`). Put rules both need in `packages/shared/`.
+- When a change cannot apply to one of them (window handling, Classic Outlook, the installer), say so and why in the PR description.
+- Check an Android change with `npm run mobile:typecheck` and a release build on a device, not only with tests.
+
 ## Git, PRs & CI Workflow
 - Public repository remote: `origin` → `https://github.com/SmelterLabs/EveryBox.git` (branch `main`).
 - **Every change ships via a GitHub PR and syncs live to `origin/main`:**

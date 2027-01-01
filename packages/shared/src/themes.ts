@@ -299,6 +299,15 @@ export const MOBILE_LAYOUT_TOKENS = {
 } as const
 
 /** Convert a `#RRGGBB` account swatch hex into an `rgba(r, g, b, alpha)` string for gradient washes. */
+/** `amount` (0 to 1) of one `#rrggbb` color in another. */
+export function mixHex(hex: string, into: string, amount: number): string {
+  const channel = (color: string, at: number): number => Number.parseInt(color.slice(at, at + 2), 16)
+  return `#${[1, 3, 5]
+    .map((at) => Math.round(channel(hex, at) * amount + channel(into, at) * (1 - amount)))
+    .map((value) => value.toString(16).padStart(2, '0'))
+    .join('')}`
+}
+
 export function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace('#', '').trim()
   if (clean.length !== 6) return `rgba(59, 130, 246, ${alpha})`

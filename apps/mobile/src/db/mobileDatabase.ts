@@ -2778,22 +2778,12 @@ export function formatGroup(
   return 'Earlier'
 }
 
-function formatTimeLabelForGroup(
-  ts: number,
-  group: 'Today' | 'Yesterday' | 'Earlier',
-  ctx: MobileDateFormatContext
-): string {
-  if (group === 'Today') {
-    return ctx.timeFmt.format(ts)
-  }
+/** When a conversation last changed, as its row in the list says it. */
+export function formatTimeLabel(ts: number, ctx: MobileDateFormatContext = getDateFormatContext()): string {
+  const group = formatGroup(ts, ctx)
+  if (group === 'Today') return ctx.timeFmt.format(ts)
   if (group === 'Yesterday') return 'Yesterday'
   return ctx.dateFmt.format(ts)
-}
-
-export function formatTimeLabel(ts: number, ctx?: MobileDateFormatContext): string {
-  const fmtCtx = ctx ?? getDateFormatContext()
-  const grp = formatGroup(ts, fmtCtx)
-  return formatTimeLabelForGroup(ts, grp, fmtCtx)
 }
 
 function formatSizeLabel(bytes: number): string {
@@ -2918,7 +2908,8 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
       toAddresses,
       ccAddresses,
       bccAddresses,
-      timeLabel: formatTimeLabel(sentAt, fmtCtx),
+      // Beside the date, in the reader and in the "On ... wrote:" line of a reply
+      timeLabel: fmtCtx.timeFmt.format(sentAt),
       dateLabel: fmtCtx.dateFmt.format(sentAt),
       snippet: String(r.snippet || ''),
       body: String(r.body_text || r.snippet || ''),
@@ -2972,7 +2963,7 @@ function mapThreadRowToUi(
     latestFrom: { name: fromName, email: fromEmail },
     initials: initialsFor(fromName, fromEmail),
     lastMessageAt,
-    timeLabel: formatTimeLabelForGroup(lastMessageAt, group, resolvedFmtCtx),
+    timeLabel: formatTimeLabel(lastMessageAt, resolvedFmtCtx),
     messageCount: Number(r.message_count || 1),
     isRead: Boolean(r.is_read),
     isStarred: Boolean(r.is_starred),

@@ -5,19 +5,6 @@ import type { EmailAddress, Message } from '../../../shared/types'
 import { EmailHtmlBody } from './EmailHtmlBody'
 import { MessageFolderPill } from './MessageFolderPill'
 
-// Blue is left out: it marks the person's own messages
-const PERSON_HUES = ['#8b5cf6', '#0d9488', '#db2777', '#b45309', '#4d7c0f', '#c2410c', '#0891b2', '#9333ea']
-
-/** A color for everyone in a conversation (oldest first), by address. Someone new never changes the others'. */
-export function personHues(messages: Message[], isOwn: (m: Message) => boolean): Map<string, string> {
-  const hues = new Map<string, string>()
-  for (const m of messages) {
-    const email = m.from.email.toLowerCase()
-    if (!hues.has(email) && !isOwn(m)) hues.set(email, PERSON_HUES[hues.size % PERSON_HUES.length])
-  }
-  return hues
-}
-
 export const PersonAvatar: React.FC<{ person: EmailAddress; hue?: string; className: string }> = ({
   person,
   hue = 'var(--accent)',

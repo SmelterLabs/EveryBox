@@ -53,10 +53,10 @@ import {
   EarlierMessageBody,
   messageDate,
   MessagePile,
-  personHues,
   PersonAvatar,
   PileRow
 } from './ConversationParts'
+import { personHues } from '../../../../packages/shared/src/conversation-colors'
 import { arrangeConversation, isOpenDraft, shouldExpandQuotedByDefault } from '../utils/messageFolder'
 import { DraftSendControls } from './DraftSendControls'
 import { ThreadReaderSkeleton } from './Skeletons'
@@ -556,7 +556,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     m.isSent ||
     isOpenDraft(m) ||
     (Boolean(m.senderVerified) && accounts.some((a) => a.email.toLowerCase() === m.from.email.toLowerCase()))
-  const hues = personHues(selectedThread.messages, isOwn)
+  const hues = personHues(selectedThread.messages.filter((m) => !isOwn(m)).map((m) => m.from.email))
   const hueOf = (m: Message): string | undefined => (isOwn(m) ? undefined : hues.get(m.from.email.toLowerCase()))
   // The account's color, shown the way the message list shows it
   const accountRowStyle = settings?.accountRowStyle || 'gradient'

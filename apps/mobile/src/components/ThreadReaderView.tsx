@@ -19,10 +19,10 @@ import {
   AlarmClock,
   AlertTriangle,
   Archive,
+  ArrowDown,
   ArrowLeft,
   Bell,
   ChevronDown,
-  ChevronRight,
   Copy,
   FileEdit,
   FolderInput,
@@ -40,7 +40,14 @@ import {
   Trash2,
   X
 } from 'lucide-react-native'
-import { getThemeTokens } from '@everybox/shared'
+import { LinearGradient } from 'expo-linear-gradient'
+import {
+  arrangeConversation,
+  getThemeTokens,
+  hexToRgba,
+  personHues,
+  shouldExpandQuotedByDefault
+} from '@everybox/shared'
 import { draftThreadReplyAi, summarizeThreadAi } from '../ai/mobileAi'
 import { listAccounts, loadThreadMessages, updateMessageBodyHtml } from '../db/mobileDatabase'
 import { companionResolveInlineImages } from '../sync/companionClient'
@@ -51,6 +58,7 @@ import { offerCompose } from '../data/composeHandoff'
 import { unsubscribeLink } from '../data/workflowLogic'
 import { isGmailAccount, messageFolderPill } from '../data/folderLogic'
 import { AccountBadge } from './AccountBadge'
+import { MessageAvatar, MessagePile, MessagePreview, PileRow } from './ConversationParts'
 import { FoundEventCard, InviteCard } from './InviteCard'
 import { MessageFolderPill } from './MessageFolderPill'
 import { MoveToFolderSheet } from './MoveToFolderSheet'
@@ -68,6 +76,9 @@ const VOICE_OPTIONS: { key: VoiceToneKey; label: string }[] = [
 ]
 
 type ThreadMessage = MobileThreadItem['messages'][number]
+
+// How many messages before the newest are shown; the ones before them are in the "Older" pile
+const RECENT_MESSAGES = 3
 
 export interface ThreadReaderViewProps {
   threadId: string | undefined
@@ -139,6 +150,9 @@ export function ThreadReaderView({
   const inviteRevision = useMobileStore((s) => s.inviteRevision)
   // Gmail calls its junk folder Spam; other services, and accounts synced through the desktop, say Junk
   const inGmail = useMobileStore((s) => isGmailAccount(s.accounts.find((a) => a.id === thread?.accountId)))
+  const accounts = useMobileStore((s) => s.accounts)
+  const accountEmails = accounts.map((a) => a.email.toLowerCase())
+  const rowStyle = useMobileStore((s) => s.rowStyle)
   const accountProvider = useMobileStore((s) => s.accounts.find((a) => a.id === thread?.accountId)?.provider)
 
   const theme = getThemeTokens(themeId)
@@ -218,7 +232,14 @@ export function ThreadReaderView({
     [thread, messages]
   )
 
+  // Earlier messages opened in full
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
+  // Earlier messages that were unread when the conversation was opened stay out of the "Older" pile
+  const [unreadIds, setUnreadIds] = useState<Record<string, boolean>>({})
+  const [openPile, setOpenPile] = useState<'older' | 'trash' | null>(null)
+  const scrollRef = useRef<ScrollView>(null)
+  const [earlierY, setEarlierY] = useState(0)
+  const pilesYRef = useRef(0)
   const [expandedDetailsIds, setExpandedDetailsIds] = useState<Record<string, boolean>>({})
   const [voice, setVoice] = useState<VoiceToneKey>('colleague')
   const [draftText, setDraftText] = useState(thread?.aiDrafts?.colleague ?? '')
@@ -244,11 +265,10 @@ export function ThreadReaderView({
 
   useEffect(() => {
     if (!thread) return
-    const init: Record<string, boolean> = {}
-    messages.forEach((m, idx) => {
-      init[m.id] = idx === messages.length - 1
-    })
-    setExpandedIds(init)
+    setExpandedIds({})
+    setUnreadIds(Object.fromEntries(messages.filter((m) => m.isRead === false).map((m) => [m.id, true])))
+    setOpenPile(null)
+    scrollRef.current?.scrollTo({ y: 0, animated: false })
     setExpandedDetailsIds({})
     setVoice('colleague')
     setDraftText(thread.aiDrafts?.colleague ?? '')
@@ -300,7 +320,6 @@ export function ThreadReaderView({
     )
   }
 
-  const latestMessage = messages[messages.length - 1]
   const latestExternal = messageToAnswer(messages, thread.accountEmail)
   const draftMessage = findDraftMessage(thread.folderRole, messages)
   const isStandaloneDraft = thread.folderRole === 'drafts' && messages.length <= 1
@@ -442,7 +461,7 @@ export function ThreadReaderView({
       return false
     }
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-    const inReplyTo = answered?.messageIdHeader || latestMessage?.messageIdHeader || undefined
+    const inReplyTo = answered?.messageIdHeader || layout.lead?.messageIdHeader || undefined
     sendReplyWithUndo(
       thread.id,
       people,
@@ -499,6 +518,295 @@ export function ThreadReaderView({
         }
       }
     ])
+  }
+
+  // Anyone can write the person's address into From, so that alone does not make a message theirs
+  const isOwn = (m: ThreadMessage): boolean =>
+    Boolean(m.isSelf) ||
+    m.folderRole === 'drafts' ||
+    (Boolean(m.senderVerified) && accountEmails.includes(m.fromEmail.toLowerCase()))
+  const viewingTrash = activeFolder === 'trash' && !openFolderName && !spansFolders
+  const layout = arrangeConversation(messages, viewingTrash)
+  const recent = layout.earlier.filter((m, idx) => idx < RECENT_MESSAGES || unreadIds[m.id])
+  const older = layout.earlier.filter((m) => !recent.includes(m))
+  const pileMessages = openPile === 'trash' ? layout.trashed : older
+  const hues = personHues(messages.filter((m) => !isOwn(m)).map((m) => m.fromEmail))
+  const hueOf = (m: ThreadMessage): string => (!isOwn(m) && hues.get(m.fromEmail.toLowerCase())) || theme.accent
+  // The account's color, shown the way the message list shows it
+  const accountColor = accountEmails.length > 1 && rowStyle !== 'dot' ? thread.accountColor : undefined
+
+  const setMessageOpen = (m: ThreadMessage, open: boolean): void => {
+    void Haptics.selectionAsync()
+    setExpandedIds((prev) => ({ ...prev, [m.id]: open }))
+  }
+
+  const togglePile = (kind: 'older' | 'trash'): void => {
+    void Haptics.selectionAsync()
+    const opening = openPile !== kind
+    setOpenPile(opening ? kind : null)
+    // The piles are at the bottom, so what they open would be below the screen
+    if (opening) setTimeout(() => scrollRef.current?.scrollTo({ y: pilesYRef.current - 12 }), 60)
+  }
+
+  /** One message as a card. Earlier ones are slimmer and start as a preview of their text. */
+  const renderMessage = (m: ThreadMessage) => {
+    const isLead = m === layout.lead
+    const isDraft = m.folderRole === 'drafts'
+    const isEarlier = !isLead && !isDraft
+    const own = isOwn(m)
+    const isOpen = !isEarlier || Boolean(expandedIds[m.id])
+    const detailsOpen = Boolean(expandedDetailsIds[m.id])
+    const tint = isLead ? accountColor : undefined
+    const previous = isEarlier
+      ? messages[messages.slice(0, messages.indexOf(m)).findLastIndex((e) => e.fromEmail === m.fromEmail)]
+      : undefined
+    // Says which folder this one message is in when it is not the folder being viewed
+    const folderPill = messageFolderPill(
+      m,
+      messages.length,
+      { activeFolder, openFolderName, searchActive: spansFolders },
+      accountProvider
+    )
+    const msgAttachments =
+      m.attachments && m.attachments.length > 0 ? m.attachments : m.attachment ? [m.attachment] : []
+
+    return (
+      <View
+        key={m.id}
+        style={[
+          styles.card,
+          {
+            backgroundColor: theme.bgMain,
+            borderStyle: isDraft ? 'dashed' : 'solid',
+            borderColor: isDraft
+              ? theme.danger
+              : tint
+                ? hexToRgba(tint, 0.34)
+                : isEarlier && own
+                  ? hexToRgba(theme.accent, 0.28)
+                  : theme.borderStrong
+          }
+        ]}
+      >
+        <View
+          style={[
+            isEarlier ? styles.earlierHdr : styles.leadHdr,
+            isEarlier && { backgroundColor: own ? hexToRgba(theme.accent, 0.11) : theme.bgElevated }
+          ]}
+        >
+          {tint && rowStyle === 'gradient' && (
+            <LinearGradient
+              pointerEvents="none"
+              colors={[
+                hexToRgba(tint, theme.accountWashSelectedAlpha),
+                hexToRgba(tint, theme.accountWashMidAlpha),
+                'transparent'
+              ]}
+              locations={[0, 0.45, 0.8]}
+              start={{ x: 0, y: 0.5 }}
+              end={{ x: 1, y: 0.5 }}
+              style={StyleSheet.absoluteFill}
+            />
+          )}
+          {tint && <View pointerEvents="none" style={[styles.rail, { backgroundColor: tint }]} />}
+          <MessageAvatar initials={m.initials} hue={hueOf(m)} size={isEarlier ? 26 : 36} theme={theme} />
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setExpandedDetailsIds((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={`${m.fromName}. Show who this was sent to`}
+            accessibilityState={{ expanded: detailsOpen }}
+            hitSlop={{ top: 8, bottom: 8 }}
+            style={styles.hdrText}
+          >
+            <Text numberOfLines={1} style={[isEarlier ? styles.earlierSender : styles.msgSender, { color: theme.textPrimary }]}>
+              {m.fromName}
+            </Text>
+            {!isEarlier && (
+              <View style={styles.recipientTapRow}>
+                <Text numberOfLines={1} style={[styles.msgSub, { color: theme.textMuted }]}>
+                  {m.fromEmail} · {m.toLabel}
+                </Text>
+                <ChevronDown
+                  size={13}
+                  color={theme.textMuted}
+                  style={{ transform: [{ rotate: detailsOpen ? '180deg' : '0deg' }] }}
+                />
+              </View>
+            )}
+          </Pressable>
+          <View style={isEarlier ? styles.earlierHdrRight : styles.msgHdrRight}>
+            {folderPill && <MessageFolderPill indicator={folderPill} themeId={themeId} />}
+            <Text style={[styles.timeText, { color: theme.textMuted }]}>
+              {m.dateLabel}, {m.timeLabel}
+            </Text>
+          </View>
+        </View>
+
+        <View style={isEarlier ? styles.earlierBody : styles.leadBody}>
+          {detailsOpen && (
+            <View
+              style={[
+                styles.detailsCard,
+                { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+              ]}
+            >
+              <View style={styles.detailRow}>
+                <Text style={[styles.detailLabel, { color: theme.textMuted }]}>From</Text>
+                <View style={styles.detailValues}>
+                  <Pressable
+                    onPress={() => void copyAddress(m.fromEmail)}
+                    style={[styles.addrChip, { backgroundColor: theme.bgMain }]}
+                  >
+                    <Text style={[styles.addrText, { color: theme.textPrimary }]}>
+                      {m.fromName && m.fromName !== m.fromEmail
+                        ? `${m.fromName} <${m.fromEmail}>`
+                        : m.fromEmail}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+
+              <View style={styles.detailRow}>
+                <Text style={[styles.detailLabel, { color: theme.textMuted }]}>To</Text>
+                <View style={styles.detailValues}>
+                  {m.toAddresses && m.toAddresses.length > 0 ? (
+                    m.toAddresses.map((addr, aIdx) => (
+                      <Pressable
+                        key={`to-${aIdx}-${addr.email}`}
+                        onPress={() => void copyAddress(addr.email)}
+                        style={[styles.addrChip, { backgroundColor: theme.bgMain }]}
+                      >
+                        <Text style={[styles.addrText, { color: theme.textPrimary }]}>
+                          {addr.name ? `${addr.name} <${addr.email}>` : addr.email}
+                        </Text>
+                      </Pressable>
+                    ))
+                  ) : (
+                    <Text style={[styles.detailFallback, { color: theme.textSecondary }]}>
+                      {m.toLabel}
+                    </Text>
+                  )}
+                </View>
+              </View>
+
+              {m.ccAddresses && m.ccAddresses.length > 0 && (
+                <View style={styles.detailRow}>
+                  <Text style={[styles.detailLabel, { color: theme.textMuted }]}>Cc</Text>
+                  <View style={styles.detailValues}>
+                    {m.ccAddresses.map((addr, aIdx) => (
+                      <Pressable
+                        key={`cc-${aIdx}-${addr.email}`}
+                        onPress={() => void copyAddress(addr.email)}
+                        style={[styles.addrChip, { backgroundColor: theme.bgMain }]}
+                      >
+                        <Text style={[styles.addrText, { color: theme.textPrimary }]}>
+                          {addr.name ? `${addr.name} <${addr.email}>` : addr.email}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
+              )}
+
+              {m.bccAddresses && m.bccAddresses.length > 0 && (
+                <View style={styles.detailRow}>
+                  <Text style={[styles.detailLabel, { color: theme.textMuted }]}>Bcc</Text>
+                  <View style={styles.detailValues}>
+                    {m.bccAddresses.map((addr, aIdx) => (
+                      <Pressable
+                        key={`bcc-${aIdx}-${addr.email}`}
+                        onPress={() => void copyAddress(addr.email)}
+                        style={[styles.addrChip, { backgroundColor: theme.bgMain }]}
+                      >
+                        <Text style={[styles.addrText, { color: theme.textPrimary }]}>
+                          {addr.name ? `${addr.name} <${addr.email}>` : addr.email}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
+              )}
+
+              <Text style={[styles.detailHint, { color: theme.textMuted }]}>
+                Tap any address to copy · {m.dateLabel}, {m.timeLabel}
+              </Text>
+            </View>
+          )}
+
+
+          {m.invite && (
+            <InviteCard
+              threadId={thread.id}
+              messageId={m.id}
+              invite={m.invite}
+              accountEmail={thread.accountEmail}
+              theme={theme}
+            />
+          )}
+
+          {!isOpen ? (
+            <MessagePreview message={m} previous={previous} theme={theme} onOpen={() => setMessageOpen(m, true)} />
+          ) : m.bodyHtml && m.bodyHtml.trim().length > 0 ? (
+            <SandboxedEmailView
+              html={m.bodyHtml}
+              themeId={themeId}
+              senderEmail={m.fromEmail}
+              senderName={m.fromName}
+              senderVerified={m.senderVerified}
+              folderRole={m.folderRole ?? thread.folderRole}
+              hideQuoted={!isEarlier && !shouldExpandQuotedByDefault(layout, m)}
+            />
+          ) : (
+            <PlainTextBody
+              body={m.body}
+              style={[styles.bodyText, { color: theme.textPrimary }]}
+              linkColor={theme.accentText}
+            />
+          )}
+
+          {msgAttachments.length > 0 && (
+            <View style={styles.attList}>
+              {msgAttachments.map((att, aIdx) => (
+                <AttachmentChip
+                  key={`${m.id}-att-${aIdx}-${att.filename}`}
+                  theme={theme}
+                  attachment={{
+                    messageId: m.id,
+                    attachmentId: 'id' in att && typeof att.id === 'string' ? att.id : undefined,
+                    index: aIdx,
+                    filename: att.filename,
+                    mimeType: 'mimeType' in att && typeof att.mimeType === 'string' ? att.mimeType : undefined,
+                    sizeLabel: att.sizeLabel
+                  }}
+                  unavailableReason={
+                    isDemoMode
+                      ? 'This is sample mail. Attachments open once you add a real account.'
+                      : canDownloadAttachments({ provider: accountProvider ?? 'imap' })
+                        ? null
+                        : 'Attachments for this account open in EveryBox on your computer.'
+                  }
+                  onNotice={(message) => showToast(message, undefined, 3600)}
+                />
+              ))}
+            </View>
+          )}
+
+          {isEarlier && isOpen && (
+            <Pressable
+              onPress={() => setMessageOpen(m, false)}
+              accessibilityRole="button"
+              hitSlop={8}
+              style={styles.showLess}
+            >
+              <Text style={[styles.showLessText, { color: theme.accentText }]}>Show less</Text>
+            </Pressable>
+          )}
+        </View>
+      </View>
+    )
   }
 
   return (
@@ -634,6 +942,7 @@ export function ThreadReaderView({
       </View>
 
       <ScrollView
+        ref={scrollRef}
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
         keyboardShouldPersistTaps="handled"
@@ -666,6 +975,18 @@ export function ThreadReaderView({
               {thread.accountName} · {thread.accountEmail}
             </Text>
           </View>
+          {layout.earlier.length > 0 && (
+            <Pressable
+              onPress={() => scrollRef.current?.scrollTo({ y: recent.length > 0 ? earlierY : pilesYRef.current })}
+              accessibilityRole="button"
+              accessibilityLabel="Go to the earlier messages"
+              hitSlop={8}
+              style={[styles.metaPill, { backgroundColor: theme.bgElevated }]}
+            >
+              <Text style={[styles.metaText, { color: theme.accentText }]}>{layout.earlier.length} earlier</Text>
+              <ArrowDown size={12} color={theme.accentText} strokeWidth={2.2} />
+            </Pressable>
+          )}
           {thread.trackersBlocked > 0 && (
             <View
               style={[
@@ -828,252 +1149,11 @@ export function ThreadReaderView({
           <FoundEventCard threadId={thread.id} event={thread.implicitEvent} theme={theme} />
         )}
 
-        {/* Collapsible Message Stack */}
-        {messages.map((m, idx) => {
-          const isLatest = idx === messages.length - 1
-          const isExpanded = expandedIds[m.id] ?? isLatest
-          const detailsOpen = Boolean(expandedDetailsIds[m.id])
-          // Says which folder this one message is in when it is not the folder being viewed
-          const folderPill = messageFolderPill(
-            m,
-            messages.length,
-            { activeFolder, openFolderName, searchActive: spansFolders },
-            accountProvider
-          )
-          const msgAttachments =
-            m.attachments && m.attachments.length > 0
-              ? m.attachments
-              : m.attachment
-                ? [m.attachment]
-                : []
-
-          if (!isExpanded) {
-            return (
-              <Pressable
-                key={m.id}
-                onPress={() => setExpandedIds((prev) => ({ ...prev, [m.id]: true }))}
-                style={[styles.collapsedCard, { backgroundColor: theme.bgElevated }]}
-              >
-                <ChevronRight size={15} color={theme.textMuted} />
-                <View style={[styles.miniAvatar, { backgroundColor: theme.bgMain }]}>
-                  <Text style={[styles.miniAvatarText, { color: theme.textSecondary }]}>
-                    {m.initials}
-                  </Text>
-                </View>
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text style={[styles.collapsedSender, { color: theme.textPrimary }]}>
-                    {m.fromName}
-                  </Text>
-                  <Text numberOfLines={1} style={[styles.collapsedSnippet, { color: theme.textMuted }]}>
-                    {m.snippet}
-                  </Text>
-                </View>
-                {folderPill && <MessageFolderPill indicator={folderPill} themeId={themeId} />}
-                <Text style={[styles.timeText, { color: theme.textMuted }]}>{m.dateLabel}</Text>
-              </Pressable>
-            )
-          }
-
-          return (
-            <View
-              key={m.id}
-              style={[
-                styles.expandedMsg,
-                { borderTopColor: theme.borderSubtle }
-              ]}
-            >
-              <View style={styles.msgHdr}>
-                <Pressable
-                  onPress={() => {
-                    if (!isLatest) {
-                      setExpandedIds((prev) => ({ ...prev, [m.id]: false }))
-                    }
-                  }}
-                  style={styles.msgHdrLeft}
-                >
-                  {!isLatest && <ChevronDown size={15} color={theme.textMuted} />}
-                  <View style={[styles.msgAvatar, { backgroundColor: theme.bgElevated }]}>
-                    <Text style={[styles.msgAvatarText, { color: theme.textSecondary }]}>
-                      {m.initials}
-                    </Text>
-                  </View>
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={[styles.msgSender, { color: theme.textPrimary }]}>
-                      {m.fromName}
-                    </Text>
-                    <Pressable
-                      onPress={() => {
-                        void Haptics.selectionAsync()
-                        setExpandedDetailsIds((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
-                      }}
-                      accessibilityLabel="Toggle recipient details"
-                      style={styles.recipientTapRow}
-                    >
-                      <Text numberOfLines={1} style={[styles.msgSub, { color: theme.textMuted }]}>
-                        {m.fromEmail} · {m.toLabel}
-                      </Text>
-                      <ChevronDown
-                        size={13}
-                        color={theme.textMuted}
-                        style={{
-                          transform: [{ rotate: detailsOpen ? '180deg' : '0deg' }]
-                        }}
-                      />
-                    </Pressable>
-                  </View>
-                </Pressable>
-                <View style={styles.msgHdrRight}>
-                  {folderPill && <MessageFolderPill indicator={folderPill} themeId={themeId} />}
-                  <Text style={[styles.timeText, { color: theme.textMuted }]}>{m.timeLabel}</Text>
-                </View>
-              </View>
-
-              {detailsOpen && (
-                <View
-                  style={[
-                    styles.detailsCard,
-                    { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
-                  ]}
-                >
-                  <View style={styles.detailRow}>
-                    <Text style={[styles.detailLabel, { color: theme.textMuted }]}>From</Text>
-                    <View style={styles.detailValues}>
-                      <Pressable
-                        onPress={() => void copyAddress(m.fromEmail)}
-                        style={[styles.addrChip, { backgroundColor: theme.bgMain }]}
-                      >
-                        <Text style={[styles.addrText, { color: theme.textPrimary }]}>
-                          {m.fromName && m.fromName !== m.fromEmail
-                            ? `${m.fromName} <${m.fromEmail}>`
-                            : m.fromEmail}
-                        </Text>
-                      </Pressable>
-                    </View>
-                  </View>
-
-                  <View style={styles.detailRow}>
-                    <Text style={[styles.detailLabel, { color: theme.textMuted }]}>To</Text>
-                    <View style={styles.detailValues}>
-                      {m.toAddresses && m.toAddresses.length > 0 ? (
-                        m.toAddresses.map((addr, aIdx) => (
-                          <Pressable
-                            key={`to-${aIdx}-${addr.email}`}
-                            onPress={() => void copyAddress(addr.email)}
-                            style={[styles.addrChip, { backgroundColor: theme.bgMain }]}
-                          >
-                            <Text style={[styles.addrText, { color: theme.textPrimary }]}>
-                              {addr.name ? `${addr.name} <${addr.email}>` : addr.email}
-                            </Text>
-                          </Pressable>
-                        ))
-                      ) : (
-                        <Text style={[styles.detailFallback, { color: theme.textSecondary }]}>
-                          {m.toLabel}
-                        </Text>
-                      )}
-                    </View>
-                  </View>
-
-                  {m.ccAddresses && m.ccAddresses.length > 0 && (
-                    <View style={styles.detailRow}>
-                      <Text style={[styles.detailLabel, { color: theme.textMuted }]}>Cc</Text>
-                      <View style={styles.detailValues}>
-                        {m.ccAddresses.map((addr, aIdx) => (
-                          <Pressable
-                            key={`cc-${aIdx}-${addr.email}`}
-                            onPress={() => void copyAddress(addr.email)}
-                            style={[styles.addrChip, { backgroundColor: theme.bgMain }]}
-                          >
-                            <Text style={[styles.addrText, { color: theme.textPrimary }]}>
-                              {addr.name ? `${addr.name} <${addr.email}>` : addr.email}
-                            </Text>
-                          </Pressable>
-                        ))}
-                      </View>
-                    </View>
-                  )}
-
-                  {m.bccAddresses && m.bccAddresses.length > 0 && (
-                    <View style={styles.detailRow}>
-                      <Text style={[styles.detailLabel, { color: theme.textMuted }]}>Bcc</Text>
-                      <View style={styles.detailValues}>
-                        {m.bccAddresses.map((addr, aIdx) => (
-                          <Pressable
-                            key={`bcc-${aIdx}-${addr.email}`}
-                            onPress={() => void copyAddress(addr.email)}
-                            style={[styles.addrChip, { backgroundColor: theme.bgMain }]}
-                          >
-                            <Text style={[styles.addrText, { color: theme.textPrimary }]}>
-                              {addr.name ? `${addr.name} <${addr.email}>` : addr.email}
-                            </Text>
-                          </Pressable>
-                        ))}
-                      </View>
-                    </View>
-                  )}
-
-                  <Text style={[styles.detailHint, { color: theme.textMuted }]}>
-                    Tap any address to copy · {m.dateLabel}, {m.timeLabel}
-                  </Text>
-                </View>
-              )}
-
-              {m.invite && (
-                <InviteCard
-                  threadId={thread.id}
-                  messageId={m.id}
-                  invite={m.invite}
-                  accountEmail={thread.accountEmail}
-                  theme={theme}
-                />
-              )}
-
-              {m.bodyHtml && m.bodyHtml.trim().length > 0 ? (
-                <SandboxedEmailView
-                  html={m.bodyHtml}
-                  themeId={themeId}
-                  senderEmail={m.fromEmail}
-                  senderName={m.fromName}
-                  senderVerified={m.senderVerified}
-                  folderRole={m.folderRole ?? thread.folderRole}
-                />
-              ) : (
-                <PlainTextBody
-                  body={m.body}
-                  style={[styles.bodyText, { color: theme.textPrimary }]}
-                  linkColor={theme.accentText}
-                />
-              )}
-
-              {msgAttachments.length > 0 && (
-                <View style={styles.attList}>
-                  {msgAttachments.map((att, aIdx) => (
-                    <AttachmentChip
-                      key={`${m.id}-att-${aIdx}-${att.filename}`}
-                      theme={theme}
-                      attachment={{
-                        messageId: m.id,
-                        attachmentId: 'id' in att && typeof att.id === 'string' ? att.id : undefined,
-                        index: aIdx,
-                        filename: att.filename,
-                        mimeType: 'mimeType' in att && typeof att.mimeType === 'string' ? att.mimeType : undefined,
-                        sizeLabel: att.sizeLabel
-                      }}
-                      unavailableReason={
-                        isDemoMode
-                          ? 'This is sample mail. Attachments open once you add a real account.'
-                          : canDownloadAttachments({ provider: accountProvider ?? 'imap' })
-                            ? null
-                            : 'Attachments for this account open in EveryBox on your computer.'
-                      }
-                      onNotice={(message) => showToast(message, undefined, 3600)}
-                    />
-                  ))}
-                </View>
-              )}
-            </View>
-          )
-        })}
+        {/* Messages, newest first, with the reply tools under the newest */}
+        <View style={styles.stack}>
+          {layout.drafts.map((m) => renderMessage(m))}
+          {layout.lead && renderMessage(layout.lead)}
+        </View>
 
         {/* Live Private AI Actions (single deduplicated AI card when AI configured in Settings) */}
         {showLiveAiCard && (
@@ -1232,6 +1312,56 @@ export function ThreadReaderView({
             </View>
           </View>
         )}
+
+        {recent.length > 0 && (
+          <View style={styles.stack} onLayout={(e) => setEarlierY(e.nativeEvent.layout.y)}>
+            {recent.map((m) => renderMessage(m))}
+          </View>
+        )}
+
+        {(older.length > 0 || layout.trashed.length > 0) && (
+          <View style={styles.piles} onLayout={(e) => (pilesYRef.current = e.nativeEvent.layout.y)}>
+            {(
+              [
+                ['older', older],
+                ['trash', layout.trashed]
+              ] as const
+            ).map(
+              ([kind, pile]) =>
+                pile.length > 0 && (
+                  <MessagePile
+                    key={kind}
+                    kind={kind}
+                    messages={pile}
+                    open={openPile === kind}
+                    accountColor={accountColor}
+                    theme={theme}
+                    onToggle={() => togglePile(kind)}
+                  />
+                )
+            )}
+          </View>
+        )}
+        {openPile && pileMessages.length > 0 && (
+          <View style={[styles.pileList, { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }]}>
+            {pileMessages.map((m, idx) =>
+              expandedIds[m.id] ? (
+                <View key={m.id} style={styles.pileOpenMessage}>
+                  {renderMessage(m)}
+                </View>
+              ) : (
+                <PileRow
+                  key={m.id}
+                  message={m}
+                  hue={hueOf(m)}
+                  first={idx === 0}
+                  theme={theme}
+                  onOpen={() => setMessageOpen(m, true)}
+                />
+              )
+            )}
+          </View>
+        )}
       </ScrollView>
 
       {/* Sticky Bottom Action Bar: Send/Edit controls for Drafts, Quick Reply for received mail */}
@@ -1317,7 +1447,7 @@ export function ThreadReaderView({
               <TextInput
                 value={quickReply}
                 onChangeText={handleQuickReplyText}
-                placeholder={`Quick reply to ${thread.latestFrom.name.split(' ')[0]}…`}
+                placeholder={`Quick reply to ${(replyPeople(latestExternal)[0]?.name || thread.latestFrom.name).split(' ')[0]}…`}
                 placeholderTextColor={theme.textMuted}
                 returnKeyType="send"
                 onSubmitEditing={handleQuickSend}
@@ -1405,7 +1535,7 @@ const styles = StyleSheet.create({
     textAlign: 'center'
   },
   scroll: { flex: 1 },
-  scrollContent: { paddingHorizontal: 16, paddingTop: 10, paddingBottom: 32 },
+  scrollContent: { paddingHorizontal: 12, paddingTop: 10, paddingBottom: 32 },
   subjectRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
@@ -1446,46 +1576,26 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     lineHeight: 18
   },
-  collapsedCard: {
-    marginTop: 12,
-    padding: 10,
-    borderRadius: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    minHeight: 54
-  },
-  miniAvatar: {
-    width: 28,
-    height: 28,
-    borderRadius: 999,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  miniAvatarText: { fontSize: 11.5, fontWeight: '700' },
-  collapsedSender: { fontSize: 13, fontWeight: '700' },
-  collapsedSnippet: { fontSize: 12, marginTop: 1 },
   timeText: { fontSize: 12, fontVariant: ['tabular-nums'] },
-  expandedMsg: { marginTop: 14, paddingTop: 14, borderTopWidth: 1 },
-  msgHdr: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8
-  },
+  stack: { marginTop: 14, gap: 10 },
+  card: { borderWidth: 1, borderRadius: 12, overflow: 'hidden' },
+  leadHdr: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 12, paddingVertical: 10 },
+  earlierHdr: { flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 12, paddingVertical: 7 },
+  rail: { position: 'absolute', left: 0, top: 0, bottom: 0, width: 3 },
+  hdrText: { flex: 1, minWidth: 0 },
+  earlierSender: { fontSize: 13.5, fontWeight: '700' },
+  earlierHdrRight: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  leadBody: { paddingHorizontal: 12, paddingBottom: 12 },
+  earlierBody: { paddingHorizontal: 12, paddingTop: 9, paddingBottom: 10 },
+  showLess: { alignSelf: 'flex-start', marginTop: 8 },
+  showLessText: { fontSize: 13, fontWeight: '600' },
+  piles: { flexDirection: 'row', gap: 12, marginTop: 14 },
+  pileList: { marginTop: 8, borderWidth: 1, borderRadius: 12, overflow: 'hidden' },
+  pileOpenMessage: { padding: 8 },
   msgHdrRight: {
     alignItems: 'flex-end',
     gap: 4
   },
-  msgHdrLeft: { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 },
-  msgAvatar: {
-    width: 36,
-    height: 36,
-    borderRadius: 999,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  msgAvatarText: { fontSize: 12.5, fontWeight: '700' },
   msgSender: { fontSize: 14.5, fontWeight: '700' },
   recipientTapRow: {
     flexDirection: 'row',

@@ -65,6 +65,12 @@ export function latestMessageIndex(messages: DraftFields[], viewingTrash = false
   return sentOrReceived >= 0 ? sentOrReceived : messages.length - 1
 }
 
+/** The messages that were not thrown away, which are the ones to answer, or all of them when nothing else was sent. */
+export function keptMessages<T extends DraftFields>(messages: T[]): T[] {
+  const kept = messages.filter((m) => m.folderRole !== 'trash')
+  return kept.some((m) => !isOpenDraft(m)) ? kept : messages
+}
+
 export interface ConversationLayout<T> {
   /** Drafts still waiting to be sent, newest first. */
   drafts: T[]

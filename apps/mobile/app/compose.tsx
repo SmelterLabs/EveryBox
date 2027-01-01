@@ -30,7 +30,7 @@ import {
   Trash2,
   X
 } from 'lucide-react-native'
-import { getThemeTokens, hexToRgba, stripHiddenCharacters } from '@everybox/shared'
+import { getThemeTokens, hexToRgba, keptMessages, stripHiddenCharacters } from '@everybox/shared'
 import { rewriteDraftAi } from '../src/ai/mobileAi'
 import { getDraft, loadThreadMessages } from '../src/db/mobileDatabase'
 import { useMobileStore } from '../src/store/useMobileStore'
@@ -258,15 +258,16 @@ export default function ComposerScreen() {
     effectiveThreadId ? s.threads.find((t) => t.id === effectiveThreadId) : undefined
   )
 
+  // Without what is in Trash, so that is neither answered, quoted nor forwarded
   const replyMessages = useMemo(() => {
     if (!replyThread) return []
-    if (isDemoMode) return replyThread.messages
+    if (isDemoMode) return keptMessages(replyThread.messages)
     try {
       // A reply sent a moment ago is only in the thread itself until the next sync
       const stored = loadThreadMessages(replyThread.id)
-      return [...stored, ...replyThread.messages.filter((m) => !stored.some((s) => s.id === m.id))]
+      return keptMessages([...stored, ...replyThread.messages.filter((m) => !stored.some((s) => s.id === m.id))])
     } catch {
-      return replyThread.messages
+      return keptMessages(replyThread.messages)
     }
   }, [replyThread, isDemoMode])
 

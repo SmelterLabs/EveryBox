@@ -4,6 +4,8 @@ import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { CalendarEvent, Message, VoiceProfile, VoiceProfileKind } from '../../shared/types'
 import { mayActForSender } from '../../../packages/shared/src/sender-verification'
+import { keptMessages } from '../../../packages/shared/src/message-folder'
+import { stripQuotedReply } from '../../../packages/shared/src/quoted-text'
 import { extractEmailImages } from './images'
 import {
   AIUnconfiguredError,
@@ -262,8 +264,7 @@ export async function draftVoiceMatchedReply(opts: {
     String(r).replace(/^.*<([^<>]*)>\s*$/, '$1')
   )
   // What was thrown away is not answered, unless that is the whole conversation
-  const kept = detail?.messages.filter((m) => m.folderRole !== 'trash') ?? []
-  const messages = kept.some((m) => !m.isDraft) ? kept : (detail?.messages ?? null)
+  const messages = detail ? keptMessages(detail.messages) : null
   const lastIncoming = messages?.filter((m) => !m.isSent && !m.isDraft).at(-1)
   const recipientEmail =
     recipients[0] || lastIncoming?.from.email || detail?.latestExternalFrom?.email || detail?.latestFrom?.email
@@ -340,32 +341,6 @@ export async function draftVoiceMatchedReply(opts: {
       retryAfterMs: classified.retryAfterMs
     }
   }
-}
-
-export function stripQuotedReply(body: string): string {
-  const normalized = (body || '').replace(/\r\n?/g, '\n')
-  const cutMarkers = [
-    /\nOn [^\n]{1,200}wrote:[ \t]*(?:\n|$)/i,
-    /\nOn [^\n]{1,160}\n[^\n]{0,160}wrote:[ \t]*(?:\n|$)/i,
-    /\n-{2,}[ \t]*Original Message[ \t]*-{2,}/i,
-    /\n-{2,}[ \t]*Forwarded message[ \t]*-{2,}/i,
-    /\n_{10,}[ \t]*\n(?:[ \t]*\n)?From:[ \t]/i,
-    /\nFrom:[ \t][^\n]+\n(?:Sent|Date):[ \t]/i
-  ]
-  let cutAt = normalized.length
-  for (const re of cutMarkers) {
-    const idx = normalized.search(re)
-    if (idx >= 0 && idx < cutAt && normalized.slice(0, idx).trim().length > 0) {
-      cutAt = idx
-    }
-  }
-  const cleaned = normalized.slice(0, cutAt)
-  return cleaned
-    .split('\n')
-    .filter((line) => !line.trimStart().startsWith('>'))
-    .join('\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
 }
 
 export async function previewVoiceSample(opts: {

@@ -193,6 +193,9 @@ describe('mobile DB: custom folders and per-message folder details', () => {
       labels_json: '["Receipts","Tax"]'
     })
     const messages = mobileDb.loadThreadMessages('acc-1::t1')
+    // Written into the "On ... wrote:" line of a reply, so a time on every day
+    expect(messages.map((m) => m.timeLabel).join()).not.toMatch(/yesterday/i)
+    expect(messages[0].timeLabel).toMatch(/\d:\d\d/)
     expect(messages.map((m) => [m.folderRole, m.folderName, m.labels])).toEqual([
       ['custom', 'Receipts', ['Receipts']],
       ['sent', undefined, []],

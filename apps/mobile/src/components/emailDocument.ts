@@ -290,6 +290,65 @@ function sanitizeEmailCss(
 
 // Marks the links the app itself made. No attribute of this name is kept from an email.
 const BARE_LINK_ATTRIBUTE = 'data-eb-link'
+// Marks where Outlook starts the quoted mail, which it says with an id
+const QUOTE_START_ATTRIBUTE = 'data-eb-quote-start'
+
+// Takes the quoted mail out of a reply, by the same signs as the desktop reader: a mail app's own marker, an
+// "On ... wrote:" line, an Outlook "From: Sent: To:" header, or a quote with nothing written after it.
+// A message that begins with its quote is left whole.
+const REMOVE_QUOTED_SCRIPT = `
+    function removeQuoted() {
+      var root = document.getElementById('eb-root');
+      if (!root) return false;
+      var order = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+      var written = false, work = 0, start = null, toEnd = true, node;
+      function textOf(el) { var text = el.textContent; work += text.length; return text.trim(); }
+      function isAttribution(text) {
+        return text.length <= 400 && (/^on\\s[^]{4,300}\\bwrote:$/i.test(text) || /^-{2,}\\s*(original|forwarded) message\\s*-{2,}$/i.test(text));
+      }
+      function textAfter(el) {
+        var range = document.createRange();
+        range.setStartAfter(el);
+        range.setEndAfter(root.lastChild);
+        var text = range.toString();
+        work += text.length;
+        return text.trim();
+      }
+      while ((node = order.nextNode()) && work < 2000000) {
+        if (node.nodeType === 3) {
+          if (node.nodeValue.trim() && node.parentNode.nodeName !== 'STYLE') written = true;
+          continue;
+        }
+        if (node.nodeName === 'IMG') written = true;
+        if (!written) continue;
+        if (node.matches('.gmail_quote, .gmail_quote_container')) { start = node; toEnd = false; break; }
+        if (node.matches('[${QUOTE_START_ATTRIBUTE}], .OutlookMessageHeader')) { start = node; break; }
+        if (node.nodeName === 'BLOCKQUOTE') {
+          if (!textAfter(node)) { start = node; break; }
+          continue;
+        }
+        if (!/^(DIV|P|SPAN)$/.test(node.nodeName) || (node.parentNode.closest && node.parentNode.closest('blockquote'))) continue;
+        var text = textOf(node);
+        if (text.length > 1200) continue;
+        if (isAttribution(text) && node.nextElementSibling) {
+          start = node;
+          toEnd = node.nextElementSibling.nodeName !== 'BLOCKQUOTE';
+          if (!toEnd) { node.nextElementSibling.remove(); }
+          break;
+        }
+        if (/^from:/i.test(text) && /(sent|date):/i.test(text) && /(to|subject):/i.test(text)) { start = node; break; }
+      }
+      if (!start) return false;
+      while (toEnd && start.nextSibling) start.nextSibling.remove();
+      start.remove();
+      // With the blank lines above it
+      var last = root;
+      while (last.lastChild) {
+        if (last.lastChild.textContent.trim() || (last.lastChild.querySelector && (last.lastChild.nodeName === 'IMG' || last.lastChild.querySelector('img')))) last = last.lastChild;
+        else last.lastChild.remove();
+      }
+      return true;
+    }`
 
 /**
  * Puts bare web addresses in a run of text between two tags into links. The addresses are read from
@@ -363,9 +422,11 @@ export function buildEmailDocument(
     nonce: string
     theme: EveryBoxThemeTokens
     forceLightCanvas?: boolean
+    /** Leaves out the earlier mail quoted under a reply; the document then reports `{ quoted: true }`. */
+    hideQuoted?: boolean
   }
 ): { documentHtml: string; hadBlockedImages: boolean } {
-  const { allowRemoteImages, nonce, theme, forceLightCanvas = false } = options
+  const { allowRemoteImages, nonce, theme, forceLightCanvas = false, hideQuoted = false } = options
   const useLightCanvas = forceLightCanvas || !theme.isDark
   const useDarkNormalization = theme.isDark && !forceLightCanvas
   const len = rawHtml.length
@@ -498,6 +559,7 @@ export function buildEmailDocument(
 
     for (let aIdx = 0; aIdx < attributes.length; aIdx++) {
       const [attribute, value] = attributes[aIdx]
+      if (attribute === 'id' && /^(?:divRplyFwdMsg|appendonsend)$/.test(value)) kept += ` ${QUOTE_START_ATTRIBUTE}`
       if (!KEPT_ATTRIBUTES.has(attribute)) continue
       if (attribute === 'class') {
         if (existingClass === null) existingClass = value
@@ -658,6 +720,7 @@ export function buildEmailDocument(
       }
       return Math.min(measured, ${EMAIL_WEBVIEW_MAX_HEIGHT});
     }
+${hideQuoted ? REMOVE_QUOTED_SCRIPT : ''}
     function sendHeight() {
       var measured = measureContentHeight();
       if (lastSent > 0 && Math.abs(measured - lastSent) <= ${EMAIL_WEBVIEW_HEIGHT_DEADBAND}) return;
@@ -702,6 +765,7 @@ export function buildEmailDocument(
       }
     }
     document.addEventListener('DOMContentLoaded', function () {
+      ${hideQuoted ? 'if (removeQuoted()) post({ quoted: true });' : ''}
       watchImages();
       sendHeight();
     });
