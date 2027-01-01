@@ -91,6 +91,19 @@ export function arrangeConversation<T extends DraftFields>(messages: T[], viewin
   }
 }
 
+/**
+ * Whether a message's quoted/forwarded section should start expanded on load.
+ * True when there are no earlier messages shown elsewhere in the conversation
+ * (either the sole non-draft message, or the sole open draft when no other message exists).
+ */
+export function shouldExpandQuotedByDefault<T>(
+  layout: Pick<ConversationLayout<T>, 'lead' | 'earlier' | 'drafts'>,
+  message: T
+): boolean {
+  if (layout.lead) return message === layout.lead && layout.earlier.length === 0
+  return layout.earlier.length === 0 && layout.drafts.length === 1 && message === layout.drafts[0]
+}
+
 /** Where the open conversation was opened from. */
 export interface ReaderFolderView {
   activeMailbox: MailboxId

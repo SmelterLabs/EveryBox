@@ -237,6 +237,11 @@ interface EmailHtmlBodyProps {
   /** Shows what `brief` leaves out. */
   showEnding?: boolean
   onEndingFound?: (found: boolean) => void
+  /**
+   * When true (and not in `brief` mode), start with detected quoted/forwarded sections
+   * expanded on load while keeping the `...` toggle available.
+   */
+  expandQuotesByDefault?: boolean
 }
 
 // If a message cannot be shown, only its own place says so: the list and the rest of the window
@@ -327,6 +332,7 @@ const EmailHtmlContent: React.FC<
   previousHtml,
   showEnding = false,
   onEndingFound,
+  expandQuotesByDefault = false,
   anchorTokenRef
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -446,7 +452,10 @@ const EmailHtmlContent: React.FC<
         }
       }
 
-      const collapsedCount = collapseQuotedReplies(emailRoot, { onExpand: onExpandQuote })
+      const collapsedCount = collapseQuotedReplies(emailRoot, {
+        onExpand: onExpandQuote,
+        defaultExpanded: Boolean(expandQuotesByDefault && !brief)
+      })
       if (collapsedCount > 0) {
         const quoteContents = Array.from(emailRoot.querySelectorAll<HTMLElement>('.eb-quote-content[hidden]'))
         const hasExternalQuoteStyle = quoteContents.some((qc) => hasStyleOutsideBlockquote(qc))
@@ -533,7 +542,7 @@ const EmailHtmlContent: React.FC<
       shadow.removeEventListener('auxclick', onClick)
       shadow.removeEventListener('contextmenu', onContextMenu)
     }
-  }, [sanitizedHtml, bodyAttrs, brief, previousHtml])
+  }, [sanitizedHtml, bodyAttrs, brief, previousHtml, expandQuotesByDefault])
 
   useLayoutEffect(() => hideEnding(!showEnding), [showEnding])
 

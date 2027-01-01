@@ -39,7 +39,7 @@ import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { MessageFolderPill } from '../MessageFolderPill'
-import { isOpenDraft, latestMessageIndex } from '../../utils/messageFolder'
+import { arrangeConversation, isOpenDraft, latestMessageIndex, shouldExpandQuotedByDefault } from '../../utils/messageFolder'
 import { openThreadRow } from '../../utils/savedDraft'
 import { DraftSendControls } from '../DraftSendControls'
 import { CalendarView } from '../CalendarView'
@@ -2137,6 +2137,7 @@ export const OutlookClassicShell: React.FC<{
                       <div className="flex-1 space-y-4 px-6 py-4 select-text">
                         {(() => {
                           const latestIdx = latestMessageIndex(selectedThread.messages, activeMailbox === 'trash')
+                          const conversation = arrangeConversation(selectedThread.messages, activeMailbox === 'trash')
                           return selectedThread.messages.map((m, idx) => {
                             const isLatest = idx === latestIdx
                             const isMulti = selectedThread.messages.length > 1
@@ -2316,6 +2317,7 @@ export const OutlookClassicShell: React.FC<{
                               deferOffscreen={!isLatest && !manuallyExpandedIds[m.id]}
                               scrollRootRef={scrollContainerRef}
                               hydrationScopeKey={selectedThread.id}
+                              expandQuotesByDefault={shouldExpandQuotedByDefault(conversation, m)}
                             />
                           </article>
                           )

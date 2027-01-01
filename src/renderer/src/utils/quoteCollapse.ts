@@ -312,6 +312,11 @@ export interface CollapseQuotedRepliesOptions {
    * (`content.hidden = false`) when the user clicks the `...` toggle button.
    */
   onExpand?: (content: HTMLElement) => void
+  /**
+   * When true, start with the detected quoted/forwarded block visible on load while still
+   * mounting the `...` toggle button so the user can collapse or re-expand it.
+   */
+  defaultExpanded?: boolean
 }
 
 /**
@@ -371,17 +376,20 @@ export function collapseQuotedReplies(root: HTMLElement, options?: CollapseQuote
   wrapper.className = 'eb-quote-collapse'
   wrapper.setAttribute('data-eb-quote-collapse', 'true')
 
+  const startExpanded = Boolean(options?.defaultExpanded)
+  const initialLabel = startExpanded ? 'Hide quoted text' : 'Show quoted text'
+
   const toggle = doc.createElement('button')
   toggle.type = 'button'
   toggle.className = 'eb-quote-toggle'
   toggle.textContent = '...'
-  toggle.setAttribute('aria-expanded', 'false')
-  toggle.setAttribute('aria-label', 'Show quoted text')
-  toggle.title = 'Show quoted text'
+  toggle.setAttribute('aria-expanded', String(startExpanded))
+  toggle.setAttribute('aria-label', initialLabel)
+  toggle.title = initialLabel
 
   const content = doc.createElement('div')
   content.className = 'eb-quote-content'
-  content.hidden = true
+  content.hidden = !startExpanded
 
   toggle.addEventListener('click', (e) => {
     e.preventDefault()
