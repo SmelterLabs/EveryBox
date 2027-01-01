@@ -532,4 +532,118 @@ describe('Single-message auto-expanded quotes across readers and dark mode', () 
     expect((draftShadow.querySelector('.eb-quote-content') as HTMLElement).hidden).toBe(true)
     expect((fwdShadow.querySelector('.eb-quote-content') as HTMLElement).hidden).toBe(false)
   })
+
+  it('keeps quotes collapsed in Gmail, Classic Outlook, and Triage when a trashed message or draft is also rendered in the pane', async () => {
+    const trashedEarlier = makeMessage('m-trash', 0, {
+      threadId: 'inbox-plus-trash',
+      folderRole: 'trash',
+      folderName: 'Trash',
+      bodyHtml: '<p>Trashed earlier note.</p>'
+    })
+    const activeFwd = makeMessage('m-active', 1, {
+      threadId: 'inbox-plus-trash',
+      bodyHtml: FORWARDED_SIGNATURE_HTML
+    })
+    const inboxPlusTrash = makeThreadDetail('inbox-plus-trash', [trashedEarlier, activeFwd])
+
+    // 1. GmailShell renders both messages in the thread list -> quote stays collapsed
+    useAppStore.setState({
+      settings: { ...baseSettings, uiTheme: 'gmail' } as AppSettings,
+      threads: [inboxPlusTrash as unknown as ThreadSummary],
+      selectedThreadId: inboxPlusTrash.id,
+      selectedThread: inboxPlusTrash
+    })
+    await act(async () => {
+      root!.render(React.createElement(GmailShell))
+    })
+    const gmailFwdShadow = getShadows(container).find((sr) => sr.querySelector('#fwd-text'))!
+    expect(gmailFwdShadow).toBeDefined()
+    expect((gmailFwdShadow.querySelector('.eb-quote-content') as HTMLElement).hidden).toBe(true)
+
+    // 2. OutlookClassicShell renders both rows -> quote stays collapsed
+    await act(async () => {
+      root!.unmount()
+    })
+    root = createRoot(container)
+    useAppStore.setState({
+      settings: { ...baseSettings, uiTheme: 'outlook-classic' } as AppSettings,
+      threads: [inboxPlusTrash as unknown as ThreadSummary],
+      selectedThreadId: inboxPlusTrash.id,
+      selectedThread: inboxPlusTrash
+    })
+    await act(async () => {
+      root!.render(React.createElement(OutlookClassicShell))
+    })
+    const outlookFwdShadow = getShadows(container).find((sr) => sr.querySelector('#fwd-text'))!
+    expect(outlookFwdShadow).toBeDefined()
+    expect((outlookFwdShadow.querySelector('.eb-quote-content') as HTMLElement).hidden).toBe(true)
+
+    // 3. TriageView renders both messages in full -> quote stays collapsed (for both trashed and draft companions)
+    const draftCompanion = makeMessage('m-draft-2', 1, {
+      threadId: 'inbox-plus-draft',
+      isDraft: true,
+      folderRole: 'drafts',
+      folderName: 'Drafts',
+      bodyHtml: '<p>Draft reply text.</p>'
+    })
+    const inboxPlusDraft = makeThreadDetail('inbox-plus-draft', [
+      makeMessage('m-fwd-2', 0, { threadId: 'inbox-plus-draft', bodyHtml: FORWARDED_SIGNATURE_HTML }),
+      draftCompanion
+    ])
+
+    for (const thread of [inboxPlusTrash, inboxPlusDraft]) {
+      await act(async () => {
+        root!.unmount()
+      })
+      root = createRoot(container)
+      installStubGlassmail({
+        getThread: vi.fn(() => Promise.resolve(thread))
+      })
+      useAppStore.setState({
+        settings: baseSettings,
+        threads: [thread as unknown as ThreadSummary]
+      })
+      await act(async () => {
+        root!.render(React.createElement(TriageView))
+      })
+      await act(async () => {
+        await Promise.resolve()
+      })
+      const triageFwdShadow = getShadows(container).find((sr) => sr.querySelector('#fwd-text'))!
+      expect(triageFwdShadow).toBeDefined()
+      expect((triageFwdShadow.querySelector('.eb-quote-content') as HTMLElement).hidden).toBe(true)
+    }
+  })
+
+  it('does not rebuild Shadow DOM or abruptly collapse an expanded quote when expandQuotesByDefault flips from true to false', async () => {
+    await act(async () => {
+      root!.render(
+        React.createElement(EmailHtmlBody, {
+          html: FORWARDED_SIGNATURE_HTML,
+          expandQuotesByDefault: true
+        })
+      )
+    })
+
+    const [shadow] = getShadows(container)
+    const initialContent = shadow.querySelector('.eb-quote-content') as HTMLElement
+    const initialToggle = shadow.querySelector('.eb-quote-toggle') as HTMLButtonElement
+    expect(initialContent.hidden).toBe(false)
+    expect(initialToggle.getAttribute('aria-expanded')).toBe('true')
+
+    // Simulate a second message arriving in the open thread while the reader is viewing this body
+    await act(async () => {
+      root!.render(
+        React.createElement(EmailHtmlBody, {
+          html: FORWARDED_SIGNATURE_HTML,
+          expandQuotesByDefault: false
+        })
+      )
+    })
+
+    expect(shadow.querySelector('.eb-quote-content')).toBe(initialContent)
+    expect(shadow.querySelector('.eb-quote-toggle')).toBe(initialToggle)
+    expect(initialContent.hidden).toBe(false)
+    expect(initialToggle.getAttribute('aria-expanded')).toBe('true')
+  })
 })

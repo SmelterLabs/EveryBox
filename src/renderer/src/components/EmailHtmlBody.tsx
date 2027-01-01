@@ -346,6 +346,8 @@ const EmailHtmlContent: React.FC<
   const endingRef = useRef<HTMLElement[]>([])
   const endingProps = useRef({ showEnding, onEndingFound })
   endingProps.current = { showEnding, onEndingFound }
+  const expandQuotesByDefaultRef = useRef(expandQuotesByDefault)
+  expandQuotesByDefaultRef.current = expandQuotesByDefault
   const hideEnding = (hidden: boolean): void => endingRef.current.forEach((el) => (el.hidden = hidden))
   const { settings, saveSettings } = useAppStore()
   // "Load images" is for this message as shown now, so it is remembered against its html
@@ -454,7 +456,7 @@ const EmailHtmlContent: React.FC<
 
       const collapsedCount = collapseQuotedReplies(emailRoot, {
         onExpand: onExpandQuote,
-        defaultExpanded: Boolean(expandQuotesByDefault && !brief)
+        defaultExpanded: Boolean(expandQuotesByDefaultRef.current && !brief)
       })
       if (collapsedCount > 0) {
         const quoteContents = Array.from(emailRoot.querySelectorAll<HTMLElement>('.eb-quote-content[hidden]'))
@@ -542,7 +544,7 @@ const EmailHtmlContent: React.FC<
       shadow.removeEventListener('auxclick', onClick)
       shadow.removeEventListener('contextmenu', onContextMenu)
     }
-  }, [sanitizedHtml, bodyAttrs, brief, previousHtml, expandQuotesByDefault])
+  }, [sanitizedHtml, bodyAttrs, brief, previousHtml])
 
   useLayoutEffect(() => hideEnding(!showEnding), [showEnding])
 

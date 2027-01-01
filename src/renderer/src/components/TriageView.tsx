@@ -3,7 +3,6 @@ import React, { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, CalendarPlus, Check, CheckCircle2, RefreshCw, Sparkles } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
-import { arrangeConversation, shouldExpandQuotedByDefault } from '../utils/messageFolder'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import { deleteActionFor } from '../utils/gmailDelete'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from './AIDraftCard'
@@ -684,9 +683,7 @@ export const TriageView: React.FC = () => {
             )}
 
             <div className="mt-6 space-y-6">
-              {(() => {
-                const conversation = arrangeConversation(detail.messages, false)
-                return detail.messages.map((m, idx) => (
+              {detail.messages.map((m, idx) => (
                 <div key={m.id} className="border-t pt-5 first:border-t-0" style={{ borderColor: 'var(--border-subtle)' }}>
                   <div className="flex items-center justify-between text-[12px]">
                     <SenderLabel from={m.from} nameClass="font-semibold" />
@@ -699,11 +696,10 @@ export const TriageView: React.FC = () => {
                     deferOffscreen={idx > 0}
                     scrollRootRef={scrollContainerRef}
                     hydrationScopeKey={detail.id}
-                    expandQuotesByDefault={shouldExpandQuotedByDefault(conversation, m)}
+                    expandQuotesByDefault={detail.messages.length === 1}
                   />
                 </div>
-                ))
-              })()}
+              ))}
             </div>
           </div>
         )}

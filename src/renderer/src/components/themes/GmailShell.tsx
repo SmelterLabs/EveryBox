@@ -45,7 +45,7 @@ import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { MessageFolderPill } from '../MessageFolderPill'
-import { arrangeConversation, isOpenDraft, latestMessageIndex, shouldExpandQuotedByDefault } from '../../utils/messageFolder'
+import { isOpenDraft, latestMessageIndex } from '../../utils/messageFolder'
 import { openThreadRow } from '../../utils/savedDraft'
 import { DraftSendControls } from '../DraftSendControls'
 import { CalendarView } from '../CalendarView'
@@ -1367,7 +1367,6 @@ export const GmailShell: React.FC<{
             <div className="mt-5 space-y-4">
               {(() => {
                 const latestIdx = latestMessageIndex(selectedThread.messages, activeMailbox === 'trash')
-                const conversation = arrangeConversation(selectedThread.messages, activeMailbox === 'trash')
                 return selectedThread.messages.map((m, idx) => {
                   const displayName = m.from.name || m.from.email
                   const isLatest = idx === latestIdx
@@ -1572,7 +1571,7 @@ export const GmailShell: React.FC<{
                         deferOffscreen={!isLatest && !manuallyExpandedIds[m.id]}
                         scrollRootRef={scrollContainerRef}
                         hydrationScopeKey={selectedThread.id}
-                        expandQuotesByDefault={shouldExpandQuotedByDefault(conversation, m)}
+                        expandQuotesByDefault={!isMulti}
                       />
                     </div>
                   </article>
