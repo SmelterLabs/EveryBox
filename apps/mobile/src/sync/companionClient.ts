@@ -158,7 +158,7 @@ async function sendBridgeToSingleUrl(
               ? 'Too many attempts. Try again in a minute.'
               : 'EveryBox Desktop is temporarily unavailable. Retrying…'
           ),
-          { status: answer.status, retryable: true }
+          { status: answer.status, retryable: true, ...(answer.status === 429 ? { retryAfterMs: 60_000 } : {}) }
         )
         return { kind: 'fail', base, err, connected: true, priority: 2 }
       }
@@ -178,10 +178,13 @@ async function sendBridgeToSingleUrl(
       }
       const err = new Error(
         typeof reply.body.error === 'string' ? reply.body.error : `Desktop companion ${reply.status}`
-      ) as Error & { status?: number; code?: string; retryable?: boolean }
+      ) as Error & { status?: number; code?: string; retryable?: boolean; retryAfterMs?: number }
       err.status = reply.status
       if (typeof reply.body.code === 'string') err.code = reply.body.code
       if (typeof reply.body.retryable === 'boolean') err.retryable = reply.body.retryable
+      if (typeof reply.body.retryAfterMs === 'number' && Number.isFinite(reply.body.retryAfterMs) && reply.body.retryAfterMs > 0) {
+        err.retryAfterMs = reply.body.retryAfterMs
+      }
       return { kind: 'auth_error', base, err }
     }
     return { kind: 'ok', base, body: reply.body }

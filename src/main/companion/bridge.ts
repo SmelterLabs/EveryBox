@@ -1796,9 +1796,15 @@ export class CompanionBridge {
     const recent = (this.aiCallsByDevice.get(key) ?? []).filter((at) => at > cutoff)
     if (recent.length >= COMPANION_AI_RATE_LIMIT_MAX) {
       this.aiCallsByDevice.set(key, recent)
+      const retryAfterMs = Math.max(1_000, (recent[0] ?? now) + COMPANION_AI_RATE_LIMIT_WINDOW_MS - now)
       return {
         status: 429,
-        body: { ok: false, error: 'Too many AI requests from this device. Please wait a minute and try again.' }
+        body: {
+          ok: false,
+          error: 'Too many AI requests from this device. Please wait a minute and try again.',
+          retryable: true,
+          retryAfterMs
+        }
       }
     }
     recent.push(now)
@@ -1812,9 +1818,15 @@ export class CompanionBridge {
     const recent = (this.destructiveCallsByDevice.get(key) ?? []).filter((at) => at > cutoff)
     if (recent.length >= COMPANION_DESTRUCTIVE_RATE_LIMIT_MAX) {
       this.destructiveCallsByDevice.set(key, recent)
+      const retryAfterMs = Math.max(1_000, (recent[0] ?? now) + COMPANION_DESTRUCTIVE_RATE_LIMIT_WINDOW_MS - now)
       return {
         status: 429,
-        body: { ok: false, error: 'Too many delete requests from this device. Please wait a minute and try again.' }
+        body: {
+          ok: false,
+          error: 'Too many delete requests from this device. Please wait a minute and try again.',
+          retryable: true,
+          retryAfterMs
+        }
       }
     }
     recent.push(now)

@@ -558,6 +558,10 @@ describe('Companion Bridge hardening: uploads, HTTPS unsubscribe, and destructiv
       const idx = COMPANION_DESTRUCTIVE_RATE_LIMIT_MAX
       const calBlocked = await router.route('/calendar/delete', { eventId: `ev-${idx}` }, { deviceId: 'dev-a', onAnswered: () => undefined })
       expect(calBlocked.status).toBe(429)
+      expect(calBlocked.body.retryable).toBe(true)
+      expect(typeof calBlocked.body.retryAfterMs).toBe('number')
+      expect(Number(calBlocked.body.retryAfterMs)).toBeGreaterThanOrEqual(1_000)
+      expect(Number(calBlocked.body.retryAfterMs)).toBeLessThanOrEqual(COMPANION_DESTRUCTIVE_RATE_LIMIT_WINDOW_MS)
       expect(String(calBlocked.body.error)).toMatch(/too many delete requests/i)
 
       const ruleBlocked = await router.route('/autopilot/delete', { id: `rule-${idx}` }, { deviceId: 'dev-a', onAnswered: () => undefined })

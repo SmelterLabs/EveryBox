@@ -193,11 +193,22 @@ internal fun validatePostJsonTarget(
   }
 }
 
-// One JSON POST for the paired computer, answered with whether a server took the connection at all, the
-// status (0 when no whole answer came) and the body. Whoever holds the address may answer, so a redirect is
-// not followed, the body is read as sent (never unpacked) up to maxBytes, and the whole call has a time
-// limit. The request goes out once: a fixed length keeps the HTTP client from sending it again by itself.
-internal fun postJson(url: String, json: String, connectTimeoutMs: Int, timeoutMs: Int, maxBytes: Int, id: String = ""): Map<String, Any?> {
+private val FORBIDDEN_POST_HEADERS = setOf("host", "content-length", "connection", "transfer-encoding")
+
+// One JSON POST for the paired computer or mobile AI provider, answered with whether a server took the
+// connection at all, the status (0 when no whole answer came) and the body. Whoever holds the address may
+// answer, so a redirect is never followed (instanceFollowRedirects = false), the body is read as sent
+// (never unpacked) up to maxBytes, and the whole call has a time limit. The request goes out once: a fixed
+// length keeps the HTTP client from sending it again by itself.
+internal fun postJson(
+  url: String,
+  json: String,
+  connectTimeoutMs: Int,
+  timeoutMs: Int,
+  maxBytes: Int,
+  id: String = "",
+  headers: Map<String, String> = emptyMap()
+): Map<String, Any?> {
   val parsedUrl = try {
     URL(url)
   } catch (_: Exception) {
@@ -207,6 +218,16 @@ internal fun postJson(url: String, json: String, connectTimeoutMs: Int, timeoutM
     validatePostJsonTarget(parsedUrl)
   } catch (_: IOException) {
     return mapOf("connected" to false, "status" to 0, "body" to "")
+  }
+  val sanitizedHeaders = mutableListOf<Pair<String, String>>()
+  for ((rawName, rawValue) in headers) {
+    val name = rawName.trim()
+    if (name.isEmpty()) continue
+    if (name.any { it == '\r' || it == '\n' || it == ':' } || rawValue.any { it == '\r' || it == '\n' }) {
+      return mapOf("connected" to false, "status" to 0, "body" to "")
+    }
+    if (name.lowercase() in FORBIDDEN_POST_HEADERS) continue
+    sanitizedHeaders.add(name to rawValue)
   }
   val deadline = System.nanoTime() + timeoutMs * 1_000_000L
   val bytes = json.toByteArray(Charsets.UTF_8)
@@ -221,24 +242,31 @@ internal fun postJson(url: String, json: String, connectTimeoutMs: Int, timeoutM
     setRequestProperty("Content-Type", "application/json")
     setRequestProperty("Accept-Encoding", "identity")
     setRequestProperty("Connection", "close")
+    for ((name, value) in sanitizedHeaders) {
+      setRequestProperty(name, value)
+    }
   }
   val connected = AtomicBoolean(false)
-  running[id] = connection
+  if (id.isNotEmpty()) running[id] = connection
   try {
     return within(timeoutMs, connection) {
       connection.connect()
       connected.set(true)
       // Cancelled while it was still connecting, when there was nothing to hang up on
-      if (!running.containsKey(id)) throw IOException("The request was cancelled.")
+      if (id.isNotEmpty() && !running.containsKey(id)) throw IOException("The request was cancelled.")
       connection.outputStream.use { it.write(bytes) }
       val status = connection.responseCode
-      val stream = if (status >= 400) connection.errorStream else connection.inputStream
-      val body = stream?.use { readBounded(it, maxBytes, deadline) } ?: ByteArray(0)
+      val body = if (status in 300..399) {
+        ByteArray(0)
+      } else {
+        val stream = if (status >= 400) connection.errorStream else connection.inputStream
+        stream?.use { readBounded(it, maxBytes, deadline) } ?: ByteArray(0)
+      }
       mapOf("connected" to true, "status" to status, "body" to String(body, Charsets.UTF_8))
     }
   } catch (_: IOException) {
     return mapOf("connected" to connected.get(), "status" to 0, "body" to "")
   } finally {
-    running.remove(id)
+    if (id.isNotEmpty()) running.remove(id)
   }
 }

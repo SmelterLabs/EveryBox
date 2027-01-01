@@ -353,6 +353,8 @@ async function sortNewMail(account: StoredAccount, threads: StoredThreadRecord[]
   }
 }
 
+const RATE_LIMIT_DEFAULT_RETRY_MS = 60_000
+
 async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: number; errors: string[] }> {
   const pending = listPendingQueueForAccount(account.id)
   if (pending.length === 0) return { flushed: 0, errors: [] }
@@ -360,9 +362,16 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
   const specialFolders = parseSpecialFolders(account.specialFoldersJson)
   let flushed = 0
   const errors: string[] = []
+  let deleteThrottleMs: number | null = null
+  let deleteThrottleMsg = 'Too many delete requests. Waiting to retry.'
 
   for (let idx = 0; idx < pending.length; idx++) {
     const item = pending[idx]
+    if (item.action === 'delete' && deleteThrottleMs !== null) {
+      // Stop sending further deletes for this account in the current pass and defer them without burning attempts
+      markQueueItemRetry(item.id, item.attempts, deleteThrottleMsg, { throttleMs: deleteThrottleMs })
+      continue
+    }
     // Coalesce contiguous pending non-send Microsoft mutations into Graph /v1.0/$batch POSTs (up to 20/POST)
     let hasMsBatch = false
     if (account.provider === 'microsoft' && item.action !== 'send' && item.action !== 'move') {
@@ -721,7 +730,19 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
       const msg = err instanceof Error ? err.message : String(err)
       errors.push(msg)
       let givenUp = true
-      if (isPermanentQueueError(err, msg) || (item.action === 'send' && mayHaveBeenSent(msg))) {
+      const errStatus = (err as { status?: number })?.status
+      if (errStatus === 429) {
+        const rawRetryAfter = (err as { retryAfterMs?: number })?.retryAfterMs
+        const throttleMs =
+          typeof rawRetryAfter === 'number' && Number.isFinite(rawRetryAfter) && rawRetryAfter > 0
+            ? Math.max(1_000, Math.min(300_000, rawRetryAfter))
+            : RATE_LIMIT_DEFAULT_RETRY_MS
+        givenUp = markQueueItemRetry(item.id, item.attempts, msg, { throttleMs })
+        if (item.action === 'delete') {
+          deleteThrottleMs = throttleMs
+          deleteThrottleMsg = msg
+        }
+      } else if (isPermanentQueueError(err, msg) || (item.action === 'send' && mayHaveBeenSent(msg))) {
         markQueueItemFailedPermanently(item.id, msg)
       } else {
         givenUp = markQueueItemRetry(item.id, item.attempts, msg)

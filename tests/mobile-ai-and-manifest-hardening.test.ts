@@ -3,6 +3,19 @@ import { createRequire } from 'module'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const secretStore = vi.hoisted(() => new Map<string, string>())
+const postJsonWithHeadersMock = vi.hoisted(() =>
+  vi.fn<
+    (
+      url: string,
+      json: string,
+      headers: Record<string, string>,
+      connectTimeoutMs: number,
+      timeoutMs: number,
+      maxBytes: number,
+      id?: string
+    ) => Promise<{ connected: boolean; status: number; body: string }>
+  >()
+)
 
 vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
   getSecret: async (key: string) => secretStore.get(key) ?? null,
@@ -11,7 +24,8 @@ vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
   },
   deleteSecret: async (key: string) => {
     secretStore.delete(key)
-  }
+  },
+  postJsonWithHeaders: (...args: Parameters<typeof postJsonWithHeadersMock>) => postJsonWithHeadersMock(...args)
 }))
 vi.mock('expo-crypto', () => ({
   getRandomBytes: (n: number) => globalThis.crypto.getRandomValues(new Uint8Array(n))
@@ -52,6 +66,11 @@ beforeEach(() => {
   secretStore.set('ai_api_key:gemini', 'gem-key')
   secretStore.set('ai_api_key:openai', 'oai-key')
   secretStore.set('ai_api_key:xai', 'xai-key')
+  postJsonWithHeadersMock.mockReset()
+  // Prove mobileAi never falls back to React Native's global fetch polyfill (which follows redirects on Android)
+  vi.stubGlobal('fetch', () => {
+    throw new Error('global fetch must not be called by mobileAi')
+  })
   setMobileAiCallStore(null)
   resetMobileAiCloudCalls()
 })
@@ -64,19 +83,26 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('mobileAi output token caps & redirect blocking', () => {
-  it('sends explicit output token caps and redirect: manual for every provider', async () => {
-    const requests: Array<{ url: string; init: RequestInit; body: Record<string, unknown> }> = []
-    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-      const body = JSON.parse(String(init.body)) as Record<string, unknown>
-      requests.push({ url: String(url), init, body })
-      return new Response(
-        JSON.stringify({
+describe('mobileAi output token caps & native redirect blocking', () => {
+  it('routes every provider through native postJsonWithHeaders with explicit output token caps and headers', async () => {
+    const requests: Array<{
+      url: string
+      headers: Record<string, string>
+      body: Record<string, unknown>
+      timeoutMs: number
+    }> = []
+    postJsonWithHeadersMock.mockImplementation(async (url, json, headers, _connectMs, timeoutMs) => {
+      const body = JSON.parse(json) as Record<string, unknown>
+      requests.push({ url, headers, body, timeoutMs })
+      return {
+        connected: true,
+        status: 200,
+        body: JSON.stringify({
           content: [{ type: 'text', text: 'ok' }],
           candidates: [{ content: { parts: [{ text: 'ok' }] } }],
           choices: [{ message: { content: 'ok' } }]
         })
-      )
+      }
     })
 
     const configs: MobileAiConfig[] = [
@@ -93,30 +119,40 @@ describe('mobileAi output token caps & redirect blocking', () => {
 
     expect(requests).toHaveLength(5)
     for (const req of requests) {
-      expect(req.init.redirect).toBe('manual')
+      expect(req.timeoutMs).toBe(25_000)
     }
 
-    // Anthropic keeps explicit max_tokens (600)
+    // Anthropic keeps explicit max_tokens (600) and sends x-api-key header
     expect(requests[0].body.max_tokens).toBe(600)
-    // Gemini sets generationConfig.maxOutputTokens = 1200
+    expect(requests[0].headers['x-api-key']).toBe('anth-key')
+    // Gemini sets generationConfig.maxOutputTokens = 1200 and sends x-goog-api-key header
     expect((requests[1].body.generationConfig as Record<string, unknown>)?.maxOutputTokens).toBe(
       MOBILE_AI_MAX_OUTPUT_TOKENS
     )
-    // OpenAI sets max_completion_tokens = 1200
+    expect(requests[1].headers['x-goog-api-key']).toBe('gem-key')
+    // OpenAI sets max_completion_tokens = 1200 and Authorization header
     expect(requests[2].body.max_completion_tokens).toBe(MOBILE_AI_MAX_OUTPUT_TOKENS)
-    // xAI sets max_tokens = 1200
+    expect(requests[2].headers.Authorization).toBe('Bearer oai-key')
+    // xAI sets max_tokens = 1200 and Authorization header
     expect(requests[3].body.max_tokens).toBe(MOBILE_AI_MAX_OUTPUT_TOKENS)
+    expect(requests[3].headers.Authorization).toBe('Bearer xai-key')
     // Local OpenAI-compatible server sets max_tokens = 1200
     expect(requests[4].body.max_tokens).toBe(MOBILE_AI_MAX_OUTPUT_TOKENS)
+    expect(requests[4].url).toBe('http://192.168.1.50:11434/v1/chat/completions')
   })
 
-  it('rejects 3xx redirect responses and opaqueredirect responses', async () => {
-    vi.stubGlobal('fetch', async () => new Response(null, { status: 302, headers: { location: 'https://evil.example/steal' } }))
-    await expect(
-      summarizeThreadAi({ provider: 'openai', model: 'gpt-4o-mini', endpointUrl: '' }, sampleThread)
-    ).rejects.toThrow(/redirects are blocked/i)
+  it('rejects 3xx redirect responses returned by native postJsonWithHeaders (302, 307, 308)', async () => {
+    for (const status of [302, 307, 308]) {
+      postJsonWithHeadersMock.mockResolvedValueOnce({ connected: true, status, body: '' })
+      await expect(
+        summarizeThreadAi(
+          { provider: 'local-openai', model: 'qwen2.5:7b', endpointUrl: 'http://192.168.1.50:11434/v1' },
+          sampleThread
+        )
+      ).rejects.toThrow(/redirects are blocked/i)
+    }
 
-    vi.stubGlobal('fetch', async () => ({ type: 'opaqueredirect', status: 0, ok: false }) as unknown as Response)
+    postJsonWithHeadersMock.mockResolvedValueOnce({ connected: true, status: 307, body: '' })
     await expect(
       summarizeThreadAi({ provider: 'gemini', model: 'gemini-2.5-flash', endpointUrl: '' }, sampleThread)
     ).rejects.toThrow(/redirects are blocked/i)
@@ -129,20 +165,24 @@ describe('mobileAi per-minute burst and persisted daily cloud caps', () => {
     const start = 1_800_000_000_000
     vi.setSystemTime(start)
 
-    let fetchCount = 0
-    vi.stubGlobal('fetch', async () => {
-      fetchCount++
-      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }))
+    let postCount = 0
+    postJsonWithHeadersMock.mockImplementation(async () => {
+      postCount++
+      return {
+        connected: true,
+        status: 200,
+        body: JSON.stringify({ choices: [{ message: { content: 'ok' } }] })
+      }
     })
 
     const cloudCfg: MobileAiConfig = { provider: 'openai', model: 'gpt-4o-mini', endpointUrl: '' }
     for (let i = 0; i < MOBILE_AI_CLOUD_CALLS_PER_MINUTE; i++) {
       await rewriteDraftAi(cloudCfg, `Draft ${i}`, 'polish')
     }
-    expect(fetchCount).toBe(MOBILE_AI_CLOUD_CALLS_PER_MINUTE)
+    expect(postCount).toBe(MOBILE_AI_CLOUD_CALLS_PER_MINUTE)
 
     await expect(rewriteDraftAi(cloudCfg, 'Too fast', 'polish')).rejects.toThrow(/per minute/i)
-    expect(fetchCount).toBe(MOBILE_AI_CLOUD_CALLS_PER_MINUTE)
+    expect(postCount).toBe(MOBILE_AI_CLOUD_CALLS_PER_MINUTE)
 
     // Local server calls are never throttled by cloud caps
     const localCfg: MobileAiConfig = {
@@ -157,13 +197,17 @@ describe('mobileAi per-minute burst and persisted daily cloud caps', () => {
     // Cloud calls recover after the 60-second sliding window passes
     vi.setSystemTime(start + 60_001)
     await rewriteDraftAi(cloudCfg, 'Recovered', 'polish')
-    expect(fetchCount).toBe(MOBILE_AI_CLOUD_CALLS_PER_MINUTE + MOBILE_AI_CLOUD_CALLS_PER_MINUTE + 3 + 1)
+    expect(postCount).toBe(MOBILE_AI_CLOUD_CALLS_PER_MINUTE + MOBILE_AI_CLOUD_CALLS_PER_MINUTE + 3 + 1)
   })
 
   it('persists the daily cloud call cap across simulated restarts', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     const start = 1_800_000_000_000
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] })))
+    postJsonWithHeadersMock.mockImplementation(async () => ({
+      connected: true,
+      status: 200,
+      body: JSON.stringify({ choices: [{ message: { content: 'ok' } }] })
+    }))
 
     // Pre-populate persisted history with MOBILE_AI_CLOUD_CALLS_PER_DAY timestamps spread across the last 20 hours
     const priorCalls = Array.from({ length: MOBILE_AI_CLOUD_CALLS_PER_DAY }, (_, i) => start - 20 * 3_600_000 + i * 60_000)

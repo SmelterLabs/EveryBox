@@ -8,10 +8,25 @@ import { GlassmailDB } from '../src/main/db/database'
 import { AI_PROVIDER_DEFAULTS, rewriteDraftAi } from '../apps/mobile/src/ai/mobileAi'
 import { buildAnthropicRequest } from '../packages/shared/src/anthropic'
 
+const mobilePostMock = vi.hoisted(() =>
+  vi.fn<
+    (
+      url: string,
+      json: string,
+      headers: Record<string, string>,
+      connectTimeoutMs: number,
+      timeoutMs: number,
+      maxBytes: number,
+      id?: string
+    ) => Promise<{ connected: boolean; status: number; body: string }>
+  >()
+)
+
 vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
   getSecret: async () => 'test-key',
   setSecret: async () => undefined,
-  deleteSecret: async () => undefined
+  deleteSecret: async () => undefined,
+  postJsonWithHeaders: (...args: Parameters<typeof mobilePostMock>) => mobilePostMock(...args)
 }))
 
 vi.mock('expo-crypto', () => ({ getRandomBytes: (n: number) => new Uint8Array(n) }))
@@ -38,9 +53,11 @@ function stream(events: unknown[]): Response {
 const thinking = { type: 'thinking', thinking: '', signature: 'sig' }
 const textDelta = (text: string) => ({ type: 'content_block_delta', delta: { type: 'text_delta', text } })
 const sentBody = () => JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+const mobileSentBody = () => JSON.parse(String(mobilePostMock.mock.calls[0][1]))
 
 beforeEach(() => {
   fetchMock.mockReset()
+  mobilePostMock.mockReset()
   globalThis.fetch = fetchMock
 })
 afterEach(() => {
@@ -127,15 +144,23 @@ describe('Claude API on mobile', () => {
 
   it('defaults to the fast model and reads past thinking', async () => {
     expect(AI_PROVIDER_DEFAULTS.anthropic.defaultModel).toBe('claude-haiku-5-5')
-    fetchMock.mockResolvedValueOnce(reply([thinking, { type: 'text', text: ' Better draft ' }]))
+    mobilePostMock.mockResolvedValueOnce({
+      connected: true,
+      status: 200,
+      body: JSON.stringify({ content: [thinking, { type: 'text', text: ' Better draft ' }], stop_reason: 'end_turn' })
+    })
     expect(await rewriteDraftAi(config, 'draft', 'polish')).toBe('Better draft')
-    expect(sentBody().model).toBe('claude-haiku-5-5')
+    expect(mobileSentBody().model).toBe('claude-haiku-5-5')
   })
 
   it('never sends a switched-off model and never returns an empty rewrite', async () => {
-    fetchMock.mockResolvedValueOnce(reply([thinking], 'max_tokens'))
+    mobilePostMock.mockResolvedValueOnce({
+      connected: true,
+      status: 200,
+      body: JSON.stringify({ content: [thinking], stop_reason: 'max_tokens' })
+    })
     await expect(rewriteDraftAi({ ...config, model: 'claude-sonnet-4-5' }, 'draft', 'polish')).rejects.toThrow(/room/)
-    expect(sentBody().model).toBe('claude-sonnet-5-6')
+    expect(mobileSentBody().model).toBe('claude-sonnet-5-6')
   })
 })
 

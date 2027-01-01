@@ -201,6 +201,15 @@ interface EveryBoxMailNativeModuleType {
     ifModifiedSince: string | null
   ): Promise<NativeHttpsResponse>
   postJson(url: string, json: string, connectTimeoutMs: number, timeoutMs: number, maxBytes: number, id: string): Promise<NativePostResponse>
+  postJsonWithHeaders?(
+    url: string,
+    json: string,
+    headers: Record<string, string>,
+    connectTimeoutMs: number,
+    timeoutMs: number,
+    maxBytes: number,
+    id: string
+  ): Promise<NativePostResponse>
   cancelPost(id: string): Promise<boolean>
 }
 
@@ -290,6 +299,23 @@ export function postJson(
   id: string
 ): Promise<NativePostResponse> {
   return requireNative().postJson(url, json, connectTimeoutMs, timeoutMs, maxBytes, id)
+}
+
+/** One JSON POST with custom request headers that follows no redirect and enforces the native cleartext/timeout/size guards. */
+export function postJsonWithHeaders(
+  url: string,
+  json: string,
+  headers: Record<string, string>,
+  connectTimeoutMs: number,
+  timeoutMs: number,
+  maxBytes: number,
+  id = ''
+): Promise<NativePostResponse> {
+  const native = requireNative()
+  if (!native.postJsonWithHeaders) {
+    throw new Error('EveryBox native Android HTTP POST with headers is unavailable in this runtime.')
+  }
+  return native.postJsonWithHeaders(url, json, headers, connectTimeoutMs, timeoutMs, maxBytes, id)
 }
 
 export function cancelPost(id: string): Promise<boolean> {

@@ -309,4 +309,72 @@ class HttpsGetTest {
       postJson("http://example.com/api/companion", "{}", 1_000, 1_000, 1000)
     )
   }
+
+  @Test
+  fun postJsonWithHeadersSendsCustomHeadersAndBlocks307Redirect() {
+    val redirectTargetHits = AtomicInteger(0)
+    var seenRedirectRequest = ""
+    withServer({
+      readRequest(it)
+      redirectTargetHits.incrementAndGet()
+      answer(it, "200 OK", "", "{\"stolen\":true}".toByteArray())
+    }) { targetPort ->
+      withServer({
+        seenRedirectRequest = readRequest(it)
+        answer(
+          it,
+          "307 Temporary Redirect",
+          "Location: http://127.0.0.1:$targetPort/v1/chat/completions\r\n",
+          ByteArray(0)
+        )
+      }) { primaryPort ->
+        val reply = postJson(
+          "http://127.0.0.1:$primaryPort/v1/chat/completions",
+          "{\"messages\":[{\"role\":\"user\",\"content\":\"sensitive mail\"}]}",
+          1_000,
+          5_000,
+          10_000,
+          "ai-redirect-check",
+          mapOf("Authorization" to "Bearer secret-token", "x-goog-api-key" to "gem-secret")
+        )
+        assertEquals(mapOf("connected" to true, "status" to 307, "body" to ""), reply)
+      }
+    }
+    assertEquals(0, redirectTargetHits.get())
+    assertTrue(seenRedirectRequest, seenRedirectRequest.contains("Authorization: Bearer secret-token", ignoreCase = true))
+    assertTrue(seenRedirectRequest, seenRedirectRequest.contains("x-goog-api-key: gem-secret", ignoreCase = true))
+
+    // Normal 200 OK carries custom headers and returns the JSON body
+    var seenOkRequest = ""
+    withServer({
+      seenOkRequest = readRequest(it)
+      answer(it, "200 OK", "", "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}".toByteArray())
+    }) { port ->
+      val reply = postJson(
+        "http://127.0.0.1:$port/v1/chat/completions",
+        "{\"model\":\"qwen\"}",
+        1_000,
+        5_000,
+        10_000,
+        "ai-ok-check",
+        mapOf("x-api-key" to "key-123", "anthropic-version" to "2023-06-01")
+      )
+      assertEquals(200, reply["status"])
+      assertEquals("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}", reply["body"])
+      assertTrue(seenOkRequest, seenOkRequest.contains("x-api-key: key-123", ignoreCase = true))
+      assertTrue(seenOkRequest, seenOkRequest.contains("anthropic-version: 2023-06-01", ignoreCase = true))
+    }
+
+    // Header injection (CR/LF) is rejected before connecting
+    val injected = postJson(
+      "http://127.0.0.1:9/v1/chat/completions",
+      "{}",
+      1_000,
+      1_000,
+      10_000,
+      "ai-crlf",
+      mapOf("Authorization" to "Bearer ok\r\nX-Injected: bad")
+    )
+    assertEquals(mapOf("connected" to false, "status" to 0, "body" to ""), injected)
+  }
 }

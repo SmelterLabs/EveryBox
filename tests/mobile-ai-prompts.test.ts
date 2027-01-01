@@ -1,15 +1,33 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+const postJsonWithHeadersMock = vi.hoisted(() =>
+  vi.fn<
+    (
+      url: string,
+      json: string,
+      headers: Record<string, string>,
+      connectTimeoutMs: number,
+      timeoutMs: number,
+      maxBytes: number,
+      id?: string
+    ) => Promise<{ connected: boolean; status: number; body: string }>
+  >()
+)
+
 vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
   getSecret: async () => 'test-key',
   setSecret: async () => undefined,
-  deleteSecret: async () => undefined
+  deleteSecret: async () => undefined,
+  postJsonWithHeaders: (...args: Parameters<typeof postJsonWithHeadersMock>) => postJsonWithHeadersMock(...args)
 }))
 vi.mock('expo-crypto', () => ({ getRandomBytes: (n: number) => globalThis.crypto.getRandomValues(new Uint8Array(n)) }))
 
 const { draftThreadReplyAi, isLocalAiServer, rewriteDraftAi, summarizeThreadAi } = await import('../apps/mobile/src/ai/mobileAi')
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  postJsonWithHeadersMock.mockReset()
+  vi.unstubAllGlobals()
+})
 
 const config = (endpointUrl: string) => ({ provider: 'local-openai' as const, model: 'm', endpointUrl })
 const thread = (body: string, fromName = 'Dana', subject = 'Plans') =>
@@ -23,14 +41,15 @@ const thread = (body: string, fromName = 'Dana', subject = 'Plans') =>
 /** The system and user turns a request to the AI server carried. */
 function capture(): Array<{ system: string; user: string }> {
   const seen: Array<{ system: string; user: string }> = []
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (_url: unknown, init: RequestInit) => {
-      const [system, user] = JSON.parse(String(init.body)).messages
-      seen.push({ system: system.content, user: user.content })
-      return new Response(JSON.stringify({ choices: [{ message: { content: 'answer' } }] }))
-    })
-  )
+  postJsonWithHeadersMock.mockImplementation(async (_url, json) => {
+    const [system, user] = JSON.parse(json).messages
+    seen.push({ system: system.content, user: user.content })
+    return {
+      connected: true,
+      status: 200,
+      body: JSON.stringify({ choices: [{ message: { content: 'answer' } }] })
+    }
+  })
   return seen
 }
 

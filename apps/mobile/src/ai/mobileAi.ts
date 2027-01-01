@@ -8,7 +8,7 @@ import {
   currentAnthropicModel
 } from '@everybox/shared'
 import { getRandomBytes } from 'expo-crypto'
-import { deleteSecret, getSecret, setSecret } from '../../modules/everybox-mail-native/src'
+import { deleteSecret, getSecret, postJsonWithHeaders, setSecret } from '../../modules/everybox-mail-native/src'
 import type { MobileThreadItem, VoiceToneKey } from '../data/demoData'
 
 export type MobileAiProvider = 'off' | 'local-openai' | 'anthropic' | 'gemini' | 'openai' | 'xai'
@@ -84,6 +84,8 @@ export async function hasAiApiKey(provider: MobileAiProvider): Promise<boolean> 
 }
 
 const AI_REQUEST_TIMEOUT_MS = 25_000
+const AI_CONNECT_TIMEOUT_MS = 10_000
+const AI_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 export const MOBILE_AI_MAX_OUTPUT_TOKENS = 1200
 export const MOBILE_AI_CLOUD_CALLS_PER_MINUTE = 15
 export const MOBILE_AI_CLOUD_CALLS_PER_DAY = 500
@@ -165,28 +167,51 @@ async function enforceMobileCloudAiLimits(now = Date.now()): Promise<void> {
   }
 }
 
-async function fetchWithTimeout(
+/**
+ * Sends a JSON POST through the native Android HttpURLConnection path (`instanceFollowRedirects = false`)
+ * rather than React Native's `fetch` polyfill, which ignores `redirect: 'manual'` on Android and silently
+ * follows 3xx redirects before JavaScript sees the response.
+ */
+async function postAiJson(
   url: string,
-  init: RequestInit,
+  headers: Record<string, string>,
+  body: string,
   timeoutMs = AI_REQUEST_TIMEOUT_MS
-): Promise<Response> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+): Promise<{ ok: boolean; status: number; body: string }> {
+  const requestId = Array.from(getRandomBytes(8), (b) => b.toString(16).padStart(2, '0')).join('')
+  const resp = await postJsonWithHeaders(
+    url,
+    body,
+    headers,
+    Math.min(AI_CONNECT_TIMEOUT_MS, timeoutMs),
+    timeoutMs,
+    AI_RESPONSE_MAX_BYTES,
+    requestId
+  )
+  if (resp.status >= 300 && resp.status < 400) {
+    throw new Error(
+      `AI endpoint returned an unexpected redirect (${resp.status}); redirects are blocked for security.`
+    )
+  }
+  if (resp.status === 0) {
+    throw new Error(
+      resp.connected
+        ? 'AI request timed out'
+        : 'Could not connect to the AI endpoint. Check the address and network connection.'
+    )
+  }
+  return {
+    ok: resp.status >= 200 && resp.status < 300,
+    status: resp.status,
+    body: resp.body
+  }
+}
+
+function parseAiJson<T>(body: string): T {
   try {
-    const resp = await fetch(url, { ...init, redirect: 'manual', signal: controller.signal })
-    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
-      throw new Error(
-        `AI endpoint returned an unexpected redirect (${resp.status || 300}); redirects are blocked for security.`
-      )
-    }
-    return resp
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error('AI request timed out')
-    }
-    throw err
-  } finally {
-    clearTimeout(timer)
+    return JSON.parse(body) as T
+  } catch {
+    throw new Error('AI endpoint returned invalid JSON.')
   }
 }
 
@@ -235,21 +260,18 @@ async function runCompletion(
   }
 
   if (config.provider === 'anthropic') {
-    const resp = await fetchWithTimeout(ANTHROPIC_MESSAGES_URL, {
-      method: 'POST',
-      ...buildAnthropicRequest({
-        apiKey: apiKey!,
-        model: currentAnthropicModel(model),
-        answerTokens: 600,
-        system: systemPrompt,
-        content: userPrompt
-      })
+    const req = buildAnthropicRequest({
+      apiKey: apiKey!,
+      model: currentAnthropicModel(model),
+      answerTokens: 600,
+      system: systemPrompt,
+      content: userPrompt
     })
+    const resp = await postAiJson(ANTHROPIC_MESSAGES_URL, req.headers, req.body)
     if (!resp.ok) {
-      const txt = await resp.text().catch(() => '')
-      throw new Error(`Anthropic ${resp.status}: ${txt.slice(0, 140)}`)
+      throw new Error(`Anthropic ${resp.status}: ${resp.body.slice(0, 140)}`)
     }
-    const data = (await resp.json()) as { content?: unknown; stop_reason?: string }
+    const data = parseAiJson<{ content?: unknown; stop_reason?: string }>(resp.body)
     const text = anthropicText(data).trim()
     const failure = anthropicFailure(data.stop_reason, text)
     if (failure) throw new Error(failure.message)
@@ -258,25 +280,24 @@ async function runCompletion(
 
   if (config.provider === 'gemini') {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
-    const resp = await fetchWithTimeout(url, {
-      method: 'POST',
-      headers: {
+    const resp = await postAiJson(
+      url,
+      {
         'x-goog-api-key': apiKey!,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({
+      JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
         generationConfig: { maxOutputTokens: MOBILE_AI_MAX_OUTPUT_TOKENS }
       })
-    })
+    )
     if (!resp.ok) {
-      const txt = await resp.text().catch(() => '')
-      throw new Error(`Gemini ${resp.status}: ${txt.slice(0, 140)}`)
+      throw new Error(`Gemini ${resp.status}: ${resp.body.slice(0, 140)}`)
     }
-    const data = (await resp.json()) as {
+    const data = parseAiJson<{
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
-    }
+    }>(resp.body)
     return (data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim()
   }
 
@@ -304,10 +325,10 @@ async function runCompletion(
       ? { max_completion_tokens: MOBILE_AI_MAX_OUTPUT_TOKENS }
       : { max_tokens: MOBILE_AI_MAX_OUTPUT_TOKENS }
 
-  const resp = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
-    method: 'POST',
+  const resp = await postAiJson(
+    `${baseUrl}/chat/completions`,
     headers,
-    body: JSON.stringify({
+    JSON.stringify({
       model,
       temperature: 0.3,
       ...tokenLimit,
@@ -316,14 +337,13 @@ async function runCompletion(
         { role: 'user', content: userPrompt }
       ]
     })
-  })
+  )
   if (!resp.ok) {
-    const txt = await resp.text().catch(() => '')
-    throw new Error(`AI endpoint ${resp.status}: ${txt.slice(0, 140)}`)
+    throw new Error(`AI endpoint ${resp.status}: ${resp.body.slice(0, 140)}`)
   }
-  const data = (await resp.json()) as {
+  const data = parseAiJson<{
     choices?: Array<{ message?: { content?: string } }>
-  }
+  }>(resp.body)
   return (data.choices?.[0]?.message?.content || '').trim()
 }
 
