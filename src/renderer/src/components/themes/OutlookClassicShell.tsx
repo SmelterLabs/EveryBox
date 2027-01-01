@@ -2316,6 +2316,7 @@ export const OutlookClassicShell: React.FC<{
                               deferOffscreen={!isLatest && !manuallyExpandedIds[m.id]}
                               scrollRootRef={scrollContainerRef}
                               hydrationScopeKey={selectedThread.id}
+                              expandQuotesByDefault={!isMulti}
                             />
                           </article>
                           )

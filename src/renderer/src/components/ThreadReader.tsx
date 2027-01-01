@@ -57,7 +57,7 @@ import {
   PersonAvatar,
   PileRow
 } from './ConversationParts'
-import { arrangeConversation, isOpenDraft } from '../utils/messageFolder'
+import { arrangeConversation, isOpenDraft, shouldExpandQuotedByDefault } from '../utils/messageFolder'
 import { DraftSendControls } from './DraftSendControls'
 import { ThreadReaderSkeleton } from './Skeletons'
 import { buildReplyComposerState, messageToAnswer, replyRecipients } from '../utils/replyHelper'
@@ -857,7 +857,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
       onBodyContextMenu: handleBodyContextMenu,
       deferOffscreen: isEarlier && !manuallyExpandedIds[m.id],
       scrollRootRef: scrollContainerRef,
-      hydrationScopeKey: selectedThread.id
+      hydrationScopeKey: selectedThread.id,
+      expandQuotesByDefault: shouldExpandQuotedByDefault({ drafts, lead, earlier }, m)
     }
     const sender = m.from.email.toLowerCase()
     const previous = isEarlier && earlier.find((e) => e.date < m.date && e.from.email.toLowerCase() === sender)

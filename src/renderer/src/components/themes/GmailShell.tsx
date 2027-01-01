@@ -1571,6 +1571,7 @@ export const GmailShell: React.FC<{
                         deferOffscreen={!isLatest && !manuallyExpandedIds[m.id]}
                         scrollRootRef={scrollContainerRef}
                         hydrationScopeKey={selectedThread.id}
+                        expandQuotesByDefault={!isMulti}
                       />
                     </div>
                   </article>

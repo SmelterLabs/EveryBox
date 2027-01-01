@@ -237,6 +237,11 @@ interface EmailHtmlBodyProps {
   /** Shows what `brief` leaves out. */
   showEnding?: boolean
   onEndingFound?: (found: boolean) => void
+  /**
+   * When true (and not in `brief` mode), start with detected quoted/forwarded sections
+   * expanded on load while keeping the `...` toggle available.
+   */
+  expandQuotesByDefault?: boolean
 }
 
 // If a message cannot be shown, only its own place says so: the list and the rest of the window
@@ -327,6 +332,7 @@ const EmailHtmlContent: React.FC<
   previousHtml,
   showEnding = false,
   onEndingFound,
+  expandQuotesByDefault = false,
   anchorTokenRef
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -340,6 +346,8 @@ const EmailHtmlContent: React.FC<
   const endingRef = useRef<HTMLElement[]>([])
   const endingProps = useRef({ showEnding, onEndingFound })
   endingProps.current = { showEnding, onEndingFound }
+  const expandQuotesByDefaultRef = useRef(expandQuotesByDefault)
+  expandQuotesByDefaultRef.current = expandQuotesByDefault
   const hideEnding = (hidden: boolean): void => endingRef.current.forEach((el) => (el.hidden = hidden))
   const { settings, saveSettings } = useAppStore()
   // "Load images" is for this message as shown now, so it is remembered against its html
@@ -446,7 +454,10 @@ const EmailHtmlContent: React.FC<
         }
       }
 
-      const collapsedCount = collapseQuotedReplies(emailRoot, { onExpand: onExpandQuote })
+      const collapsedCount = collapseQuotedReplies(emailRoot, {
+        onExpand: onExpandQuote,
+        defaultExpanded: Boolean(expandQuotesByDefaultRef.current && !brief)
+      })
       if (collapsedCount > 0) {
         const quoteContents = Array.from(emailRoot.querySelectorAll<HTMLElement>('.eb-quote-content[hidden]'))
         const hasExternalQuoteStyle = quoteContents.some((qc) => hasStyleOutsideBlockquote(qc))

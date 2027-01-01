@@ -696,6 +696,7 @@ export const TriageView: React.FC = () => {
                     deferOffscreen={idx > 0}
                     scrollRootRef={scrollContainerRef}
                     hydrationScopeKey={detail.id}
+                    expandQuotesByDefault={detail.messages.length === 1}
                   />
                 </div>
               ))}
