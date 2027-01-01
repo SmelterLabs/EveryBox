@@ -156,7 +156,7 @@ export interface StoredDraft {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 14
+const CURRENT_SCHEMA_VERSION = 15
 export const MAX_QUEUE_ATTEMPTS = 5
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
@@ -761,6 +761,9 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
         CREATE INDEX IF NOT EXISTS idx_cal_events_account_source
           ON calendar_events(account_id, source);
       `)
+    }
+    if (version < 15) {
+      addColumnIfMissing(db, 'calendar_events', 'status', "TEXT NOT NULL DEFAULT 'confirmed'")
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
@@ -1667,6 +1670,16 @@ export function listFailedSends(): FailedSend[] {
       reason: sendFailureReason(r.last_error ?? ''),
       maybeSent: mayHaveBeenSent(r.last_error ?? '')
     }))
+}
+
+/** The saved drafts, by message id, that are on their way out or held by this device to go out later. */
+export function listDraftSends(now = Date.now()): Record<string, 'sending' | 'scheduled'> {
+  const rows = getMobileDb().getAllSync<{ id: string; send_after: number }>(
+    `SELECT json_extract(payload_json, '$.sourceDraft.messageId') AS id, send_after FROM offline_queue
+     WHERE action = 'send' AND status IN ('pending', 'in_flight') AND json_valid(payload_json)
+       AND json_extract(payload_json, '$.sourceDraft.messageId') IS NOT NULL;`
+  )
+  return Object.fromEntries(rows.map((r) => [r.id, Number(r.send_after) > now ? 'scheduled' : 'sending']))
 }
 
 /** Puts a failed message back in line under the same id; false when it is no longer waiting for a decision. */
@@ -3269,7 +3282,9 @@ export interface StoredCalendarEventRow {
   endAt: number
   allDay: boolean
   meetingUrl?: string
-  attendees: Array<{ name?: string; email: string }>
+  /** `status` is the guest's answer */
+  attendees: Array<{ name?: string; email: string; status?: string; organizer?: boolean }>
+  status?: CalendarEvent['status']
   source: 'google' | 'microsoft' | 'ics' | 'local' | 'companion'
 }
 
@@ -3290,8 +3305,8 @@ export function upsertCalendarEvents(events: StoredCalendarEventRow[]): void {
       db.runSync(
         `INSERT INTO calendar_events (
           id, account_id, calendar_id, calendar_name, remote_id, title, description,
-          location, start_at, end_at, all_day, meeting_url, attendees_json, source, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          location, start_at, end_at, all_day, meeting_url, attendees_json, status, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           calendar_name = excluded.calendar_name,
           title = excluded.title,
@@ -3302,6 +3317,7 @@ export function upsertCalendarEvents(events: StoredCalendarEventRow[]): void {
           all_day = excluded.all_day,
           meeting_url = excluded.meeting_url,
           attendees_json = excluded.attendees_json,
+          status = excluded.status,
           source = excluded.source,
           updated_at = excluded.updated_at;`,
         [
@@ -3318,6 +3334,7 @@ export function upsertCalendarEvents(events: StoredCalendarEventRow[]): void {
           ev.allDay ? 1 : 0,
           ev.meetingUrl ?? null,
           JSON.stringify(ev.attendees || []),
+          ev.status ?? 'confirmed',
           ev.source,
           now
         ]
@@ -3471,7 +3488,7 @@ export function loadCalendarEventsForUi(accounts: StoredAccount[]): MobileCalend
       allDay,
       meetingUrl: r.meeting_url ? String(r.meeting_url) : undefined,
       attendees,
-      status: 'confirmed',
+      status: String(r.status || 'confirmed') as CalendarEvent['status'],
       source: (String(r.source || 'local') as CalendarEvent['source']),
       readOnly: String(r.source) === 'ics',
       dayKey: 'thu',

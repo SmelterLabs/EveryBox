@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import * as Haptics from 'expo-haptics'
-import type { Account, EveryBoxThemeTokens } from '@everybox/shared'
+import { RECURRENCE_OPTIONS, type Account, type EveryBoxThemeTokens } from '@everybox/shared'
+import { canRepeatEvents } from '../../sync/calendarSync'
 import { AccountBadge } from '../AccountBadge'
 import { SheetModal } from './SheetModal'
 import { WhenPicker, rangeFromWhen, whenFromRange, type WhenValue } from './WhenPicker'
@@ -14,6 +15,7 @@ export interface EventFormValues {
   allDay: boolean
   location: string
   description: string
+  recurrence?: string
 }
 
 /** What the form opens with: an existing event when editing, a suggested time when creating. */
@@ -50,7 +52,9 @@ export const EventFormSheet: React.FC<{
   const [description, setDescription] = useState('')
   const [accountId, setAccountId] = useState('')
   const [when, setWhen] = useState<WhenValue>(() => whenFromRange(initial.startAt, initial.endAt, Boolean(initial.allDay)))
+  const [recurrence, setRecurrence] = useState('')
   const [saving, setSaving] = useState(false)
+  const canRepeat = mode === 'create' && canRepeatEvents(accounts.find((a) => a.id === accountId))
 
   useEffect(() => {
     if (!visible) return
@@ -58,6 +62,7 @@ export const EventFormSheet: React.FC<{
     setLocation(initial.location ?? '')
     setDescription(initial.description ?? '')
     setAccountId(initial.accountId ?? accounts[0]?.id ?? '')
+    setRecurrence('')
     setWhen(whenFromRange(initial.startAt, initial.endAt, Boolean(initial.allDay)))
     setSaving(false)
     // The form is filled once each time it opens; later prop changes must not wipe what was typed
@@ -74,7 +79,8 @@ export const EventFormSheet: React.FC<{
       ...rangeFromWhen(when),
       allDay: when.allDay,
       location: location.trim(),
-      description: description.trim()
+      description: description.trim(),
+      recurrence: (canRepeat && recurrence) || undefined
     })
     setSaving(false)
     if (ok) {
@@ -145,6 +151,37 @@ export const EventFormSheet: React.FC<{
       ) : null}
 
       <WhenPicker value={when} onChange={setWhen} theme={theme} />
+
+      {canRepeat && (
+        <View style={styles.block}>
+          <Text style={[styles.label, { color: theme.textSecondary }]}>Repeat</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipRow}>
+            {RECURRENCE_OPTIONS.map((opt) => {
+              const active = recurrence === opt.value
+              return (
+                <Pressable
+                  key={opt.label}
+                  onPress={() => {
+                    void Haptics.selectionAsync()
+                    setRecurrence(opt.value)
+                  }}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  style={[
+                    styles.accountChip,
+                    {
+                      backgroundColor: active ? theme.accentSoft : theme.bgMain,
+                      borderColor: active ? theme.accent : theme.borderSubtle
+                    }
+                  ]}
+                >
+                  <Text style={[styles.chipText, { color: active ? theme.accentText : theme.textSecondary }]}>{opt.label}</Text>
+                </Pressable>
+              )
+            })}
+          </ScrollView>
+        </View>
+      )}
 
       <TextInput
         value={location}

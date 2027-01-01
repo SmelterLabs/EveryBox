@@ -13,6 +13,7 @@ import type {
   AssistantResponse,
   CalendarInvite,
   CalendarRsvpStatus,
+  CalendarEvent,
   CreateCalendarEventPayload,
   DataUpdateTopic,
   Folder,
@@ -2531,6 +2532,7 @@ export class CompanionBridge {
         allDay: boolean
         meetingUrl: string | undefined
         attendees: NonNullable<ReturnType<GlassmailDB['listCalendarEvents']>[number]['attendees']>
+        status: CalendarEvent['status']
         readOnly: boolean
       }> = []
       let calendarFingerprint: string | undefined
@@ -2556,6 +2558,7 @@ export class CompanionBridge {
                 allDay: ev.allDay,
                 meetingUrl: ev.meetingUrl,
                 attendees: ev.attendees || [],
+                status: ev.status,
                 readOnly: Boolean(ev.readOnly)
               }))
               .flatMap((ev) => {
@@ -2579,7 +2582,7 @@ export class CompanionBridge {
                   .sort((a, b) => a.id.localeCompare(b.id))
                   .map(
                     (ev) =>
-                      `${ev.id}|${ev.calendarId}|${ev.title}|${ev.location}|${ev.description}|${ev.startAt}|${ev.endAt}|${ev.allDay ? 1 : 0}|${ev.meetingUrl || ''}|${ev.attendees.length}`
+                      `${ev.id}|${ev.calendarId}|${ev.title}|${ev.location}|${ev.description}|${ev.startAt}|${ev.endAt}|${ev.allDay ? 1 : 0}|${ev.meetingUrl || ''}|${ev.status}|${ev.attendees.map((a) => a.status || '').join()}`
                   )
                   .join('\n')
               )
@@ -3209,7 +3212,15 @@ export class CompanionBridge {
         startAt,
         endAt,
         allDay: Boolean(body.allDay),
-        attendees: Array.isArray(body.attendees) ? (body.attendees as string[]) : undefined
+        attendees: Array.isArray(body.attendees) ? (body.attendees as string[]) : undefined,
+        recurrence: typeof body.recurrence === 'string' ? body.recurrence : undefined,
+        timeZone: typeof body.timeZone === 'string' ? body.timeZone : undefined
+      }
+      if (payload.recurrence) {
+        const { provider, caldavUrl } = this.db.getAccount(accountId) ?? {}
+        if (provider === 'outlook-local' || (provider === 'imap' && !caldavUrl)) {
+          return { status: 400, body: { ok: false, error: 'This calendar is kept only on your computer, so its events cannot repeat.' } }
+        }
       }
 
       let result: { ok: boolean; id?: string; error?: string }

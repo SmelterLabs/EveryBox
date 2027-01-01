@@ -1,39 +1,11 @@
-import type { CreateCalendarEventPayload } from '../../shared/types'
+import { clockIn } from '../../../packages/shared/src/repeat'
 
-export interface Repeat {
-  freq: 'DAILY' | 'WEEKLY' | 'MONTHLY'
-  timeZone: string
-}
+export { clockIn, repeatOf, type Repeat } from '../../../packages/shared/src/repeat'
 
 /** Whether a calendar file describes a meeting with more than one date. Time zones have repeat rules of their own. */
 export function isSeries(ics: string | undefined): boolean {
   const [, meeting = ''] = (ics || '').split(/^(?:BEGIN|END):VEVENT/im, 2)
   return /^R(RULE|DATE)\b/im.test(meeting)
-}
-
-const LOCAL_ZONE = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
-
-/** How often a new event repeats, and on whose clock: 9 AM stays 9 AM when daylight saving time changes. */
-export function repeatOf(payload: Pick<CreateCalendarEventPayload, 'recurrence' | 'timeZone'>): Repeat | null {
-  const freq = /^FREQ=(DAILY|WEEKLY|MONTHLY)$/.exec(payload.recurrence || '')?.[1] as Repeat['freq'] | undefined
-  if (!freq) return null
-  return { freq, timeZone: payload.timeZone || LOCAL_ZONE() }
-}
-
-const clocks = new Map<string, Intl.DateTimeFormat>()
-
-/** The clock of a zone at a moment, as 2027-03-10T09:00:00 */
-export function clockIn(ms: number, timeZone: string): string {
-  let clock = clocks.get(timeZone)
-  if (!clock) {
-    clock = new Intl.DateTimeFormat('en-CA', {
-      timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit'
-    })
-    clocks.set(timeZone, clock)
-  }
-  const parts = clock.formatToParts(ms)
-  const p = Object.fromEntries(parts.map((x) => [x.type, x.value]))
-  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}`
 }
 
 const offsetMinutes = (ms: number, timeZone: string): number => Math.round((Date.parse(`${clockIn(ms, timeZone)}Z`) - ms) / 60_000)

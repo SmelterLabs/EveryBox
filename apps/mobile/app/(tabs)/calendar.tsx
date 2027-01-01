@@ -33,6 +33,7 @@ import {
   formatTimeRange,
   isOnDay,
   meetingLink,
+  meetingState,
   startOfDay,
   weekDays,
   type CalendarViewMode
@@ -164,6 +165,7 @@ export default function CombinedCalendarScreen() {
         allDay: m.primary.allDay,
         color: m.primary.accountColor,
         startLabel: m.primary.startLabel,
+        off: meetingState(m.primary)?.off,
         merged: m
       })),
     [combinedEvents]
@@ -282,17 +284,18 @@ export default function CombinedCalendarScreen() {
       if (saved) setSelectedDay(startOfDay(values.startAt))
       return saved
     }
-    await createCalendarEvent({
+    const created = await createCalendarEvent({
       accountId: values.accountId || (focusAccountId !== 'all' ? focusAccountId : accounts[0]?.id),
       title: values.title,
       startAt: values.startAt,
       endAt: values.endAt,
       allDay: values.allDay,
       location: values.location || undefined,
-      description: values.description || undefined
+      description: values.description || undefined,
+      recurrence: values.recurrence
     })
-    setSelectedDay(startOfDay(values.startAt))
-    return true
+    if (created) setSelectedDay(startOfDay(values.startAt))
+    return created
   }
 
   const confirmDelete = (ev: MobileCalendarItem): void => {
@@ -321,16 +324,18 @@ export default function CombinedCalendarScreen() {
     setSelectedEvent(item)
   }
 
-  // The docked card shows the selected day's next meeting
+  // The docked card shows the selected day's next meeting that takes place
+  const meetings = dayTimed.filter((e) => !meetingState(e.primary)?.off)
   const dockedEvent =
     mode === 'agenda' || mode === '3day'
-      ? dayTimed.find((e) => e.primary.endAt > Date.now()) ?? dayTimed[0] ?? null
+      ? meetings.find((e) => e.primary.endAt > Date.now()) ?? meetings[0] ?? null
       : null
 
   // The button names the host it opens, so a lookalike meeting address is visible before the tap. When a
   // host is too long to show, its end stays: the part that says whose it is
   const dockedMeeting = meetingLink(dockedEvent?.primary.meetingUrl)
   const selectedMeeting = meetingLink(selectedEvent?.primary.meetingUrl)
+  const selectedState = selectedEvent && meetingState(selectedEvent.primary)
 
   const handleJoinMeeting = (url: string) => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
@@ -360,13 +365,14 @@ export default function CombinedCalendarScreen() {
     ) : (
       items.map((item) => {
         const ev = item.primary
+        const state = meetingState(ev)
         return (
           <Pressable
             key={`${ev.id}-${ev.accountId}`}
             onPress={() => openEvent(item)}
             accessibilityRole="button"
-            accessibilityLabel={`${ev.title}, ${ev.allDay ? 'all day' : ev.startLabel}`}
-            style={styles.agendaRow}
+            accessibilityLabel={`${ev.title}, ${ev.allDay ? 'all day' : ev.startLabel}${state ? `, ${state.label}` : ''}`}
+            style={[styles.agendaRow, state?.off && styles.offEvent]}
           >
             <View style={styles.timeCol}>
               <Text style={[styles.timeStart, { color: theme.textPrimary }]}>{ev.startLabel}</Text>
@@ -379,7 +385,7 @@ export default function CombinedCalendarScreen() {
               ]}
             >
               <View style={styles.eventTop}>
-                <Text numberOfLines={1} style={[styles.eventTitle, { color: theme.textPrimary }]}>
+                <Text numberOfLines={1} style={[styles.eventTitle, { color: theme.textPrimary }, state?.off && styles.offTitle]}>
                   {ev.title}
                 </Text>
                 <View style={styles.occDots}>
@@ -389,6 +395,7 @@ export default function CombinedCalendarScreen() {
                 </View>
               </View>
               <Text numberOfLines={1} style={[styles.eventSub, { color: theme.textSecondary }]}>
+                {state ? `${state.label} · ` : ''}
                 {ev.location || ev.calendarName}
                 {!merged && ev.location ? ` · ${ev.calendarName}` : ''}
               </Text>
@@ -647,6 +654,7 @@ export default function CombinedCalendarScreen() {
                 accessibilityRole="button"
                 style={[
                   styles.allDayChip,
+                  meetingState(item.primary)?.off && styles.offEvent,
                   {
                     backgroundColor: hexToRgba(item.primary.accountColor, 0.14),
                     borderColor: hexToRgba(item.primary.accountColor, 0.34)
@@ -654,7 +662,10 @@ export default function CombinedCalendarScreen() {
                 ]}
               >
                 <AccountBadge icon={item.primary.accountIcon} color={item.primary.accountColor} size="xs" />
-                <Text numberOfLines={1} style={[styles.allDayText, { color: theme.textPrimary }]}>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.allDayText, { color: theme.textPrimary }, meetingState(item.primary)?.off && styles.offTitle]}
+                >
                   {item.primary.title}
                 </Text>
               </Pressable>
@@ -737,13 +748,17 @@ export default function CombinedCalendarScreen() {
                       accessibilityRole="button"
                       style={[
                         styles.miniEv,
+                        meetingState(item.primary)?.off && styles.offEvent,
                         {
                           backgroundColor: hexToRgba(item.primary.accountColor, 0.16),
                           borderColor: hexToRgba(item.primary.accountColor, 0.34)
                         }
                       ]}
                     >
-                      <Text numberOfLines={2} style={[styles.miniEvTitle, { color: theme.textPrimary }]}>
+                      <Text
+                        numberOfLines={2}
+                        style={[styles.miniEvTitle, { color: theme.textPrimary }, meetingState(item.primary)?.off && styles.offTitle]}
+                      >
                         {item.primary.title}
                       </Text>
                       <Text style={[styles.miniEvTime, { color: theme.textMuted }]}>{item.primary.startLabel}</Text>
@@ -855,6 +870,11 @@ export default function CombinedCalendarScreen() {
                 {formatTimeRange(selectedEvent.primary.startAt, selectedEvent.primary.endAt, selectedEvent.primary.allDay)}
                 {selectedEvent.primary.allDay ? '' : ` · ${selectedEvent.primary.durationLabel}`}
               </Text>
+              {selectedState && (
+                <Text style={[styles.sheetMeta, { color: selectedState.off ? theme.danger : theme.accentText, fontWeight: '700' }]}>
+                  {selectedState.label}
+                </Text>
+              )}
 
               <View style={styles.sheetMetaBlock}>
                 {Boolean(selectedEvent.primary.location) && (
@@ -970,6 +990,8 @@ export default function CombinedCalendarScreen() {
 }
 
 const styles = StyleSheet.create({
+  offEvent: { opacity: 0.55 },
+  offTitle: { textDecorationLine: 'line-through' },
   modeBtnWide: { paddingHorizontal: 18 },
   periodNav: {
     flexDirection: 'row',

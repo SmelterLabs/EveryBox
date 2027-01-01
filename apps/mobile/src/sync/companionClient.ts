@@ -980,7 +980,9 @@ export async function syncCompanionAccount(opts: {
       endAt: number
       allDay: boolean
       meetingUrl?: string
-      attendees: Array<{ name?: string; email: string }>
+      attendees: Array<{ name?: string; email: string; status?: string; organizer?: boolean }>
+      /** Missing from older desktops */
+      status?: string
     }>
   }
 
@@ -1006,6 +1008,7 @@ export async function syncCompanionAccount(opts: {
     allDay: Boolean(ev.allDay),
     meetingUrl: meetingLink(ev.meetingUrl)?.url,
     attendees: ev.attendees || [],
+    status: ev.status === 'cancelled' || ev.status === 'tentative' ? ev.status : 'confirmed',
     source: 'companion' as StoredCalendarEventRow['source']
   }))
 
@@ -1201,6 +1204,8 @@ export async function createCompanionCalendarEvent(
     description?: string
     calendarId?: string
     attendees?: string[]
+    recurrence?: string
+    timeZone?: string
   }
 ): Promise<{ ok: boolean; id?: string; error?: string }> {
   if (!account.imapHost || !account.username) {
@@ -1217,7 +1222,9 @@ export async function createCompanionCalendarEvent(
     location: payload.location,
     description: payload.description,
     calendarId: payload.calendarId,
-    attendees: payload.attendees
+    attendees: payload.attendees,
+    recurrence: payload.recurrence,
+    timeZone: payload.timeZone
   }, { once: true })
   return {
     ok: data.ok !== false,

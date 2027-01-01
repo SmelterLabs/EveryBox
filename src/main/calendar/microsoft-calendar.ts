@@ -1,4 +1,5 @@
 import { clockIn, repeatOf } from './repeat'
+import { graphRecurrence } from '../../../packages/shared/src/repeat'
 import type { GlassmailDB } from '../db/database'
 import type { Account, CalendarEvent, CalendarRsvpStatus, CreateCalendarEventPayload, UpdateCalendarEventPayload } from '../../shared/types'
 import { GraphError, isGraphNotFound, type GraphClient } from '../mail/microsoft-graph'
@@ -495,18 +496,12 @@ export async function createMicrosoftEvent(
   if (repeat) {
     const clock = payload.allDay ? localDate(payload.startAt) : clockIn(payload.startAt, repeat.timeZone)
     const startDate = clock.slice(0, 10)
-    const weekday = new Date(`${startDate}T00:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' }).toLowerCase()
-    const pattern = {
-      DAILY: { type: 'daily' },
-      WEEKLY: { type: 'weekly', daysOfWeek: [weekday] },
-      MONTHLY: { type: 'absoluteMonthly', dayOfMonth: Number(startDate.slice(8)) }
-    }[repeat.freq]
     Object.assign(body, {
       ...(!payload.allDay && {
         start: { dateTime: clock, timeZone: repeat.timeZone },
         end: { dateTime: clockIn(payload.endAt, repeat.timeZone), timeZone: repeat.timeZone }
       }),
-      recurrence: { pattern: { ...pattern, interval: 1 }, range: { type: 'noEnd', startDate } }
+      recurrence: graphRecurrence(repeat.freq, startDate)
     })
   }
   const created = await graph.json<GraphEvent>('/me/events', { method: 'POST', body, prefer: IN_UTC })

@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
+  ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
   Linking,
@@ -54,7 +55,7 @@ import { listAccounts, loadThreadMessages, updateMessageBodyHtml } from '../db/m
 import { companionResolveInlineImages } from '../sync/companionClient'
 import { useMobileStore } from '../store/useMobileStore'
 import type { MobileThreadItem, VoiceToneKey } from '../data/demoData'
-import { answerRecipients, draftKeepsHtml, draftSendProblem, findDraftMessage, isPlainAddress, messageToAnswer, recipientsIn, sendingDomain } from '../data/composeLogic'
+import { answerRecipients, draftKeepsHtml, draftSendProblem, findDraftMessage, isMessageEmpty, isPlainAddress, messageToAnswer, recipientsIn, sendingDomain } from '../data/composeLogic'
 import { offerCompose } from '../data/composeHandoff'
 import { unsubscribeLink } from '../data/workflowLogic'
 import { isGmailAccount, messageFolderPill, spamActionFor } from '../data/folderLogic'
@@ -145,6 +146,8 @@ export function ThreadReaderView({
   const deleteThreadPermanently = useMobileStore((s) => s.deleteThreadPermanently)
   const sendReplyWithUndo = useMobileStore((s) => s.sendReplyWithUndo)
   const sendComposedEmailWithUndo = useMobileStore((s) => s.sendComposedEmailWithUndo)
+  const draftSends = useMobileStore((s) => s.draftSends)
+  const undoDraftSend = useMobileStore((s) => s.undoDraftSend)
   const showToast = useMobileStore((s) => s.showToast)
   const activeFolder = useMobileStore((s) => s.activeFolder)
   const openFolderName = useMobileStore((s) => s.openFolder?.name ?? null)
@@ -326,6 +329,7 @@ export function ThreadReaderView({
 
   const latestExternal = messageToAnswer(messages, thread.accountEmail)
   const draftMessage = findDraftMessage(thread.folderRole, messages)
+  const draftSend = draftMessage && draftSends[draftMessage.id]
   const isStandaloneDraft = thread.folderRole === 'drafts' && messages.length <= 1
   const draftRecipients = (draftMessage?.toAddresses ?? [])
     .map((a) => a.email.trim())
@@ -372,9 +376,10 @@ export function ThreadReaderView({
     }
     const attCount = msg.attachments?.length ?? 0
     const attNote = attCount > 0 ? `\nAttachments: ${attCount} file${attCount === 1 ? '' : 's'}` : ''
+    const emptyNote = attCount === 0 && !msg.bodyHtml?.includes('<img') && isMessageEmpty(msg.body) ? '\nThis message has no text.' : ''
     Alert.alert(
       'Send draft?',
-      `To: ${toEmails.join(', ')}\nSubject: ${thread.subject || '(No subject)'}${attNote}`,
+      `To: ${toEmails.join(', ')}\nSubject: ${thread.subject || '(No subject)'}${attNote}${emptyNote}`,
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Edit First', onPress: () => openDraftInComposer(msg) },
@@ -551,6 +556,26 @@ export function ThreadReaderView({
     // The piles are at the bottom, so what they open would be below the screen
     if (opening) setTimeout(() => scrollRef.current?.scrollTo({ y: pilesYRef.current - 12 }), 60)
   }
+
+  // A draft on its way out offers nothing that could send it a second time
+  const draftSendStatus = draftSend && (
+    <View style={styles.draftSending} accessibilityLiveRegion="polite">
+      {draftSend !== 'scheduled' && <ActivityIndicator size="small" color={theme.accentText} />}
+      <Text style={[styles.secondaryBtnText, { color: theme.textPrimary }]}>
+        {draftSend === 'scheduled' ? 'Waiting for its send time' : 'Sending…'}
+      </Text>
+      {draftSend === 'waiting' && (
+        <Pressable
+          onPress={() => draftMessage && undoDraftSend(draftMessage.id)}
+          accessibilityRole="button"
+          accessibilityLabel="Undo. Stop sending and keep the draft"
+          style={[styles.secondaryBtn, { backgroundColor: theme.bgMain, borderWidth: 1, borderColor: theme.borderStrong }]}
+        >
+          <Text style={[styles.secondaryBtnText, { color: theme.textPrimary }]}>Undo</Text>
+        </Pressable>
+      )}
+    </View>
+  )
 
   /** One message as a card. Earlier ones are slimmer and start as a preview of their text. */
   const renderMessage = (m: ThreadMessage) => {
@@ -1075,44 +1100,48 @@ export function ThreadReaderView({
               </Text>
             </View>
             <View style={styles.draftBannerActions}>
-              {draftRecipients.length > 0 && (
-                <Pressable
-                  onPress={() => handleSendDraftNow(draftMessage)}
-                  accessibilityRole="button"
-                  accessibilityLabel="Send draft"
-                  style={[styles.primaryBtn, { backgroundColor: theme.accentBtn }]}
-                >
-                  <Send size={14} color={theme.onPrimary} strokeWidth={2.3} />
-                  <Text style={[styles.primaryBtnText, { color: theme.onPrimary }]}>Send Draft</Text>
-                </Pressable>
+              {draftSendStatus || (
+                <>
+                  {draftRecipients.length > 0 && (
+                    <Pressable
+                      onPress={() => handleSendDraftNow(draftMessage)}
+                      accessibilityRole="button"
+                      accessibilityLabel="Send draft"
+                      style={[styles.primaryBtn, { backgroundColor: theme.accentBtn }]}
+                    >
+                      <Send size={14} color={theme.onPrimary} strokeWidth={2.3} />
+                      <Text style={[styles.primaryBtnText, { color: theme.onPrimary }]}>Send Draft</Text>
+                    </Pressable>
+                  )}
+                  <Pressable
+                    onPress={() => openDraftInComposer(draftMessage)}
+                    accessibilityRole="button"
+                    accessibilityLabel="Edit draft"
+                    style={[
+                      draftRecipients.length > 0 ? styles.secondaryBtn : styles.primaryBtn,
+                      {
+                        backgroundColor: draftRecipients.length > 0 ? theme.bgMain : theme.accentBtn,
+                        borderWidth: draftRecipients.length > 0 ? 1 : 0,
+                        borderColor: theme.borderStrong
+                      }
+                    ]}
+                  >
+                    <FileEdit
+                      size={14}
+                      color={draftRecipients.length > 0 ? theme.textPrimary : theme.onPrimary}
+                      strokeWidth={2.2}
+                    />
+                    <Text
+                      style={[
+                        draftRecipients.length > 0 ? styles.secondaryBtnText : styles.primaryBtnText,
+                        { color: draftRecipients.length > 0 ? theme.textPrimary : theme.onPrimary }
+                      ]}
+                    >
+                      Edit & Send
+                    </Text>
+                  </Pressable>
+                </>
               )}
-              <Pressable
-                onPress={() => openDraftInComposer(draftMessage)}
-                accessibilityRole="button"
-                accessibilityLabel="Edit draft"
-                style={[
-                  draftRecipients.length > 0 ? styles.secondaryBtn : styles.primaryBtn,
-                  {
-                    backgroundColor: draftRecipients.length > 0 ? theme.bgMain : theme.accentBtn,
-                    borderWidth: draftRecipients.length > 0 ? 1 : 0,
-                    borderColor: theme.borderStrong
-                  }
-                ]}
-              >
-                <FileEdit
-                  size={14}
-                  color={draftRecipients.length > 0 ? theme.textPrimary : theme.onPrimary}
-                  strokeWidth={2.2}
-                />
-                <Text
-                  style={[
-                    draftRecipients.length > 0 ? styles.secondaryBtnText : styles.primaryBtnText,
-                    { color: draftRecipients.length > 0 ? theme.textPrimary : theme.onPrimary }
-                  ]}
-                >
-                  Edit & Send
-                </Text>
-              </Pressable>
             </View>
           </View>
         )}
@@ -1402,43 +1431,47 @@ export function ThreadReaderView({
             }
           ]}
         >
-          <Pressable
-            onPress={() => openDraftInComposer(draftMessage)}
-            accessibilityRole="button"
-            accessibilityLabel="Edit draft"
-            style={[
-              styles.draftBarBtn,
-              {
-                backgroundColor: draftRecipients.length > 0 ? theme.bgElevated : theme.accentBtn,
-                borderWidth: draftRecipients.length > 0 ? 1 : 0,
-                borderColor: theme.borderStrong
-              }
-            ]}
-          >
-            <FileEdit
-              size={15}
-              color={draftRecipients.length > 0 ? theme.textPrimary : theme.onPrimary}
-              strokeWidth={2.2}
-            />
-            <Text
-              style={[
-                styles.primaryBtnText,
-                { color: draftRecipients.length > 0 ? theme.textPrimary : theme.onPrimary }
-              ]}
-            >
-              Edit & Send
-            </Text>
-          </Pressable>
-          {draftRecipients.length > 0 && (
-            <Pressable
-              onPress={() => handleSendDraftNow(draftMessage)}
-              accessibilityRole="button"
-              accessibilityLabel="Send draft now"
-              style={[styles.draftBarBtn, { backgroundColor: theme.accentBtn }]}
-            >
-              <Send size={15} color={theme.onPrimary} strokeWidth={2.3} />
-              <Text style={[styles.primaryBtnText, { color: theme.onPrimary }]}>Send Draft</Text>
-            </Pressable>
+          {draftSendStatus || (
+            <>
+              <Pressable
+                onPress={() => openDraftInComposer(draftMessage)}
+                accessibilityRole="button"
+                accessibilityLabel="Edit draft"
+                style={[
+                  styles.draftBarBtn,
+                  {
+                    backgroundColor: draftRecipients.length > 0 ? theme.bgElevated : theme.accentBtn,
+                    borderWidth: draftRecipients.length > 0 ? 1 : 0,
+                    borderColor: theme.borderStrong
+                  }
+                ]}
+              >
+                <FileEdit
+                  size={15}
+                  color={draftRecipients.length > 0 ? theme.textPrimary : theme.onPrimary}
+                  strokeWidth={2.2}
+                />
+                <Text
+                  style={[
+                    styles.primaryBtnText,
+                    { color: draftRecipients.length > 0 ? theme.textPrimary : theme.onPrimary }
+                  ]}
+                >
+                  Edit & Send
+                </Text>
+              </Pressable>
+              {draftRecipients.length > 0 && (
+                <Pressable
+                  onPress={() => handleSendDraftNow(draftMessage)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Send draft now"
+                  style={[styles.draftBarBtn, { backgroundColor: theme.accentBtn }]}
+                >
+                  <Send size={15} color={theme.onPrimary} strokeWidth={2.3} />
+                  <Text style={[styles.primaryBtnText, { color: theme.onPrimary }]}>Send Draft</Text>
+                </Pressable>
+              )}
+            </>
           )}
         </View>
       ) : (
@@ -1762,6 +1795,7 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: 10
   },
+  draftSending: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 44 },
   draftBottomBar: {
     flexDirection: 'row',
     alignItems: 'center',

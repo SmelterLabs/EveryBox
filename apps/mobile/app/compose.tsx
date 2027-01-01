@@ -59,6 +59,7 @@ import {
   formatScheduleLabel,
   hasRichHtmlDraft,
   insertAtCursor,
+  isMessageEmpty,
   isPlainAddress,
   answerRecipients,
   linkRecipients,
@@ -637,7 +638,7 @@ export default function ComposerScreen() {
     }
   }
 
-  const handleSend = () => {
+  const handleSend = (withoutText = false) => {
     if (!activeAccount) return
     if (fetchingOriginals) {
       showToast("Still getting the original's files. Try again in a moment.", undefined, 2600)
@@ -665,6 +666,15 @@ export default function ComposerScreen() {
     if (draftProblem) {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
       showToast(`Not sent. ${draftProblem}`, undefined, 6000)
+      return
+    }
+
+    const hasFiles = attachments.length > 0 || keptDraftAttachments.length > 0
+    if (!withoutText && isMessageEmpty(body) && mode !== 'forward' && !hasFiles && !preserveSourceDraftHtml) {
+      Alert.alert('Send this message without any text?', 'You have not written anything in the message yet.', [
+        { text: 'Cancel', style: 'cancel' },
+        { text: scheduleAt !== null ? 'Schedule without text' : 'Send without text', onPress: () => handleSend(true) }
+      ])
       return
     }
 
@@ -780,7 +790,7 @@ export default function ComposerScreen() {
             />
           </Pressable>
           <Pressable
-            onPress={handleSend}
+            onPress={() => handleSend()}
             style={[styles.sendPill, { backgroundColor: theme.accentBtn }]}
           >
             <Send size={14} color={theme.onPrimary} strokeWidth={2.3} />

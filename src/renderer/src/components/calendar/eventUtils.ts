@@ -909,12 +909,7 @@ export function isClassicOutlookEvent(
   return false
 }
 
-export const RECURRENCE_OPTIONS: { value: string; label: string }[] = [
-  { value: '', label: 'Does not repeat' },
-  { value: 'FREQ=DAILY', label: 'Daily' },
-  { value: 'FREQ=WEEKLY', label: 'Weekly' },
-  { value: 'FREQ=MONTHLY', label: 'Monthly' }
-]
+export { RECURRENCE_OPTIONS } from '../../../../../packages/shared/src/repeat'
 
 export function normalizeRecurrenceRule(raw?: string): string {
   if (!raw) return ''

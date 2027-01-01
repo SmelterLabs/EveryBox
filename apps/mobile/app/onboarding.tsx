@@ -5,6 +5,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import { ArrowRight, Inbox, Lock, Mail, ShieldCheck, Sparkles } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
+import { EmailStart } from '../src/components/EmailStart'
 import { useMobileStore } from '../src/store/useMobileStore'
 import { DEFAULT_GOOGLE_ANDROID_CLIENT_ID } from '../src/sync/oauthClients'
 
@@ -78,6 +79,7 @@ export default function OnboardingScreen() {
   return (
     <View style={[styles.container, { backgroundColor: theme.bgMain }]}>
       <ScrollView
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={[
           styles.scroll,
           {
@@ -129,6 +131,9 @@ export default function OnboardingScreen() {
           <Text style={[styles.sectionLabel, { color: theme.textPrimary }]}>
             Connect your first account
           </Text>
+
+          <EmailStart theme={theme} onGoogle={hasBuiltInGoogle ? () => void handleOneTapGoogle() : undefined} />
+          <Text style={[styles.providerSub, { color: theme.textMuted }]}>Or choose your mail service:</Text>
 
           {hasBuiltInGoogle && (
             <Pressable

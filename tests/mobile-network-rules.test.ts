@@ -225,7 +225,7 @@ describe('Google and Microsoft calendars', () => {
     secrets.set('microsoft_tokens:m', JSON.stringify({ provider: 'microsoft', clientId: 'c', accessToken: 'a', expiresAt: Date.now() + 3_600_000 }))
     accounts = [
       { id: 'g', provider: 'gmail', name: 'G', isEnabled: true },
-      { id: 'm', provider: 'microsoft', name: 'M', isEnabled: true }
+      { id: 'm', provider: 'microsoft', name: 'M', email: 'm@example.com', isEnabled: true }
     ]
     vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
       const url = String(input)
@@ -243,7 +243,7 @@ describe('Google and Microsoft calendars', () => {
   })
 
   it('never sends the Microsoft sign-in to a next page elsewhere', async () => {
-    accounts = [{ id: 'acct', provider: 'microsoft', name: 'M', isEnabled: true }]
+    accounts = [{ id: 'acct', provider: 'microsoft', name: 'M', email: 'm@example.com', isEnabled: true }]
     const fetchMock = vi.fn(async () => reply('{"value":[],"@odata.nextLink":"https://example.invalid/next"}'))
     vi.stubGlobal('fetch', fetchMock)
     expect((await syncAllCalendars()).errors).toHaveLength(1)
