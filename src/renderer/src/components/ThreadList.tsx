@@ -39,6 +39,7 @@ import { usePaneZoom } from '../hooks/usePaneZoom'
 import { useInstantRowHover } from '../hooks/useInstantRowHover'
 import { dateGroupsKey, getDateGroupLabel } from '../utils/dateGroups'
 import { GMAIL_TRASH_NOTE, canEmptyFolder, deleteActionFor } from '../utils/gmailDelete'
+import { spamActionFor } from '../utils/spamAction'
 import { isMac } from '../utils/platform'
 import {
   folderDisplayName,
@@ -209,6 +210,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     clearCheckedThreads,
     archiveThreads,
     trashThreads,
+    markSpam,
     openMoveToPopover,
     snoozeThreads,
     toggleStarThread,
@@ -280,6 +282,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
       clearCheckedThreads: s.clearCheckedThreads,
       archiveThreads: s.archiveThreads,
       trashThreads: s.trashThreads,
+      markSpam: s.markSpam,
       openMoveToPopover: s.openMoveToPopover,
       snoozeThreads: s.snoozeThreads,
       toggleStarThread: s.toggleStarThread,
@@ -311,6 +314,10 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   const showAccountTint = accounts.length > 1
   const deleteActionOf = (ids: string[], row?: ThreadSummary) =>
     deleteActionFor(row && ids.length === 1 ? [row] : threads.filter((x) => ids.includes(x.id)), accounts, activeMailbox)
+
+  const spamActionOf = (ids: string[], row?: ThreadSummary) =>
+    spamActionFor(row && ids.length === 1 ? [row] : threads.filter((x) => ids.includes(x.id)), activeMailbox)
+  const checkedSpamAction = spamActionOf(checkedThreadIds)
 
   const [sortField, setSortField] = useState<SortField>(() => {
     const saved = localStorage.getItem('everybox:sortField') as SortField | null
@@ -746,6 +753,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     const isBulk = checkedSet.has(t.id) && checkedThreadIds.length > 1
     const targetIds = isBulk ? checkedThreadIds : [t.id]
     const targetThreads = isBulk ? selectedThreadObjs : [t]
+    const spamAction = spamActionOf(targetIds, t)
     const n = targetIds.length
     const anyUnread = targetThreads.some((x) => !x.isRead)
     const anyUnstarred = targetThreads.some((x) => !x.isStarred)
@@ -934,6 +942,15 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
         shortcut: 'E',
         onClick: () => void archiveThreads(targetIds)
       },
+      ...(spamAction
+        ? [
+            {
+              label: isBulk ? `${spamAction.label} (${n} emails)` : spamAction.label,
+              icon: <ShieldAlert size={13} />,
+              onClick: () => void markSpam(targetIds, spamAction.spam)
+            }
+          ]
+        : []),
       ...(deleteActionOf(targetIds, t) === 'none'
         ? []
         : [
@@ -1574,6 +1591,17 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
               >
                 <Archive size={14} />
               </button>
+              {checkedSpamAction && (
+                <button
+                  type="button"
+                  onClick={() => void markSpam(checkedThreadIds, checkedSpamAction.spam)}
+                  className="rounded p-1 transition hover:bg-[var(--bg-hover)]"
+                  title={checkedSpamAction.title}
+                  aria-label={checkedSpamAction.label}
+                >
+                  <ShieldAlert size={14} />
+                </button>
+              )}
               {deleteActionOf(checkedThreadIds) !== 'none' && (
                 <button
                   type="button"

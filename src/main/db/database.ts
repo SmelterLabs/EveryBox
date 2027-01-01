@@ -347,6 +347,21 @@ export const DEFAULT_SETTINGS: AppSettings = {
   }
 }
 
+// What kv_settings holds for one account, under `<kind>:<account id>`; it goes when the account does
+const ACCOUNT_KV_KINDS = [
+  'imap_folder_state',
+  'imap_auth_servers',
+  'outlook_auth_servers',
+  'outlook_first_read',
+  'microsoft_delta',
+  'microsoft_cal_delta',
+  'gcal_sync_state',
+  'caldav_sync_state',
+  'ics_sync_state',
+  'gmail_secondary_bootstrap_pending',
+  'sender_judged'
+]
+
 // messages.sender_verified: 2 the server vouched for the sender, 3 it did not. Anything else is no answer: NULL,
 // and the 0 and 1 of versions that believed any server.
 const senderVerdict = (stored: unknown): boolean | undefined => (stored === 2 ? true : stored === 3 ? false : undefined)
@@ -403,6 +418,42 @@ function parseMutationSnapshot(json?: string | null): ThreadMutationSnapshot | n
     return JSON.parse(json || 'null') as ThreadMutationSnapshot | null
   } catch {
     return null
+  }
+}
+
+/**
+ * Waiting moves of a conversation and a newer one, when one of them names its messages: each older move keeps those the
+ * newer one is not about, and the newer one looks for the others where the server still has them. Null for a side with
+ * nothing left to do. Undefined when none names its messages; then the newer move stands for the whole conversation.
+ */
+function splitWaitingMoves(
+  older: { id: string; snapshot: ThreadMutationSnapshot | null }[],
+  newer: ThreadMutationSnapshot | null,
+  destRole: Folder['role'] | undefined,
+  destName: string | undefined
+): { older: { id: string; snapshot: ThreadMutationSnapshot | null }[]; newer: ThreadMutationSnapshot | null } | undefined {
+  if (!newer?.messageFolders?.length || older.length === 0 || older.some((o) => !o.snapshot?.messageFolders)) return undefined
+  if (!newer.byMessage && !older.some((o) => o.snapshot?.byMessage)) return undefined
+  type Row = NonNullable<ThreadMutationSnapshot['messageFolders']>[number]
+  const keyOf = (m: Row): string => m.id ?? m.remoteId
+  const named = (snapshot: ThreadMutationSnapshot, rows: Row[]): ThreadMutationSnapshot | null =>
+    rows.length === 0 ? null : { ...snapshot, messageFolders: rows, messageRemoteIds: rows.map((m) => m.remoteId) }
+  const inNewer = new Set(newer.messageFolders.map(keyOf))
+  const onServer = new Map(older.flatMap((o) => o.snapshot!.messageFolders!.map((m) => [keyOf(m), m] as const)))
+  const isThere = (m: Row): boolean =>
+    m.folderRole === destRole && (destRole !== 'custom' || (m.folderName || '').toLowerCase() === (destName || '').toLowerCase())
+  return {
+    older: older.map(({ id, snapshot }) => {
+      const rest = snapshot!.messageFolders!.filter((m) => !inNewer.has(keyOf(m)))
+      const cut = rest.length < snapshot!.messageFolders!.length
+      return { id, snapshot: named(cut ? { ...snapshot!, partial: true, byMessage: true } : snapshot!, rest) }
+    }),
+    newer: named(
+      newer,
+      newer.messageFolders
+        .map((m) => ({ ...m, ...onServer.get(keyOf(m)) }))
+        .filter((m) => !(onServer.has(keyOf(m)) && isThere(m)))
+    )
   }
 }
 
@@ -2811,18 +2862,7 @@ export class GlassmailDB {
     ]) {
       this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(id)
     }
-    for (const kind of [
-      'imap_folder_state',
-      'imap_auth_servers',
-      'outlook_auth_servers',
-      'outlook_first_read',
-      'microsoft_delta',
-      'microsoft_cal_delta',
-      'gcal_sync_state',
-      'caldav_sync_state',
-      'ics_sync_state',
-      'gmail_secondary_bootstrap_pending'
-    ]) {
+    for (const kind of ACCOUNT_KV_KINDS) {
       this.db
         .prepare("DELETE FROM kv_settings WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || ':'")
         .run(`${kind}:${id}`)
@@ -3117,18 +3157,7 @@ export class GlassmailDB {
       ]) {
         this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(id)
       }
-      for (const kind of [
-        'imap_folder_state',
-        'imap_auth_servers',
-        'outlook_auth_servers',
-        'outlook_first_read',
-        'microsoft_delta',
-        'microsoft_cal_delta',
-        'gcal_sync_state',
-        'caldav_sync_state',
-        'ics_sync_state',
-        'gmail_secondary_bootstrap_pending'
-      ]) {
+      for (const kind of ACCOUNT_KV_KINDS) {
         this.db
           .prepare("DELETE FROM kv_settings WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || ':'")
           .run(`${kind}:${id}`)
@@ -7106,13 +7135,14 @@ export class GlassmailDB {
     for (const tid of [...this.trashedBefore.keys()].slice(0, -1000)) this.trashedBefore.delete(tid)
   }
 
-  moveThreads(threadIds: string[], folderRole: Folder['role'], folderName?: string, opts?: { undo?: boolean }): void {
+  /** `stay` are messages of these conversations that are left where they are. */
+  moveThreads(threadIds: string[], folderRole: Folder['role'], folderName?: string, opts?: { undo?: boolean; stay?: readonly string[] }): void {
     if (threadIds.length === 0) return
     const uniqueThreadIds = Array.from(new Set(threadIds))
     const name = folderName || folderRole.charAt(0).toUpperCase() + folderRole.slice(1)
 
     this.runInTransaction(() => {
-      const stay = new Set(opts?.undo ? uniqueThreadIds.flatMap((tid) => [...this.messagesTrashedBefore(tid)]) : [])
+      const stay = new Set([...(opts?.stay ?? []), ...(opts?.undo ? uniqueThreadIds.flatMap((tid) => [...this.messagesTrashedBefore(tid)]) : [])])
       const planByThread = this.planThreadMessageMoves(uniqueThreadIds, folderRole, stay)
       if (folderRole === 'trash') this.rememberTrashed(uniqueThreadIds)
 
@@ -7191,10 +7221,16 @@ export class GlassmailDB {
           const plan = planByThread.get(tid)
           if (!plan) continue
           const prev = plan.thread
-          const derived = this.deriveThreadFieldsFromMessages(plan.postMoveRows, folderRole, Number(prev.last_message_at))
+          // A conversation with a message left in the Inbox goes on showing there
+          const inInbox = folderRole === 'junk' && plan.postMoveRows.some((m) => m.folder_role === 'inbox')
+          const derived = this.deriveThreadFieldsFromMessages(
+            plan.postMoveRows,
+            inInbox ? 'inbox' : folderRole,
+            Number(prev.last_message_at)
+          )
           updateThread.run(
-            folderRole,
-            name,
+            inInbox ? 'inbox' : folderRole,
+            inInbox ? 'Inbox' : name,
             derived.receivedAt,
             derived.receivedAtAll,
             derived.sentAt,
@@ -7211,7 +7247,7 @@ export class GlassmailDB {
           } catch {
             existingLabels = []
           }
-          this.syncThreadLabels(tid, derived.receivedAtAll, name, existingLabels)
+          this.syncThreadLabels(tid, derived.receivedAtAll, inInbox ? 'Inbox' : name, existingLabels)
 
           if (plan.stayedIds.length === 0) {
             if (plan.movingIds.length > 0) moveAllInThread.run(folderRole, name, tid)
@@ -8346,7 +8382,33 @@ export class GlassmailDB {
       // server-side source folder & UIDs (the server never executed the cancelled move). Messages only
       // the older move covered are not added. If a newer move returns to the original server folder
       // (Undo), drop both rows as a server no-op.
-      if (
+      // Moves that name their messages (Spam, new mail sorted by sender) can wait beside each other for one
+      // conversation, so there only the messages both are about are taken from the older one.
+      const waiting = ['archive', 'trash', 'move'].includes(input.action)
+        ? (this.db
+            .prepare(
+              `SELECT id, snapshot_json FROM remote_mutation_outbox
+               WHERE account_id = ? AND thread_id = ? AND status = 'pending' AND action IN ('archive', 'trash', 'move')`
+            )
+            .all(input.accountId, input.threadId) as { id: string; snapshot_json: string | null }[])
+        : []
+      const split = splitWaitingMoves(
+        waiting.map((w) => ({ id: w.id, snapshot: parseMutationSnapshot(w.snapshot_json) })),
+        parseMutationSnapshot(input.snapshotJson),
+        input.action === 'move' ? input.targetRole : (input.action as Folder['role']),
+        input.targetFolderName
+      )
+      if (split) {
+        for (const older of split.older) {
+          if (older.snapshot) {
+            this.db.prepare('UPDATE remote_mutation_outbox SET snapshot_json = ? WHERE id = ?').run(JSON.stringify(older.snapshot), older.id)
+          } else {
+            this.db.prepare('DELETE FROM remote_mutation_outbox WHERE id = ?').run(older.id)
+          }
+        }
+        if (split.newer) effectiveSnapshotJson = JSON.stringify(split.newer)
+        else cancelledAsNoOp = true
+      } else if (
         input.action === 'delete' ||
         input.action === 'archive' ||
         input.action === 'trash' ||

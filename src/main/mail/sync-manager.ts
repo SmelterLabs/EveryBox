@@ -42,6 +42,7 @@ import {
   GMAIL_BATCH_MAX_REQUESTS,
   type GmailBatchThreadRequest,
   insertGmailRawMessage,
+  modifyGmailMessages,
   modifyGmailThread,
   renameGmailLabel,
   sendGmailMessage,
@@ -85,6 +86,7 @@ import {
   syncMicrosoftAccount
 } from './microsoft-sync'
 import { buildRfc822FromMessage, MaybeSentError, withoutAuthResults, type Rfc822AttachmentInput } from './rfc822-builder'
+import { sortArrivals } from './spam'
 import { dedupeThreadMessages, messagesActedOn, sentCopiesStay } from './threading'
 import { trackOperation } from '../diagnostics/stall-logger'
 
@@ -95,8 +97,12 @@ export interface ThreadMutationSnapshot {
   folderName?: string
   // Only the messages listed here are meant; the rest of the conversation stays as it is
   partial?: boolean
+  // On Gmail too the labels of these messages are changed, not those of the conversation (Spam, Not spam)
+  byMessage?: boolean
   // Gmail messages that go back to Trash after the conversation was taken out of it as a whole (Undo)
   keepInTrash?: string[]
+  // The person called this spam, or not spam, which a mail service with a way to say so is told
+  report?: 'junk' | 'notJunk'
   messageRemoteIds: string[]
   messageFolders?: {
     // Local message row id; when given, the row's current UID is used
@@ -1040,6 +1046,7 @@ export class SyncManager {
       this.db.removeSentLocalDrafts(accountId)
 
       const touchedThreadIds = this.db.endSyncThreadCapture(accountId)
+      this.sortArrivals(accountId, touchedThreadIds)
       const syncMutatedMail =
         (this.db.getAccountMailChangeVersion?.(accountId) ?? 0) !== mailVersionBefore
       this.db.updateAccountSyncState(accountId, 'idle')
@@ -1058,6 +1065,7 @@ export class SyncManager {
       // What came in before the sync failed is stored, and shown
       emitProgress('downloading', arrivedCount, true)
       const stored = this.db.endSyncThreadCapture(accountId)
+      this.sortArrivals(accountId, stored)
       const syncMutatedMail =
         (this.db.getAccountMailChangeVersion?.(accountId) ?? 0) !== mailVersionBefore
       if (stored.length > 0 || syncMutatedMail) {
@@ -1313,6 +1321,15 @@ export class SyncManager {
     return { ok: true }
   }
 
+  /** A fault in sorting must not fail the sync that brought the mail. */
+  private sortArrivals(accountId: string, threadIds: string[]): void {
+    try {
+      sortArrivals(this.db, this, accountId, threadIds)
+    } catch (err) {
+      console.error('[EveryBox] New mail could not be sorted by sender:', err)
+    }
+  }
+
   async syncFolder(folderName: string, accountIds?: string[]): Promise<{ ok: boolean; synced: number; changed?: boolean }> {
     const accounts = this.db
       .listAccounts()
@@ -1372,6 +1389,7 @@ export class SyncManager {
         } finally {
           this.inFlightFolders.delete(folderLockKey)
           touched = this.db.endSyncThreadCapture(account.id)
+          this.sortArrivals(account.id, touched)
           const syncMutatedMail =
             (this.db.getAccountMailChangeVersion?.(account.id) ?? 0) !== mailVersionBefore
           if (touched.length > 0 || syncMutatedMail) {
@@ -1431,7 +1449,9 @@ export class SyncManager {
           folderRole: snap.folderRole,
           folderName: snap.folderName,
           partial: snap.partial,
+          byMessage: snap.byMessage,
           keepInTrash: snap.keepInTrash,
+          report: snap.report,
           messageRemoteIds,
           messageFolders
         }
@@ -1511,7 +1531,9 @@ export class SyncManager {
             folderRole: sourceRole,
             folderName: sourceFolderName,
             partial: snap?.partial,
+            byMessage: snap?.byMessage,
             keepInTrash: snap?.keepInTrash,
+            report: snap?.report,
             messageRemoteIds,
             messageFolders
           }
@@ -1697,8 +1719,15 @@ export class SyncManager {
     }
 
     const canCoalesceProvider = account.provider === 'microsoft' || account.provider === 'outlook-local'
+    const reportOf = (item: RemoteMutationOutboxItem): ThreadMutationSnapshot['report'] => {
+      try {
+        return (JSON.parse(item.snapshotJson || 'null') as ThreadMutationSnapshot | null)?.report
+      } catch {
+        return undefined
+      }
+    }
     const coalesceKey = (item: RemoteMutationOutboxItem): string =>
-      `${item.action}|${item.targetRole || ''}|${item.targetFolderName || ''}`
+      `${item.action}|${item.targetRole || ''}|${item.targetFolderName || ''}|${reportOf(item) || ''}`
     const MAX_COALESCE_BATCH = 100
     const MAX_IMAP_COALESCE_UIDS = 500
     const estimateItemUidCount = (item: RemoteMutationOutboxItem): number => {
@@ -2086,6 +2115,7 @@ export class SyncManager {
               action: first.action,
               targetRole: first.targetRole,
               targetFolderName: first.targetFolderName,
+              report: reportOf(first),
               allowPartialFailure: true
             })
           } else {
@@ -2212,6 +2242,7 @@ export class SyncManager {
       }
     }
     const { action, targetRole, targetFolderName } = item
+    if (snap?.byMessage) return null
 
     if (action === 'archive' || (action === 'move' && targetRole === 'archive')) {
       return { id: item.id, kind: 'modify', remoteThreadId, addLabelIds: [], removeLabelIds: ['INBOX'] }
@@ -2384,7 +2415,23 @@ export class SyncManager {
       const remoteThreadId = item.threadId.split('|')[1]
       if (!remoteThreadId) throw new Error('Missing remote thread ID.')
 
-      if (action === 'archive' || (action === 'move' && targetRole === 'archive')) {
+      if (snap?.byMessage && action === 'move' && targetRole !== 'trash') {
+        const label =
+          targetRole === 'junk'
+            ? 'SPAM'
+            : targetRole === 'inbox'
+              ? 'INBOX'
+              : targetRole === 'custom' && targetFolderName
+                ? this.db.getFolderByName(account.id, targetFolderName)?.remoteId
+                : undefined
+        await modifyGmailMessages(
+          auth,
+          messageRemoteIds.filter((id) => !id.startsWith('local-draft-')),
+          label ? [label] : [],
+          ['INBOX', 'SPAM'].filter((l) => l !== label),
+          account.id
+        )
+      } else if (action === 'archive' || (action === 'move' && targetRole === 'archive')) {
         await modifyGmailThread(auth, remoteThreadId, [], ['INBOX'], account.id)
       } else if (action === 'delete') {
         // Named one by one: the server can hold more of the conversation than is stored here
@@ -2461,7 +2508,8 @@ export class SyncManager {
         remoteIds: messageRemoteIds.filter((id) => !sent.has(id)),
         action,
         targetRole,
-        targetFolderName
+        targetFolderName,
+        report: snap?.report
       })
       return
     }

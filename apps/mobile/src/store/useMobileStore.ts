@@ -6,11 +6,13 @@ import {
   cleanFirstDay,
   firstDayForLocale,
   resolveFirstDay,
+  spamNotice,
   type AccountIconId,
   type AccountRowStyle,
   type DateFormatSetting,
   type FirstDaySetting,
   type InboxCategory,
+  type SenderRule,
   type ThemeId
 } from '@everybox/shared'
 import {
@@ -50,6 +52,7 @@ import {
   setSecret,
   testImapConnection
 } from '../../modules/everybox-mail-native/src'
+import { decideThreadSenders, undoDecision } from '../sync/senderRules'
 import {
   DEFAULT_GOOGLE_ANDROID_CLIENT_ID,
   forgetOAuthAccount,
@@ -81,6 +84,7 @@ import {
   listDraftSends,
   listFailedSends,
   listQueuedFileUris,
+  releaseQueuedMoves,
   removeFailedSend,
   retryFailedSend,
   listFolders,
@@ -335,6 +339,8 @@ interface MobileAppState {
   renameFolder: (folder: MobileFolder, newName: string) => Promise<boolean>
   deleteFolder: (folder: MobileFolder) => Promise<boolean>
   moveThreadsToFolder: (threadIds: string[], destination: MoveDestination) => void
+  /** Files mail in Junk, or back in the Inbox, and does the same with the sender's later mail */
+  markSpam: (threadIds: string[], spam: boolean) => void
   setFocusAccount: (id: string | 'all') => void
   selectFocusAccount: (id: string | 'all') => void
   setCategory: (category: InboxCategory) => void
@@ -437,6 +443,8 @@ let lastCalendarSyncAt = 0
 let calendarSyncInFlight: Promise<void> | null = null
 const CALENDAR_SYNC_COOLDOWN_MS = 5 * 60_000
 const UNDO_TRIAGE_MS = 3500
+// Longer: it says who is blocked, which takes reading
+const UNDO_SPAM_MS = 6000
 
 function scheduleBackgroundFlush(key: string, delayMs: number, fn: () => void): void {
   const existing = pendingFlushTimers.get(key)
@@ -1645,6 +1653,56 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       get().showToast(`Could not delete the folder: ${msg}`, undefined, 4000)
       return false
     }
+  },
+
+  markSpam: (threadIds, spam) => {
+    const { threads, accounts, isDemoMode } = get()
+    const targets = threads.filter((t) => threadIds.includes(t.id))
+    if (targets.length === 0) return
+    const before = new Map(targets.map((t) => [t.id, t]))
+    const folderRole = spam ? ('junk' as const) : ('inbox' as const)
+
+    let decided: SenderRule[] = []
+    let undo = (): void => {}
+    let send = (): void => {}
+    if (!isDemoMode) {
+      // An account that syncs through the desktop is decided about there, which has its mail
+      const onDesktop = (t: MobileThreadItem): boolean => accounts.some((a) => a.id === t.accountId && a.provider === 'companion')
+      const here = decideThreadSenders(targets.filter((t) => !onDesktop(t)).map((t) => t.id), spam, true)
+      const there = decideThreadSenders(targets.filter(onDesktop).map((t) => t.id), spam, false)
+      decided = [...here.added, ...there.added]
+      const queued = targets.map((t) =>
+        enqueueThreadMove({ accountId: t.accountId, threadId: t.id, targetRole: folderRole, spam, holdMs: 2 * UNDO_SPAM_MS })
+      )
+      send = () => releaseQueuedMoves(queued.map((q) => q.queueId))
+      undo = () => {
+        for (const { queueId, snapshot } of queued) cancelQueuedMove(queueId, snapshot)
+        undoDecision(here)
+      }
+    }
+    set((s) => ({
+      selectedThreadIds: [],
+      threads: s.threads.map((t) => (before.has(t.id) ? { ...t, folderRole, folderName: undefined, customFolders: undefined } : t))
+    }))
+    refreshCounts()
+
+    const flushKey = `spam-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    get().showToast(
+      spamNotice(spam, targets.length, decided),
+      () => {
+        cancelBackgroundFlush(flushKey)
+        undo()
+        set((s) => ({ threads: s.threads.map((t) => before.get(t.id) ?? t) }))
+        refreshCounts()
+      },
+      UNDO_SPAM_MS
+    )
+    if (isDemoMode) return
+    activeUndoFlushKey = flushKey
+    scheduleBackgroundFlush(flushKey, UNDO_SPAM_MS + 100, () => {
+      send()
+      for (const accountId of new Set(targets.map((t) => t.accountId))) flushQueueWithErrorToast(accountId)
+    })
   },
 
   moveThreadsToFolder: (threadIds, destination) => {

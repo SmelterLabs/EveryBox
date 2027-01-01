@@ -63,6 +63,8 @@ vi.mock('../apps/mobile/src/db/mobileDatabase', () => ({
   listKnownMessageKeysForAccount: () => [],
   listKnownImapUidsByFolder: () => (knownUids.length > 0 ? { INBOX: { uidValidity: 7, uids: knownUids } } : {}),
   updateImapMessageFlags: () => 0,
+  listStoredJunk: () => [],
+  forgetMovedCopies: () => undefined,
   reconcileInboxThreads: () => 0,
   getActiveMutationGuard: () => null,
   pruneExpiredMutationGuards: () => undefined,
@@ -101,6 +103,7 @@ vi.mock('../apps/mobile/src/data/attachmentFiles', () => ({
 }))
 vi.mock('../apps/mobile/src/sync/graphDelta', () => ({
   syncMicrosoftAccount: async () => graphResult,
+  fetchMicrosoftJunk: async () => ({ messages: [], allIds: [] }),
   fetchMicrosoftSenderHeaders: async () => senderHeaders,
   MICROSOFT_AUTH_SERVER: ''
 }))

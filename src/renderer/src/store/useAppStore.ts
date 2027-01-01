@@ -9,6 +9,7 @@ import {
   resolveOrderedThreadIds
 } from '../utils/threadSelection'
 import { GMAIL_TRASH_NOTE } from '../utils/gmailDelete'
+import { spamNotice } from '../../../../packages/shared/src/sender-rules'
 import { clearConfirmedAutosaveQuote } from '../utils/composerAutosave'
 import { useAddAccountDraft } from './addAccountDraft'
 import type { ConfirmDialogState } from '../components/ConfirmModal'
@@ -381,8 +382,12 @@ interface AppState {
     threadIds: string[],
     role: Folder['role'],
     folderName?: string,
-    targetFolderId?: string
+    targetFolderId?: string,
+    /** The move says something about the sender too; use `markSpam` */
+    opts?: { spam: boolean; isPopout?: boolean }
   ) => Promise<void>
+  /** Files mail in Junk, or back in the Inbox, and does the same with the sender's later mail */
+  markSpam: (threadIds: string[], spam: boolean, opts?: { isPopout?: boolean }) => Promise<void>
   moveThreadsToAccount: (
     threadIds: string[],
     targetAccountId: string,
@@ -3069,7 +3074,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     )
   },
 
-  moveThreadsToFolder: async (threadIds, role, folderName, targetFolderId) => {
+  markSpam: (threadIds, spam, opts) =>
+    get().moveThreadsToFolder(threadIds, spam ? 'junk' : 'inbox', undefined, undefined, { spam, isPopout: opts?.isPopout }),
+
+  moveThreadsToFolder: async (threadIds, role, folderName, targetFolderId, opts) => {
     if (!threadIds.length) return
     const state = get()
     const {
@@ -3089,7 +3097,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     // Resolve target folder ID for fast Move-To recency ranking
     let resolvedFolderId = targetFolderId
-    if (!resolvedFolderId) {
+    if (!resolvedFolderId && !opts) {
       const sampleThread =
         threads.find((t) => threadIds.includes(t.id)) ||
         (selectedThread && threadIds.includes(selectedThread.id) ? selectedThread : null)
@@ -3121,7 +3129,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         Boolean(folderName) &&
         activeFolderName!.toLowerCase() === folderName!.toLowerCase()) ||
       (role !== 'custom' && !activeFolderName && activeMailbox === role)
-    const shouldOptimisticallyHide = !staysInCurrentView
+    // A pop-out window goes on showing its conversation, with its new folder
+    const shouldOptimisticallyHide = !staysInCurrentView && !opts?.isPopout
     const countDelta = applyOptimisticMoveCountsDelta(state, threadIds, role, folderName)
 
     if (shouldOptimisticallyHide) {
@@ -3136,13 +3145,17 @@ export const useAppStore = create<AppState>((set, get) => ({
         lastCheckedThreadId: null
       }))
     } else {
-      set({
+      set((s) => ({
+        selectedThread:
+          opts?.isPopout && s.selectedThread && removedSet.has(s.selectedThread.id)
+            ? { ...s.selectedThread, folderRole: role, folderName: defaultFolderNameForRole(role) }
+            : s.selectedThread,
         counts: countDelta.counts,
         accounts: countDelta.accounts,
         folders: countDelta.folders,
         checkedThreadIds: [],
         lastCheckedThreadId: null
-      })
+      }))
     }
 
     const nextId = shouldOptimisticallyHide
@@ -3161,17 +3174,42 @@ export const useAppStore = create<AppState>((set, get) => ({
         : Promise.resolve()
 
     const destLabel = folderName || role.charAt(0).toUpperCase() + role.slice(1)
-    get().showToast(
-      `Moved ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`} to ${destLabel}`,
-      async () => {
-        await restoreThreadFolders(sourceFolders)
+    const offerUndo = (message: string, restore: () => Promise<unknown>): number =>
+      get().showToast(message, async () => {
+        await restore()
+        if (opts?.isPopout) {
+          const was = sourceFolders[0]
+          set((s) =>
+            s.selectedThread && s.selectedThread.id === was?.id
+              ? { selectedThread: { ...s.selectedThread, folderRole: was.folderRole, folderName: was.folderName } }
+              : s
+          )
+          return
+        }
         await Promise.all([get().refreshActiveScope(), refreshAccountsAndFolders()])
+      })
+    if (!opts) {
+      offerUndo(
+        `Moved ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`} to ${destLabel}`,
+        () => restoreThreadFolders(sourceFolders)
+      )
+    }
+
+    // Who this blocks or allows is known once it is done, and said with the Undo
+    const mark = async (spam: boolean): Promise<{ ok: boolean }> => {
+      const res = await window.glassmail.markSpam(threadIds, spam)
+      if (res.ok && res.change) {
+        const { change, moved = [] } = res
+        offerUndo(spamNotice(spam, threadIds.length, change.added), () => window.glassmail.undoSpam(moved, change, spam))
+      } else {
+        get().showToast(res.error || 'That did not work.')
       }
-    )
+      return res
+    }
 
     try {
       const [moveRes] = await Promise.all([
-        window.glassmail.moveThreads(threadIds, role, folderName),
+        opts ? mark(opts.spam) : window.glassmail.moveThreads(threadIds, role, folderName),
         nextSelectPromise
       ])
       if (moveRes && moveRes.ok === false) {

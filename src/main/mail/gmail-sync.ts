@@ -985,6 +985,24 @@ export async function modifyGmailThread(
   else await call()
 }
 
+/** Changes the labels of single messages; what is gone is left out. */
+export async function modifyGmailMessages(
+  auth: OAuth2Client,
+  remoteMessageIds: string[],
+  addLabelIds: string[],
+  removeLabelIds: string[],
+  accountId: string
+): Promise<void> {
+  const gmail = createGmailClient(auth)
+  for (const id of remoteMessageIds) {
+    await runWithGmailQuotaPacer(accountId, 5, () =>
+      gmail.users.messages.modify({ userId: 'me', id, requestBody: { addLabelIds, removeLabelIds } })
+    ).catch((err) => {
+      if (!isGmailNotFoundError(err)) throw err
+    })
+  }
+}
+
 export async function trashGmailThread(
   auth: OAuth2Client,
   remoteThreadId: string,

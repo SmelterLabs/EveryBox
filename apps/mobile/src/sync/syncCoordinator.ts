@@ -25,6 +25,7 @@ import {
   recomputeThreadsFromMessages,
   deleteMessagesByRemoteIds,
   deleteThreadsLocally,
+  forgetMovedCopies,
   getKvSetting,
   setKvSetting,
   getActiveMutationGuard,
@@ -33,6 +34,7 @@ import {
   listAccounts,
   loadThreadMessages,
   listInboxWithoutSenderVerdict,
+  listStoredJunk,
   listKnownImapUidsByFolder,
   listKnownMessageKeysForAccount,
   listLocalMessagesByRemoteIds,
@@ -71,6 +73,7 @@ import {
 import {
   applyGmailMutation,
   applyGmailThreadMutation,
+  moveGmailMessages,
   deleteGmailDraftMessage,
   fetchGmailDraftContent,
   fetchGmailSenderHeaders,
@@ -84,11 +87,14 @@ import {
   applyMicrosoftMutationsBatch,
   fetchMicrosoftSenderHeaders,
   MICROSOFT_AUTH_SERVER,
+  fetchMicrosoftJunk,
+  moveMicrosoftMessages,
   sendMicrosoftMessage,
   syncMicrosoftAccount,
   type MicrosoftBatchMutationItem,
   type MicrosoftMutationAction
 } from './graphDelta'
+import { shareSenderRules, sortArrivals } from './senderRules'
 import { createImapThreader, loadImapThreadingCandidates } from './imapThreading'
 import type { MobileFolder } from '../data/demoData'
 
@@ -166,7 +172,7 @@ function isPermanentQueueError(err: unknown, message: string): boolean {
   if (status === 400 || status === 404) return true
   if (/\b(?:400|404)\b/.test(message)) return true
   if (
-    /unknown thread|unknown account|unknown destination|not found|move the conversation to trash first|has no trash folder|invalid thread|cannot be moved to that folder/i.test(
+    /unknown thread|unknown account|unknown destination|not found|move the conversation to trash first|has no (?:trash|junk) folder|invalid thread|cannot be moved to that folder/i.test(
       message
     )
   ) {
@@ -302,6 +308,49 @@ async function flushMicrosoftMutationRun(
   }
 
   return { flushed, errors }
+}
+
+async function moveBetweenInboxAndJunk(
+  account: StoredAccount,
+  targets: Array<{ uid?: number; remoteId?: string; folderPath?: string }>,
+  to: 'junk' | 'inbox',
+  report: boolean
+): Promise<void> {
+  const remoteIds = targets.flatMap((t) => (t.remoteId ? [t.remoteId] : []))
+  if (account.provider === 'gmail') return moveGmailMessages(account.id, remoteIds, to)
+  if (account.provider === 'microsoft') return moveMicrosoftMessages(account.id, remoteIds, to, report)
+  const folders = parseSpecialFolders(account.specialFoldersJson)
+  const destination = to === 'junk' ? folders.junk : folders.inbox || 'INBOX'
+  if (!destination) throw new Error('This account has no Junk folder, so the message was left where it is.')
+  const uidsByFolder = new Map<string, number[]>()
+  for (const t of targets) {
+    if (!t.uid || !t.folderPath || t.folderPath.toLowerCase() === destination.toLowerCase()) continue
+    uidsByFolder.set(t.folderPath, [...(uidsByFolder.get(t.folderPath) ?? []), t.uid])
+  }
+  for (const [folderPath, uids] of uidsByFolder) {
+    // The native engine calls any move to a named folder 'archive'
+    const result = await applyImapMutations(buildNativeConfig(account), 'archive', folderPath, uids, destination)
+    if (!result.ok) throw new Error(result.error || 'The mail server did not accept the change.')
+  }
+}
+
+/**
+ * Files new mail by the list of blocked and allowed senders, before anybody is notified of it. A fault here must not
+ * fail the sync that brought the mail.
+ */
+async function sortNewMail(account: StoredAccount, threads: StoredThreadRecord[]): Promise<void> {
+  try {
+    const sorted = sortArrivals(account.id, threads.map((t) => t.id))
+    if (sorted.size === 0) return
+    for (const t of threads) {
+      // At Microsoft a message taken out of Junk is a new one in the Inbox; that one is announced when it comes in
+      if (account.provider === 'microsoft' && sorted.get(t.id) === 'inbox') continue
+      t.folderRole = sorted.get(t.id) ?? t.folderRole
+    }
+    await drainOfflineQueue(account)
+  } catch (err) {
+    console.warn('[EveryBox] New mail could not be sorted by sender:', err instanceof Error ? err.message : String(err))
+  }
 }
 
 async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: number; errors: string[] }> {
@@ -524,12 +573,19 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           threadId?: string
           targetRole?: string
           targetFolderName?: string | null
-          targets?: Array<{ remoteId?: string }>
+          spam?: boolean
+          targets?: Array<{ uid?: number; remoteId?: string; folderPath?: string }>
         }
-        // Filing into any folder is carried out by the desktop; an account signed in on this device
-        // directly moves mail only between Inbox, Archive and Trash (queued as those actions)
+        // Filing into any folder is carried out by the desktop; an account signed in on this device directly
+        // moves mail only between Inbox and Junk here, and to Archive and Trash (queued as those actions)
         if (account.provider !== 'companion') {
-          throw new Error('This account cannot be moved to that folder from this device.')
+          if (payload.targetRole !== 'junk' && payload.targetRole !== 'inbox') {
+            throw new Error('This account cannot be moved to that folder from this device.')
+          }
+          await moveBetweenInboxAndJunk(account, payload.targets || [], payload.targetRole, payload.spam !== undefined)
+          markQueueItemComplete(item.id)
+          flushed += 1
+          continue
         }
         const desktopThreadIds = new Set<string>()
         for (const t of payload.targets || []) {
@@ -551,7 +607,8 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           account,
           desktopThreadIds: Array.from(desktopThreadIds),
           folderRole: role,
-          folderName: payload.targetFolderName
+          folderName: payload.targetFolderName,
+          spam: payload.spam
         })
         markQueueItemComplete(item.id)
         flushed += 1
@@ -894,6 +951,8 @@ const lastCompanionCalSyncAt = new Map<string, number>()
 const lastGmailReconcileAt = new Map<string, number>()
 const lastImapReconcileAt = new Map<string, number>()
 const COMPANION_CAL_SYNC_MS = 2 * 60_000
+let lastRulesSharedAt = 0
+const SHARE_RULES_MS = 5 * 60_000
 const GMAIL_RECONCILE_INTERVAL_MS = 5 * 60_000
 const IMAP_RECONCILE_INTERVAL_MS = 3 * 60_000
 const COMPANION_SYNC_MAX_PAGES = 64
@@ -1163,6 +1222,11 @@ async function syncAccountNow(
     if (drained.flushed > 0 && account.provider === 'companion') {
       clearCompanionMailSyncState(account.id)
     }
+    if (account.provider === 'companion' && (drained.flushed > 0 || Date.now() - lastRulesSharedAt >= SHARE_RULES_MS)) {
+      lastRulesSharedAt = Date.now()
+      // An older desktop has no list to share; the one on this device still applies
+      await shareSenderRules(account).catch(() => undefined)
+    }
 
     if (account.provider === 'gmail') {
       const now = Date.now()
@@ -1214,6 +1278,7 @@ async function syncAccountNow(
         upsertSyncedThreadsAndMessages(threads, messages)
       }
       await judgeStoredSenders(account, GMAIL_AUTH_SERVER, fetchGmailSenderHeaders)
+      await sortNewMail(account, threads)
       // Reconcile local inbox threads that were archived or trashed on another device
       let reconciledCount = 0
       if (res.inboxThreadIds !== null) {
@@ -1274,11 +1339,26 @@ async function syncAccountNow(
       if (res.flagUpdates.length > 0) {
         updateMessagesByRemoteId(account.id, res.flagUpdates)
       }
-      const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
+      const storedJunk = listStoredJunk(account.id)
+      const junk = await fetchMicrosoftJunk(account.id, new Set(storedJunk)).catch((err) => {
+        console.warn('[EveryBox] Junk could not be read:', err instanceof Error ? err.message : String(err))
+        return { messages: [], allIds: null }
+      })
+      if (junk.allIds) {
+        const inJunk = new Set(junk.allIds)
+        const gone = storedJunk.filter((id) => !inJunk.has(id))
+        if (gone.length > 0) removedCount += deleteMessagesByRemoteIds(account.id, gone)
+      }
+      const { threads, messages } = buildRecordsFromNormalized(account, [...res.messages, ...junk.messages])
       if (threads.length > 0 || messages.length > 0) {
         upsertSyncedThreadsAndMessages(threads, messages)
+        forgetMovedCopies(
+          account.id,
+          messages.map((m) => ({ ...m, messageId: m.messageIdHeader, folderRole: m.folderRole ?? '' }))
+        )
       }
       await judgeStoredSenders(account, MICROSOFT_AUTH_SERVER, fetchMicrosoftSenderHeaders)
+      await sortNewMail(account, threads)
       updateAccountSyncMeta(account.id, {
         syncStatus: 'idle',
         lastSyncAt: Date.now(),
@@ -1571,7 +1651,8 @@ async function syncAccountNow(
           subject: m.subject || '',
           from: m.fromEmail,
           fallbackKey: `${account.id}|${m.folderPath}|${uidValidityOf(m.folderPath)}|${m.uid}`,
-          sentAt: m.sentAt
+          sentAt: m.sentAt,
+          fromJunk: m.folderRole === 'junk'
         })
         const list = threadBuckets.get(tid) ?? []
         list.push(m)
@@ -1593,7 +1674,12 @@ async function syncAccountNow(
 
         const guard = getActiveMutationGuard(`thread:${threadId}`)
         if (guard) {
-          if (guard.folderRole === 'inbox' || guard.folderRole === 'archive' || guard.folderRole === 'trash') {
+          if (
+            guard.folderRole === 'inbox' ||
+            guard.folderRole === 'archive' ||
+            guard.folderRole === 'trash' ||
+            guard.folderRole === 'junk'
+          ) {
             folderRole = guard.folderRole
           }
           if (guard.isRead !== null && guard.isRead !== undefined) isRead = Boolean(guard.isRead)
@@ -1676,6 +1762,12 @@ async function syncAccountNow(
       }
 
       upsertSyncedThreadsAndMessages(threadRecords, messageRecords)
+      forgetMovedCopies(
+        account.id,
+        messageRecords.map((m) => ({ ...m, messageId: m.messageIdHeader, folderRole: m.folderRole ?? '' })),
+        (role) => res.specialFolders[role] ?? (role === 'inbox' ? 'INBOX' : undefined)
+      )
+      await sortNewMail({ ...account, specialFoldersJson: JSON.stringify(res.specialFolders) }, threadRecords)
     }
 
     // Reconcile local IMAP Inbox threads that were archived/deleted on another device.

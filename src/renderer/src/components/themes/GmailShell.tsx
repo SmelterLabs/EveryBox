@@ -41,6 +41,7 @@ import {
 import { useAppStore } from '../../store/useAppStore'
 import { dateGroupsKey, groupThreadsByDate } from '../../utils/dateGroups'
 import { deleteActionFor } from '../../utils/gmailDelete'
+import { spamActionFor } from '../../utils/spamAction'
 import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
@@ -392,6 +393,7 @@ export const GmailShell: React.FC<{
     setCommandPaletteOpen,
     archiveThreads,
     trashThreads,
+    markSpam,
     snoozeThreads,
     moveThreadsToFolder,
     moveThreadsToAccount,
@@ -449,6 +451,7 @@ export const GmailShell: React.FC<{
       setCommandPaletteOpen: s.setCommandPaletteOpen,
       archiveThreads: s.archiveThreads,
       trashThreads: s.trashThreads,
+      markSpam: s.markSpam,
       snoozeThreads: s.snoozeThreads,
       moveThreadsToFolder: s.moveThreadsToFolder,
       moveThreadsToAccount: s.moveThreadsToAccount,
@@ -474,6 +477,9 @@ export const GmailShell: React.FC<{
 
   const deleteActionOf = (ids: string[], row?: (typeof threads)[number]) =>
     deleteActionFor(row && ids.length === 1 ? [row] : threads.filter((x) => ids.includes(x.id)), accounts, activeMailbox)
+
+  const openSpamAction = selectedThread ? spamActionFor([selectedThread]) : undefined
+  const checkedSpamAction = spamActionFor(threads.filter((x) => checkedThreadIds.includes(x.id)), activeMailbox)
 
   const { ref: sidebarZoomRef, zoom: sidebarZoom, zoomBadge: sidebarZoomBadge } = usePaneZoom<HTMLElement>('sidebar')
   const { ref: listZoomRef, zoom: listZoom, zoomBadge: listZoomBadge } = usePaneZoom<HTMLElement>('list')
@@ -1023,6 +1029,17 @@ export const GmailShell: React.FC<{
             >
               <Archive size={17} />
             </button>
+            {openSpamAction && (
+              <button
+                onClick={() => void markSpam([selectedThread.id], openSpamAction.spam)}
+                className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
+                style={{ color: g.textSec }}
+                title={openSpamAction.title}
+                aria-label={openSpamAction.label}
+              >
+                <ShieldAlert size={17} />
+              </button>
+            )}
             {deleteActionFor([selectedThread], accounts, activeMailbox) !== 'none' && (
               <button
                 onClick={() => void trashThreads([selectedThread.id])}
@@ -1968,6 +1985,17 @@ export const GmailShell: React.FC<{
                           >
                             <Archive size={17} />
                           </button>
+                          {checkedSpamAction && (
+                            <button
+                              onClick={() => void markSpam(checkedThreadIds, checkedSpamAction.spam)}
+                              className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
+                              style={{ color: g.textSec }}
+                              title={checkedSpamAction.title}
+                              aria-label={checkedSpamAction.label}
+                            >
+                              <ShieldAlert size={17} />
+                            </button>
+                          )}
                           {deleteActionOf(checkedThreadIds) !== 'none' && (
                             <button
                               onClick={() => void trashThreads(checkedThreadIds)}

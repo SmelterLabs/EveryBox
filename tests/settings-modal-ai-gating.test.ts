@@ -115,6 +115,7 @@ describe('SettingsModal lazy AI detection tab-gating', () => {
           pairingExpiresAt: null
         }),
         getContactCount: vi.fn().mockResolvedValue(0),
+        listSenderRules: vi.fn().mockResolvedValue([]),
         copyMcpConfig: vi.fn().mockResolvedValue(undefined)
       }
     })

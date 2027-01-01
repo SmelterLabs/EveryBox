@@ -58,6 +58,8 @@ import {
 import { createGraphClient, microsoftClientId, microsoftSecretKey, runMicrosoftSignIn } from './mail/microsoft-graph'
 import { fetchMicrosoftAttachment, saveMicrosoftDraft } from './mail/microsoft-sync'
 import { isLocalOnlyDraft, isOpenDraft, latestMessageIndex } from '../../packages/shared/src/message-folder'
+import { parseSenderRules, type SenderRuleChange } from '../../packages/shared/src/sender-rules'
+import { getSenderRules, markSpam, saveSenderRules, undoSpam, type MovedMessage } from './mail/spam'
 import { SyncManager, moveSnapshot, type ThreadMutationSnapshot } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager, shouldBroadcastCalendarSync } from './calendar/calendar-manager'
@@ -1433,6 +1435,41 @@ function registerIpc(): void {
     } finally {
       endMoveOp?.()
     }
+  })
+
+  const areIds = (v: unknown): v is string[] => Array.isArray(v) && v.every((id) => typeof id === 'string')
+  ipcMain.handle('mail:mark-spam', (event, threadIds: string[], spam: boolean) => {
+    if (!areIds(threadIds)) return { ok: false, error: 'No conversation was chosen.' }
+    const { threadIds: ids, change, moved, snapshots } = markSpam(db, threadIds, spam === true)
+    broadcastDataUpdated(['threads', 'counts'], getMainWindowMutationExcludeOpts(event.sender))
+    void syncManager.syncThreadMutationToRemote(ids, 'move', spam === true ? 'junk' : 'inbox', snapshots)
+    return { ok: true, change, moved }
+  })
+  ipcMain.handle(
+    'mail:undo-spam',
+    (_, moved: MovedMessage[], change: SenderRuleChange, wasSpam: boolean) => {
+      if (
+        !Array.isArray(moved) ||
+        !moved.every((m) => typeof m?.id === 'string' && typeof m.threadId === 'string' && ALLOWED_FOLDER_ROLES.has(m.folderRole))
+      ) {
+        return { ok: false, error: 'Invalid message.' }
+      }
+      undoSpam(
+        db,
+        syncManager,
+        moved,
+        { added: parseSenderRules(change?.added), removed: parseSenderRules(change?.removed) },
+        wasSpam === true
+      )
+      broadcastDataUpdated(['threads', 'counts'])
+      return { ok: true }
+    }
+  )
+  ipcMain.handle('sender-rules:list', () => getSenderRules(db))
+  ipcMain.handle('sender-rules:remove', (_, sender: string) => {
+    const rules = getSenderRules(db).filter((r) => r.sender !== sender)
+    saveSenderRules(db, rules)
+    return rules
   })
 
   ipcMain.handle(

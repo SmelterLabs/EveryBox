@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { CalendarEvent, Message, VoiceProfile, VoiceProfileKind } from '../../shared/types'
+import { isSharedMailDomain } from '../../../packages/shared/src/domains'
 import { mayActForSender } from '../../../packages/shared/src/sender-verification'
 import { keptMessages } from '../../../packages/shared/src/message-folder'
 import { stripQuotedReply } from '../../../packages/shared/src/quoted-text'
@@ -17,17 +18,6 @@ import {
   type AIPriority,
   type AIStreamCallback
 } from './provider'
-
-const PUBLIC_WEBMAIL_DOMAINS = new Set([
-  'gmail.com',
-  'outlook.com',
-  'hotmail.com',
-  'yahoo.com',
-  'icloud.com',
-  'me.com',
-  'aol.com',
-  'live.com'
-])
 
 function extractEmailDomain(email?: string): string {
   const clean = (email || '').trim().toLowerCase()
@@ -77,7 +67,7 @@ export function selectVoiceProfileForReply(opts: {
   if (coveringVoices.length > 1 && opts.accountEmail && opts.recipientEmail) {
     const accountDomain = extractEmailDomain(opts.accountEmail)
     const recipientDomain = extractEmailDomain(opts.recipientEmail)
-    if (accountDomain && recipientDomain && !PUBLIC_WEBMAIL_DOMAINS.has(accountDomain)) {
+    if (accountDomain && recipientDomain && !isSharedMailDomain(accountDomain)) {
       const isInternal =
         recipientDomain === accountDomain || recipientDomain.endsWith(`.${accountDomain}`)
       const preferredKind: VoiceProfileKind = isInternal ? 'colleague' : 'customer'
@@ -413,7 +403,7 @@ export async function learnVoiceProfile(opts: {
       const senderDomain = extractEmailDomain(s.accountEmail)
       const isInternal =
         Boolean(senderDomain) &&
-        !PUBLIC_WEBMAIL_DOMAINS.has(senderDomain) &&
+        !isSharedMailDomain(senderDomain) &&
         s.toEmails.some((e) => e.endsWith(`@${senderDomain}`))
       const ownBody = sampleBodyWithSignOff(s.body, 500, 120)
       return { ...s, body: ownBody, isInternal }

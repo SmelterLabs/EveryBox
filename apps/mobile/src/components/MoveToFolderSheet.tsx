@@ -33,6 +33,7 @@ import {
   filterFoldersByQuery,
   folderDepth,
   folderLeafName,
+  spamActionFor,
   systemMoveRoles,
   threadIsInFolder,
   type MoveDestination
@@ -65,6 +66,7 @@ export const MoveToFolderSheet: React.FC<{
   const threads = useMobileStore((s) => s.threads)
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const moveThreadsToFolder = useMobileStore((s) => s.moveThreadsToFolder)
+  const markSpam = useMobileStore((s) => s.markSpam)
   const createFolder = useMobileStore((s) => s.createFolder)
 
   const theme = getThemeTokens(themeId)
@@ -100,6 +102,7 @@ export const MoveToFolderSheet: React.FC<{
 
   const single = selected.length === 1 ? selected[0] : null
   const words = query.trim().toLowerCase()
+  const spamAction = spamActionFor(selected)
 
   const choose = (destination: MoveDestination, label: string, isOther: boolean, accountName: string): void => {
     const run = (): void => {
@@ -284,6 +287,25 @@ export const MoveToFolderSheet: React.FC<{
           </View>
 
           <ScrollView keyboardShouldPersistTaps="handled" style={styles.list}>
+            {spamAction && !words && (
+              <Pressable
+                onPress={() => {
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+                  markSpam(threadIds, spamAction.spam)
+                  onClose()
+                  onMoved?.()
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`${spamAction.label}. ${spamAction.detail}`}
+                style={[styles.row, { paddingLeft: 14 }]}
+              >
+                <ShieldAlert size={18} color={theme.textSecondary} strokeWidth={2} />
+                <View style={styles.spamText}>
+                  <Text style={[styles.spamLabel, { color: theme.textPrimary }]}>{spamAction.label}</Text>
+                  <Text style={[styles.accountHdrSub, { color: theme.textMuted }]}>{spamAction.detail}</Text>
+                </View>
+              </Pressable>
+            )}
             {body}
             {!anyMatch && (
               <Text style={[styles.empty, { color: theme.textMuted }]}>
@@ -314,6 +336,8 @@ export const MoveToFolderSheet: React.FC<{
 }
 
 const styles = StyleSheet.create({
+  spamText: { flex: 1, paddingVertical: 6 },
+  spamLabel: { fontSize: 15, fontWeight: '500' },
   backdrop: {
     flex: 1,
     backgroundColor: 'rgba(0, 0, 0, 0.5)',

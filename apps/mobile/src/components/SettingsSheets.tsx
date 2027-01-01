@@ -1,15 +1,16 @@
 // Panels opened from Settings (and, for snippets, from the composer): reusable snippets, messages
-// waiting to be sent later, and senders whose pictures load without asking.
+// waiting to be sent later, senders whose pictures load without asking, and senders marked as spam or not spam.
 import React, { useCallback, useEffect, useState } from 'react'
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { useRouter } from 'expo-router'
 import * as Haptics from 'expo-haptics'
 import { AlertTriangle, ChevronLeft, Clock, FileText, Paperclip, Plus, ShieldCheck, Trash2 } from 'lucide-react-native'
-import type { EveryBoxThemeTokens } from '@everybox/shared'
+import { senderRuleMeaning, type EveryBoxThemeTokens, type SenderRule } from '@everybox/shared'
 import { formatScheduleLabel, normalizeTrustedSender, snippetError, type Snippet } from '../data/composeLogic'
 import { discardPickedFiles } from '../data/attachmentFiles'
 import { cancelLocalScheduledSend, listAccounts, listLocalScheduledSends } from '../db/mobileDatabase'
 import { cancelCompanionScheduled, listCompanionScheduled } from '../sync/companionClient'
+import { getSenderRules, removeSenderRule, shareSenderRules } from '../sync/senderRules'
 import { newSnippetId, useExtrasStore } from '../store/useExtrasStore'
 import { useMobileStore } from '../store/useMobileStore'
 import { SheetModal } from './calendar/SheetModal'
@@ -445,6 +446,72 @@ export const ScheduledMessagesSheet: React.FC<{
         <Text accessibilityRole="alert" style={[styles.error, { color: theme.textSecondary }]}>
           {note}
         </Text>
+      )}
+    </SheetModal>
+  )
+}
+
+export const SpamSendersSheet: React.FC<{
+  visible: boolean
+  theme: EveryBoxThemeTokens
+  onClose: () => void
+}> = ({ visible, theme, onClose }) => {
+  const isDemoMode = useMobileStore((s) => s.isDemoMode)
+  const desktop = useMobileStore((s) => s.accounts.find((a) => a.isEnabled && a.provider === 'companion'))
+  const [rules, setRules] = useState<SenderRule[]>([])
+
+  const share = (): void => {
+    if (!desktop) return
+    // Away or older: the list on this device still applies, and is told at a later sync
+    void shareSenderRules(desktop)
+      .then(() => setRules(getSenderRules()))
+      .catch(() => undefined)
+  }
+  useEffect(() => {
+    if (!visible || isDemoMode) return
+    setRules(getSenderRules())
+    share()
+  }, [visible, isDemoMode])
+
+  return (
+    <SheetModal visible={visible} title="Spam senders" theme={theme} onClose={onClose}>
+      <Text style={[styles.lead, { color: theme.textSecondary }]}>
+        New mail from these senders is sorted in all your accounts. Removing one leaves mail that was already moved where
+        it is.{desktop ? ' This list is shared with EveryBox on your computer.' : ''}
+      </Text>
+      {rules.length === 0 ? (
+        <View style={styles.emptyBox}>
+          <ShieldCheck size={22} color={theme.textMuted} />
+          <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>No senders yet</Text>
+          <Text style={[styles.lead, { color: theme.textSecondary, textAlign: 'center' }]}>
+            Open a message and choose Spam, or Not spam on one in Junk.
+          </Text>
+        </View>
+      ) : (
+        <View style={styles.list}>
+          {[...rules].reverse().map((rule) => (
+            <View key={rule.sender} style={[styles.senderRow, { backgroundColor: theme.bgMain, borderColor: theme.borderSubtle }]}>
+              <View style={{ flex: 1 }}>
+                <Text numberOfLines={1} style={[styles.rowTitle, { color: theme.textPrimary }]}>
+                  {rule.sender}
+                </Text>
+                <Text style={[styles.rowSub, { color: theme.textSecondary }]}>{senderRuleMeaning(rule)}</Text>
+              </View>
+              <Pressable
+                onPress={() => {
+                  setRules(removeSenderRule(rule.sender))
+                  share()
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Remove ${rule.sender} from spam senders`}
+                hitSlop={8}
+                style={styles.senderRemove}
+              >
+                <Trash2 size={16} color={theme.textSecondary} />
+              </Pressable>
+            </View>
+          ))}
+        </View>
       )}
     </SheetModal>
   )

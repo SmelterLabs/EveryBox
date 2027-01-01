@@ -493,7 +493,11 @@ export async function syncGmailAccount(opts: {
     const { data: listRes } = await gmailFetch<{
       messages?: Array<{ id: string }>
     }>(opts.accountId, `/messages?maxResults=${maxMessages}&q=${encodeURIComponent('in:inbox OR in:sent')}`)
-    for (const m of listRes.messages || []) {
+    // Junk is read along, for the Junk folder and for senders the person allowed
+    const { data: junkRes } = await gmailFetch<{
+      messages?: Array<{ id: string }>
+    }>(opts.accountId, '/messages?maxResults=15&labelIds=SPAM&includeSpamTrash=true')
+    for (const m of [...(listRes.messages || []), ...(junkRes.messages || [])]) {
       messageIds.add(m.id)
     }
   }
@@ -686,6 +690,22 @@ export async function applyGmailThreadMutation(
     method: 'POST',
     body: JSON.stringify({ addLabelIds, removeLabelIds })
   })
+}
+
+/**
+ * Files messages as spam, or takes them out of Spam. Not the whole conversation: it can hold the person's own replies,
+ * and mail that is not stored here.
+ */
+export async function moveGmailMessages(accountId: string, remoteIds: string[], to: 'junk' | 'inbox'): Promise<void> {
+  const body = JSON.stringify(
+    to === 'junk' ? { addLabelIds: ['SPAM'], removeLabelIds: ['INBOX'] } : { addLabelIds: ['INBOX'], removeLabelIds: ['SPAM'] }
+  )
+  for (const id of remoteIds) {
+    await gmailFetch(accountId, `/messages/${encodeURIComponent(id)}/modify`, { method: 'POST', body }).catch((err) => {
+      // Gone already
+      if ((err as { status?: number })?.status !== 404) throw err
+    })
+  }
 }
 
 export async function applyGmailMutation(

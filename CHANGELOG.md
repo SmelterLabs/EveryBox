@@ -10,11 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Conversations on Android open with the newest email on top:** The phone and tablet now show a conversation the way the computer does: the newest email in a card with its account's color, the three before it below as short previews with **Show more**, and everything older in an **Older** tile, with deleted email in an **In Trash** tile. Everyone has their own color, quoted text waits behind **Show quoted text**, and the **earlier** button jumps past a long email.
 
 ### Added
+- **Spam and Not spam that remember the sender:** **Spam** moves an email to Junk and sends new mail from that company there too, in all your accounts. **Not spam** brings it back and keeps mail proven to be from that sender out of Junk. A scam your mail provider caught using your bank's name blocks only the fakes, not the bank. Both have **Undo**, work on the computer and on Android, and can be reviewed under **Settings › Privacy › Spam senders**.
+- **Junk on Android for every account:** Microsoft and password accounts added directly on the phone now show the mail in their Junk folder.
 - **Repeating events on Android:** A new event can repeat daily, weekly or monthly in Google, Microsoft and computer-synced calendars.
 - **Fix an account on Android without removing it:** **Settings › Accounts** now has **Change password or servers** for password accounts and **Sign in again** for Google and Microsoft. New details are checked before they replace the old ones. Signing in again used to add a second copy of the account.
 - **Start with your email address on Android:** Type it, and EveryBox opens the right sign-in. The eye button shows the password you typed.
 
 ### Fixed
+- **Archived and deleted mail no longer shows twice on Android:** In password accounts added directly on the phone, a moved email could appear a second time in its conversation after the next sync.
 - **Android no longer answers or forwards a deleted email:** When the newest message of a conversation was in Trash, **Reply All** added its recipients, **Forward** sent that message, and the quick reply box named its sender. All of them, and AI drafts, now use the newest message that was not deleted.
 - **A draft cannot go out twice from Android:** After **Send Draft** on a reply, the draft stayed in the conversation looking unsent, also once it had gone. It now shows **Sending…** with **Undo**, and leaves the conversation when it is out.
 - **Android asks before sending an empty message:** As on the computer, a message with no text and no files is sent only after you confirm.

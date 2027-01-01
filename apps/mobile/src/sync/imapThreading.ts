@@ -20,6 +20,8 @@ export interface StoredImapThreadingRow {
   lastMessageAt: number
   messageIdHeader: string
   fromEmail: string
+  /** 1 when the message itself is in Junk */
+  inJunk?: number
 }
 
 export interface ImapThreadingDb {
@@ -79,7 +81,8 @@ export function loadImapThreadingCandidates(
       const placeholders = chunk.map(() => '?').join(', ')
       const matched = db.getAllSync<StoredImapThreadingRow>(
         `SELECT m.thread_id AS threadId, t.subject AS subject, t.last_message_at AS lastMessageAt,
-                m.message_id_header AS messageIdHeader, m.from_email AS fromEmail
+                m.message_id_header AS messageIdHeader, m.from_email AS fromEmail,
+                m.folder_role = 'junk' AS inJunk
            FROM messages m JOIN threads t ON t.id = m.thread_id
           WHERE m.account_id = ? AND m.message_id_header IN (${placeholders})`,
         [opts.accountId, ...chunk]
@@ -96,7 +99,8 @@ export function loadImapThreadingCandidates(
       const placeholders = chunk.map(() => '?').join(', ')
       const matched = db.getAllSync<StoredImapThreadingRow>(
         `SELECT m.thread_id AS threadId, t.subject AS subject, t.last_message_at AS lastMessageAt,
-                m.message_id_header AS messageIdHeader, m.from_email AS fromEmail
+                m.message_id_header AS messageIdHeader, m.from_email AS fromEmail,
+                m.folder_role = 'junk' AS inJunk
            FROM threads t JOIN messages m ON m.thread_id = t.id
           WHERE t.account_id = ? AND t.last_message_at >= ? AND LOWER(m.from_email) IN (${placeholders})`,
         [opts.accountId, cutoff, ...chunk]
@@ -126,16 +130,18 @@ export function createImapThreader(opts: {
   // Unique local key used when the message has no Message-ID
   fallbackKey: string
   sentAt: number
+  // The server filed the message in Junk
+  fromJunk?: boolean
 }) => string {
   const self = opts.accountEmail.toLowerCase()
   const cutoff = opts.now - SUBJECT_JOIN_WINDOW_MS
-  const byMessageId = new Map<string, { threadId: string; from: string }>()
+  const byMessageId = new Map<string, { threadId: string; from: string; inJunk: boolean }>()
   type ThreadRecord = { threadId: string; subjectKey: string; lastMessageAt: number; participants: Set<string> }
   const threads = new Map<string, ThreadRecord>()
   const threadsBySubject = new Map<string, ThreadRecord[]>()
 
-  const remember = (threadId: string, subject: string, at: number, messageId: string, from: string) => {
-    if (messageId) byMessageId.set(messageId, { threadId, from: from.toLowerCase() })
+  const remember = (threadId: string, subject: string, at: number, messageId: string, from: string, inJunk: boolean) => {
+    if (messageId) byMessageId.set(messageId, { threadId, from: from.toLowerCase(), inJunk })
     let thread = threads.get(threadId)
     if (!thread) {
       const subjectKey = normalizeImapSubject(subject)
@@ -154,7 +160,7 @@ export function createImapThreader(opts: {
     }
     if (from && from.toLowerCase() !== self) thread.participants.add(from.toLowerCase())
   }
-  for (const s of opts.stored) remember(s.threadId, s.subject, s.lastMessageAt, s.messageIdHeader.trim(), s.fromEmail)
+  for (const s of opts.stored) remember(s.threadId, s.subject, s.lastMessageAt, s.messageIdHeader.trim(), s.fromEmail, Boolean(s.inJunk))
 
   return (msg) => {
     // Only a well-formed <...> id can name the message itself; anything else (such as a local key standing in for
@@ -165,6 +171,15 @@ export function createImapThreader(opts: {
     // Own copy first, then the direct parent, then the nearest ancestors (References lists the oldest first)
     const messageIds = [ownId, ...replyTo, ...references.slice(-50).reverse()].filter(Boolean)
     const sender = msg.from.toLowerCase()
+
+    // Mail the server filed as junk joins no conversation: its headers are the sender's word, and it would carry the
+    // person's own filed mail into Junk with it. The exception is the copy of a stored message that is in Junk.
+    if (msg.fromJunk) {
+      const copy = byMessageId.get(ownId)
+      const own = copy?.inJunk && copy.from === sender ? copy.threadId : `${opts.accountId}::junk|${msg.fallbackKey}`
+      if (!copy) remember(own, msg.subject, msg.sentAt, ownId, msg.from, true)
+      return own
+    }
 
     // Anyone can reuse a stored Message-ID, so a copy must also come from the same address
     let linked: string | undefined
@@ -193,7 +208,7 @@ export function createImapThreader(opts: {
     }
 
     const threadId = linked ?? bySubject ?? `${opts.accountId}::${ownId || msg.fallbackKey}`
-    remember(threadId, msg.subject, msg.sentAt, ownId, msg.from)
+    remember(threadId, msg.subject, msg.sentAt, ownId, msg.from, false)
     return threadId
   }
 }

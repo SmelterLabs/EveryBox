@@ -1,3 +1,4 @@
+import { isSharedMailDomain } from './domains'
 import type { AutopilotAction, AutopilotCondition, AutopilotRule, Folder } from './types'
 
 export type IntentSlotKind = 'target' | 'filter' | 'action' | 'folder'
@@ -138,21 +139,6 @@ export interface IntentSlotCatalog {
   folders: IntentFolderOption[]
 }
 
-const GENERIC_MAIL_DOMAINS = new Set([
-  'gmail.com',
-  'googlemail.com',
-  'yahoo.com',
-  'outlook.com',
-  'hotmail.com',
-  'live.com',
-  'icloud.com',
-  'me.com',
-  'aol.com',
-  'proton.me',
-  'protonmail.com',
-  'fastmail.com'
-])
-
 function normalizeEmail(raw: string): string {
   return (raw || '').trim().toLowerCase()
 }
@@ -249,7 +235,7 @@ export function buildIntentSlotCatalog(opts: {
       emailMap.set(email, { count: 1, name })
     }
 
-    if (domain && !GENERIC_MAIL_DOMAINS.has(domain)) {
+    if (domain && !isSharedMailDomain(domain)) {
       const key = `@${domain}`
       const existingDom = domainMap.get(key)
       if (existingDom) {
@@ -284,7 +270,7 @@ export function buildIntentSlotCatalog(opts: {
     .filter(([email]) => {
       const dom = extractDomain(email)
       if (!dom) return false
-      if (GENERIC_MAIL_DOMAINS.has(dom)) return true
+      if (isSharedMailDomain(dom)) return true
       // Keep exact person option if there are multiple senders or if not in topDomains
       return !domainMap.has(`@${dom}`) || (domainMap.get(`@${dom}`)?.count ?? 0) > (emailMap.get(email)?.count ?? 0)
     })

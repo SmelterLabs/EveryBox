@@ -632,7 +632,8 @@ describe('UI: Edit button, Save anyway, duplicate address jump, and Sidebar entr
     ;(window as unknown as { glassmail: unknown }).glassmail = {
       editAccount,
       connectGmail: vi.fn().mockResolvedValue({ ok: true, email: 'alex@gmail.com' }),
-      getContactCount: vi.fn().mockResolvedValue(0)
+      getContactCount: vi.fn().mockResolvedValue(0),
+      listSenderRules: vi.fn().mockResolvedValue([])
     }
 
     const refreshAll = vi.fn().mockResolvedValue(undefined)
@@ -697,7 +698,8 @@ describe('UI: Edit button, Save anyway, duplicate address jump, and Sidebar entr
   it('offers to open account settings when an already-connected address is added again', async () => {
     const imapAcc = makeImapAccount()
     ;(window as unknown as { glassmail: unknown }).glassmail = {
-      getContactCount: vi.fn().mockResolvedValue(0)
+      getContactCount: vi.fn().mockResolvedValue(0),
+      listSenderRules: vi.fn().mockResolvedValue([])
     }
 
     await act(async () =>
@@ -885,7 +887,8 @@ describe('Never lose an account edit: dirty detection, sticky footer, unsaved pr
         pairingLink: null,
         pairingExpiresAt: null
       }),
-      getContactCount: vi.fn().mockResolvedValue(0)
+      getContactCount: vi.fn().mockResolvedValue(0),
+      listSenderRules: vi.fn().mockResolvedValue([])
     }
   }
 

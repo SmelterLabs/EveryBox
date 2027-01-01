@@ -100,6 +100,110 @@ async function graphFetch<T>(
   return (await resp.json()) as T
 }
 
+const MESSAGE_FIELDS =
+  'id,conversationId,internetMessageId,internetMessageHeaders,subject,bodyPreview,body,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,isRead,flag,hasAttachments,inferenceClassification'
+
+function toStoredMessage(
+  m: GraphMessage & { id: string },
+  from: { address: string; name?: string },
+  folderRole: 'inbox' | 'junk'
+): GmailNormalizedMessage {
+  const fromEmail = from.address.toLowerCase()
+  const fromName = from.name || fromEmail.split('@')[0]
+  const toAddresses = mapGraphRecipients(m.toRecipients)
+  const ccAddresses = mapGraphRecipients(m.ccRecipients)
+  const bccAddresses = mapGraphRecipients(m.bccRecipients)
+  const toList = toAddresses.map((r) => r.name || r.email)
+  const isHtml = (m.body?.contentType || '').toLowerCase() === 'html'
+  const bodyHtml = cutHtmlBody(isHtml ? m.body?.content || '' : '')
+  const bodyText = isHtml ? m.bodyPreview || '' : cutTextBody(m.body?.content || '') || m.bodyPreview || ''
+
+  return {
+    remoteId: m.id,
+    // Mail filed as junk joins no conversation, or it would carry filed mail into Junk with it
+    threadId: folderRole === 'junk' ? `junk-${m.id}` : m.conversationId || m.id,
+    folderRole,
+    messageIdHeader: m.internetMessageId || '',
+    fromName,
+    fromEmail,
+    toLabel: toList.length > 0 ? `to ${toList.join(', ')}` : 'to you',
+    toAddresses,
+    ccAddresses,
+    bccAddresses,
+    subject: m.subject || '(No subject)',
+    snippet: m.bodyPreview || bodyText.slice(0, 160),
+    bodyText,
+    bodyHtml,
+    inferenceClassification: m.inferenceClassification,
+    sentAt: m.receivedDateTime ? Date.parse(m.receivedDateTime) : Date.now(),
+    isRead: Boolean(m.isRead),
+    isStarred: m.flag?.flagStatus === 'flagged',
+    isReplied: false,
+    // Only the Inbox and Junk are read here, and anyone can write the account's address into From
+    isSelf: false,
+    // Compute sender verification inline when internetMessageHeaders arrived in the delta page
+    senderVerified: Array.isArray(m.internetMessageHeaders)
+      ? judgeSender(headerLines(m.internetMessageHeaders), fromEmail, MICROSOFT_AUTH_SERVER).verified === true
+      : undefined,
+    attachments: m.hasAttachments
+      ? [{ filename: 'Attachment', contentType: 'application/octet-stream', size: 0 }]
+      : []
+  }
+}
+
+// Microsoft's most for one answer is 1,000, and it empties Junk by itself
+const JUNK_LISTED = 500
+const JUNK_DOWNLOADED = 25
+
+/**
+ * Mail in Junk that is not stored yet, newest first and a part at a time, and the ids of all of it when that is no more
+ * than is listed here.
+ */
+export async function fetchMicrosoftJunk(
+  accountId: string,
+  stored: ReadonlySet<string>
+): Promise<{ messages: GmailNormalizedMessage[]; allIds: string[] | null }> {
+  const list = await graphFetch<{ value?: Array<{ id?: string }> }>(
+    accountId,
+    `/mailFolders/junkemail/messages?$top=${JUNK_LISTED}&$orderby=receivedDateTime%20desc&$select=id`
+  )
+  const ids = (list.value || []).flatMap((m) => (m.id ? [m.id] : []))
+  const messages: GmailNormalizedMessage[] = []
+  for (const id of ids.filter((i) => !stored.has(i)).slice(0, JUNK_DOWNLOADED)) {
+    const m = await graphFetch<GraphMessage>(accountId, `/messages/${encodeURIComponent(id)}?$select=${MESSAGE_FIELDS}`)
+    if (m.id && m.from?.emailAddress?.address) {
+      messages.push(toStoredMessage({ ...m, id: m.id }, { ...m.from.emailAddress, address: m.from.emailAddress.address }, 'junk'))
+    }
+  }
+  return { messages, allIds: ids.length < JUNK_LISTED ? ids : null }
+}
+
+/** Files messages in Junk or the Inbox. With `report`, Microsoft's filter is told that the person said so. */
+export async function moveMicrosoftMessages(
+  accountId: string,
+  remoteIds: string[],
+  to: 'junk' | 'inbox',
+  report: boolean
+): Promise<void> {
+  for (const id of remoteIds) {
+    const path = `/messages/${encodeURIComponent(id)}`
+    if (report) {
+      // The move below is what the person asked for; a service that takes no report does not hold it up
+      await graphFetch(accountId, `${path}/reportMessage`, {
+        method: 'POST',
+        body: JSON.stringify({ IsMessageMoveRequested: false, ReportAction: to === 'junk' ? 'junk' : 'notJunk' })
+      }).catch((err) => console.warn('[EveryBox] Microsoft did not take the junk report:', err instanceof Error ? err.message : String(err)))
+    }
+    await graphFetch(accountId, `${path}/move`, {
+      method: 'POST',
+      body: JSON.stringify({ destinationId: to === 'junk' ? 'junkemail' : 'inbox' })
+    }).catch((err) => {
+      // A moved message has a new id, so after a try that stopped halfway this one is where it should be
+      if ((err as { status?: number })?.status !== 404) throw err
+    })
+  }
+}
+
 export async function syncMicrosoftAccount(opts: {
   accountId: string
   accountEmail: string
@@ -109,7 +213,7 @@ export async function syncMicrosoftAccount(opts: {
   const maxMessages = opts.maxMessages ?? 200
   let nextUrl: string | undefined =
     opts.deltaLink ||
-    `/mailFolders/inbox/messages/delta?$top=${maxMessages}&$select=id,conversationId,internetMessageId,internetMessageHeaders,subject,bodyPreview,body,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,isRead,flag,hasAttachments,inferenceClassification`
+    `/mailFolders/inbox/messages/delta?$top=${maxMessages}&$select=${MESSAGE_FIELDS}`
 
   const messages: GmailNormalizedMessage[] = []
   const removedRemoteIds: string[] = []
@@ -166,46 +270,7 @@ export async function syncMicrosoftAccount(opts: {
         continue
       }
 
-      const fromEmail = m.from.emailAddress.address.toLowerCase()
-      const fromName = m.from.emailAddress.name || fromEmail.split('@')[0]
-      const toAddresses = mapGraphRecipients(m.toRecipients)
-      const ccAddresses = mapGraphRecipients(m.ccRecipients)
-      const bccAddresses = mapGraphRecipients(m.bccRecipients)
-      const toList = toAddresses.map((r) => r.name || r.email)
-      const isHtml = (m.body?.contentType || '').toLowerCase() === 'html'
-      const bodyHtml = cutHtmlBody(isHtml ? m.body?.content || '' : '')
-      const bodyText = isHtml ? m.bodyPreview || '' : cutTextBody(m.body?.content || '') || m.bodyPreview || ''
-
-      messages.push({
-        remoteId: m.id,
-        threadId: m.conversationId || m.id,
-        folderRole: 'inbox',
-        messageIdHeader: m.internetMessageId || '',
-        fromName,
-        fromEmail,
-        toLabel: toList.length > 0 ? `to ${toList.join(', ')}` : 'to you',
-        toAddresses,
-        ccAddresses,
-        bccAddresses,
-        subject: m.subject || '(No subject)',
-        snippet: m.bodyPreview || bodyText.slice(0, 160),
-        bodyText,
-        bodyHtml,
-        inferenceClassification: m.inferenceClassification,
-        sentAt: m.receivedDateTime ? Date.parse(m.receivedDateTime) : Date.now(),
-        isRead: Boolean(m.isRead),
-        isStarred: m.flag?.flagStatus === 'flagged',
-        isReplied: false,
-        // Only the Inbox is read here, and anyone can write the account's address into From
-        isSelf: false,
-        // Compute sender verification inline when internetMessageHeaders arrived in the delta page
-        senderVerified: Array.isArray(m.internetMessageHeaders)
-          ? judgeSender(headerLines(m.internetMessageHeaders), fromEmail, MICROSOFT_AUTH_SERVER).verified === true
-          : undefined,
-        attachments: m.hasAttachments
-          ? [{ filename: 'Attachment', contentType: 'application/octet-stream', size: 0 }]
-          : []
-      })
+      messages.push(toStoredMessage({ ...m, id: m.id }, { ...m.from.emailAddress, address: m.from.emailAddress.address }, 'inbox'))
     }
 
     if (res['@odata.deltaLink']) {

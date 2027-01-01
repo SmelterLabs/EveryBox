@@ -138,6 +138,7 @@ describe('SettingsModal modular tabs, palette swatches, switches, and semantic t
           pairingExpiresAt: null
         }),
         getContactCount: vi.fn().mockResolvedValue(12),
+        listSenderRules: vi.fn().mockResolvedValue([]),
         copyMcpConfig: vi.fn().mockResolvedValue(undefined),
         testDecisionProvider: vi.fn().mockResolvedValue({ ok: true, latencyMs: 42, detail: 'OK', modelLabel: 'test' })
       }

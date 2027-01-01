@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import { deleteActionFor } from '../utils/gmailDelete'
+import { spamActionFor } from '../utils/spamAction'
 import {
   formatLinkPreviewTitle,
   hasUrlUserInfo,
@@ -33,6 +34,7 @@ import {
   ReplyAll,
   Search,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Star,
@@ -144,6 +146,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     runSearch,
     archiveThreads,
     trashThreads,
+    markSpam,
     deletePopoutThread,
     openMoveToPopover,
     moveToPopoverAnchorOpen,
@@ -185,6 +188,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
       runSearch: s.runSearch,
       archiveThreads: s.archiveThreads,
       trashThreads: s.trashThreads,
+      markSpam: s.markSpam,
       deletePopoutThread: s.deletePopoutThread,
       openMoveToPopover: s.openMoveToPopover,
       moveToPopoverAnchorOpen: Boolean(s.moveToPopover?.anchor),
@@ -546,6 +550,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
 
   const deleteAction = deleteActionFor([selectedThread], accounts)
   const deleteLabel = deleteAction === 'trash' ? 'Move to Trash' : 'Delete'
+  const spamAction = spamActionFor([selectedThread])
   const deleteOpenThread = () => (isPopout ? deletePopoutThread() : trashThreads([selectedThread.id]))
 
   const { drafts, lead, earlier, trashed } = arrangeConversation(selectedThread.messages, viewingTrash)
@@ -1663,7 +1668,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
   const pileMessages = openPile === 'trash' ? trashed : older
 
   const actionPill =
-    'group inline-flex h-8 items-center gap-2 rounded-full px-2.5 @[680px]:px-3.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] data-[open]:bg-[var(--accent-soft)] data-[open]:text-[var(--accent-text)]'
+    'group inline-flex h-8 items-center gap-2 rounded-full px-2.5 @[720px]:px-3.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] data-[open]:bg-[var(--accent-soft)] data-[open]:text-[var(--accent-text)]'
   const actionIcon =
     'shrink-0 text-[var(--text-secondary)] transition-colors duration-150 group-hover:text-current group-data-[open]:text-current'
   const roundAction =
@@ -1714,7 +1719,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
               aria-label="Archive"
             >
               <Archive size={16} className={actionIcon} />
-              <span className="hidden @[680px]:inline">Archive</span>
+              <span className="hidden @[720px]:inline">Archive</span>
             </button>
 
             <button
@@ -1736,7 +1741,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
               aria-expanded={moveToPopoverAnchorOpen}
             >
               <FolderInput size={16} className={actionIcon} />
-              <span className="hidden @[680px]:inline">Move</span>
+              <span className="hidden @[720px]:inline">Move</span>
             </button>
 
             {deleteAction !== 'none' && (
@@ -1748,7 +1753,20 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                 aria-label={deleteLabel}
               >
                 <Trash2 size={16} className={actionIcon} />
-                <span className="hidden @[680px]:inline">{deleteLabel}</span>
+                <span className="hidden @[720px]:inline">{deleteLabel}</span>
+              </button>
+            )}
+
+            {spamAction && (
+              <button
+                type="button"
+                onClick={() => void markSpam([selectedThread.id], spamAction.spam, { isPopout })}
+                className={`${actionPill} @max-[380px]:hidden`}
+                title={spamAction.title}
+                aria-label={spamAction.label}
+              >
+                <ShieldAlert size={16} className={actionIcon} />
+                <span className="hidden whitespace-nowrap @[720px]:inline">{spamAction.label}</span>
               </button>
             )}
 
@@ -1766,7 +1784,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                 aria-expanded={showRemindMenu}
               >
                 <Bell size={16} className={actionIcon} />
-                <span className="hidden @[680px]:inline">Remind</span>
+                <span className="hidden @[720px]:inline">Remind</span>
               </button>
               {showRemindMenu && (
                 <div
@@ -1834,7 +1852,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                 aria-expanded={showSnoozeMenu}
               >
                 <Clock size={16} className={actionIcon} />
-                <span className="hidden @[680px]:inline">Snooze</span>
+                <span className="hidden @[720px]:inline">Snooze</span>
               </button>
               {showSnoozeMenu && (
                 <div
@@ -1917,7 +1935,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
 
         <div className="flex min-w-0 items-center gap-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
           {selectedThread.trackersBlocked > 0 && (
-            <span className="hidden @[800px]:inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5" style={{ background: 'var(--bg-elevated)' }}>
+            <span className="hidden @[900px]:inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5" style={{ background: 'var(--bg-elevated)' }}>
               <ShieldCheck size={13} style={{ color: 'var(--success)' }} />
               {selectedThread.trackersBlocked} tracker{selectedThread.trackersBlocked === 1 ? '' : 's'} blocked
             </span>
