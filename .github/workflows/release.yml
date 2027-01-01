@@ -74,6 +74,14 @@ jobs:
         env:
           EVERYBOX_GOOGLE_CLIENT_ID: ${{ secrets.EVERYBOX_GOOGLE_CLIENT_ID }}
           EVERYBOX_GOOGLE_CLIENT_SECRET: ${{ secrets.EVERYBOX_GOOGLE_CLIENT_SECRET }}
+      - name: Install the package on a bare Ubuntu and check that nothing is missing
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:24.04 bash -euc '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /dist/*.deb >/dev/null
+            libraries=$(ldd /opt/EveryBox/everybox)
+            if grep "not found" <<< "$libraries"; then exit 1; fi
+          '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-package

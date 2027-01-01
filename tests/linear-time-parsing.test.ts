@@ -190,6 +190,9 @@ describe('truncated inline image detection', () => {
 describe('repeat rules', () => {
   it('a repeat rule that can never match is skipped and the rest of the feed is stored', () => {
     const start = Date.now() + DAY
+    // The first date of an event always counts, so a weekday rule is only testable from a weekday
+    let weekday = start
+    while (new Date(weekday).getUTCDay() % 6 === 0) weekday += DAY
     const impossible = [
       'RRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30',
       'RRULE:FREQ=HOURLY;BYMONTH=4;BYMONTHDAY=31',
@@ -201,7 +204,7 @@ describe('repeat rules', () => {
     const { rows, db } = recordingDb()
     const ics = calendarText([
       ...impossible.flatMap((rule, i) => [vevent(`never-${i}@example.com`, start, [rule])]),
-      vevent('weekday@example.com', start, ['RRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR;COUNT=10']),
+      vevent('weekday@example.com', weekday, ['RRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR;COUNT=10']),
       vevent('single@example.com', start + DAY)
     ])
     finishesWithin(3000, () => ingest(ics, db))
