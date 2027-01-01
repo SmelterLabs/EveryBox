@@ -95,6 +95,10 @@
         {
           "from": "build/linux/install-update.sh",
           "to": "install-update.sh"
+        },
+        {
+          "from": "build/linux/update-signing-pub.pem",
+          "to": "update-signing-pub.pem"
         }
       ],
       "target": [
@@ -113,7 +117,8 @@
         "libuuid1",
         "libsecret-1-0",
         "libasound2t64 | libasound2",
-        "libgbm1"
+        "libgbm1",
+        "openssl"
       ],
       "fpm": [
         "build/linux/app.everybox.desktop.policy=/usr/share/polkit-1/actions/app.everybox.desktop.policy"
