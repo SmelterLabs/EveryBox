@@ -26,6 +26,10 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+        env:
+          # Importing electron outside the app only gives a path. Without this, the first test files to do it all
+          # download the program into the same folder at once, and fail
+          ELECTRON_OVERRIDE_DIST_PATH: unused
       - run: npm run package -- --publish never
         env:
           EVERYBOX_GOOGLE_CLIENT_ID: ${{ secrets.EVERYBOX_GOOGLE_CLIENT_ID }}
@@ -70,6 +74,10 @@ jobs:
           node-version: 22
       - run: npm ci
       - run: npm test
+        env:
+          # Importing electron outside the app only gives a path. Without this, the first test files to do it all
+          # download the program into the same folder at once, and fail
+          ELECTRON_OVERRIDE_DIST_PATH: unused
       - run: npm run package:linux -- --publish never
         env:
           EVERYBOX_GOOGLE_CLIENT_ID: ${{ secrets.EVERYBOX_GOOGLE_CLIENT_ID }}
