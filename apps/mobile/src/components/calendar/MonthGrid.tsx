@@ -95,8 +95,8 @@ export function MonthGrid<T extends GridEvent>({
                 {wide ? (
                   <View style={styles.bars}>
                     {list.slice(0, barsShown).map((ev) => (
-                      <View key={ev.id} style={[styles.bar, { backgroundColor: hexToRgba(ev.color, 0.24), borderLeftColor: ev.color }]}>
-                        <Text numberOfLines={1} style={[styles.barText, { color: theme.textPrimary }]}>
+                      <View key={ev.id} style={[styles.bar, { backgroundColor: hexToRgba(ev.color, 0.24), borderLeftColor: ev.color, opacity: ev.off ? 0.55 : 1 }]}>
+                        <Text numberOfLines={1} style={[styles.barText, { color: theme.textPrimary }, ev.off && styles.off]}>
                           {ev.allDay ? ev.title : `${ev.startLabel.replace(':00', '').replace(' ', '').toLowerCase()} ${ev.title}`}
                         </Text>
                       </View>
@@ -123,6 +123,7 @@ export function MonthGrid<T extends GridEvent>({
 
 const styles = StyleSheet.create({
   wrap: { alignSelf: 'stretch' },
+  off: { textDecorationLine: 'line-through' },
   dowRow: { flexDirection: 'row', borderBottomWidth: 1, paddingVertical: 6 },
   dow: { flex: 1, textAlign: 'center', fontSize: 11.5, fontWeight: '600' },
   weekRow: { flexDirection: 'row', borderBottomWidth: StyleSheet.hairlineWidth },

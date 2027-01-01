@@ -260,21 +260,17 @@ export default function AssistantScreen(): React.JSX.Element {
         if (action.type !== 'create_calendar_event') return
         const ev = action.event
         const phoneAccountId = ev.accountId && !isDemoMode ? desktopLink()?.phoneIdByDesktopId.get(ev.accountId) : undefined
-        try {
-          await createCalendarEvent({
-            accountId: phoneAccountId,
-            title: ev.title,
-            startAt: ev.startAt,
-            endAt: ev.endAt,
-            allDay: ev.allDay,
-            location: ev.location,
-            description: ev.description
-          })
-          markDone(key)
-        } catch (err) {
-          // Left undone so it can be tried again
-          showToast(`Could not add "${ev.title}": ${err instanceof Error ? err.message : String(err)}`, undefined, 3800)
-        }
+        // Left undone when it was not saved, so it can be tried again
+        const saved = await createCalendarEvent({
+          accountId: phoneAccountId,
+          title: ev.title,
+          startAt: ev.startAt,
+          endAt: ev.endAt,
+          allDay: ev.allDay,
+          location: ev.location,
+          description: ev.description
+        })
+        if (saved) markDone(key)
         return
       }
       case 'reply': {
@@ -326,10 +322,8 @@ export default function AssistantScreen(): React.JSX.Element {
       {
         text: 'Add to calendar',
         onPress: () => {
-          createCalendarEvent({ title: 'Hold', startAt: slot.startAt, endAt: slot.endAt, allDay: false }).then(
-            () => markDone(`${turnId}:${actionId}:${slot.startAt}`),
-            (err: unknown) =>
-              showToast(`Could not hold that time: ${err instanceof Error ? err.message : String(err)}`, undefined, 3800)
+          void createCalendarEvent({ title: 'Hold', startAt: slot.startAt, endAt: slot.endAt, allDay: false }).then(
+            (saved) => saved && markDone(`${turnId}:${actionId}:${slot.startAt}`)
           )
         }
       }

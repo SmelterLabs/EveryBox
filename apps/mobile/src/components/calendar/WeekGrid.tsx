@@ -7,6 +7,8 @@ import { firstBusyHour, isOnDay, layoutDayBlocks, startOfDay, type TimedItem } f
 export interface GridEvent extends TimedItem {
   color: string
   startLabel: string
+  /** Cancelled or declined: shown dimmed and crossed out */
+  off?: boolean
 }
 
 const HOURS = Array.from({ length: 24 }, (_, h) => h)
@@ -110,9 +112,9 @@ export function WeekGrid<T extends GridEvent>({
                   onPress={() => onOpenEvent(ev)}
                   accessibilityRole="button"
                   accessibilityLabel={`${ev.title}, all day`}
-                  style={[styles.allDayChip, { backgroundColor: hexToRgba(ev.color, 0.22) }]}
+                  style={[styles.allDayChip, { backgroundColor: hexToRgba(ev.color, 0.22), opacity: ev.off ? 0.55 : 1 }]}
                 >
-                  <Text numberOfLines={1} style={[styles.allDayText, { color: theme.textPrimary }]}>
+                  <Text numberOfLines={1} style={[styles.allDayText, { color: theme.textPrimary }, ev.off && styles.off]}>
                     {ev.title}
                   </Text>
                 </Pressable>
@@ -159,11 +161,12 @@ export function WeekGrid<T extends GridEvent>({
                         left: `${b.column * widthPct}%`,
                         width: `${widthPct}%`,
                         backgroundColor: hexToRgba(b.item.color, 0.24),
-                        borderLeftColor: b.item.color
+                        borderLeftColor: b.item.color,
+                        opacity: b.item.off ? 0.55 : 1
                       }
                     ]}
                   >
-                    <Text numberOfLines={tall ? 2 : 1} style={[wide ? styles.blockTitleWide : styles.blockTitle, { color: theme.textPrimary }]}>
+                    <Text numberOfLines={tall ? 2 : 1} style={[wide ? styles.blockTitleWide : styles.blockTitle, { color: theme.textPrimary }, b.item.off && styles.off]}>
                       {b.item.title}
                     </Text>
                     {wide && tall && (
@@ -189,6 +192,7 @@ const GUTTER = 44
 
 const styles = StyleSheet.create({
   wrap: { flex: 1 },
+  off: { textDecorationLine: 'line-through' },
   headRow: { flexDirection: 'row', borderBottomWidth: 1, paddingVertical: 4 },
   gutter: { width: GUTTER, alignItems: 'flex-end', paddingRight: 5 },
   gutterText: { fontSize: 10.5, fontVariant: ['tabular-nums'] },

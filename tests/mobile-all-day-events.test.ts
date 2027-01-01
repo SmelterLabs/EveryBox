@@ -14,6 +14,9 @@ vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({}))
 
 const { createRemoteOrLocalEvent, syncAllCalendars, updateRemoteOrLocalEvent } = await import('../apps/mobile/src/sync/calendarSync')
 
+const { meetingState } = await import('../apps/mobile/src/data/calendarLogic')
+const { findTimeConflicts } = await import('../packages/shared/src/calendar-conflicts')
+
 const systemZone = process.env.TZ
 afterEach(() => {
   if (systemZone === undefined) delete process.env.TZ
@@ -65,5 +68,61 @@ describe.each([
     db.accounts = [account('microsoft')]
     expect((await syncAllCalendars()).errors).toEqual([])
     expect(stored).toMatchObject([{ title: 'Holiday', startAt: midnight(day), endAt: midnight(next) }])
+  })
+})
+
+describe('a new event from the phone', () => {
+  const lunch = { title: 'Lunch', startAt: Date.UTC(2030, 2, 6, 18), endAt: Date.UTC(2030, 2, 6, 19), allDay: false }
+
+  it('repeats on the clock of the phone, and is left to the next sync to store', async () => {
+    process.env.TZ = 'America/Chicago'
+    const sent = capture() as unknown as Array<Record<string, unknown>>
+    const weekly = { ...lunch, recurrence: 'FREQ=WEEKLY' }
+    expect(await createRemoteOrLocalEvent({ ...weekly, account: account('gmail') })).toBeNull()
+    expect(await createRemoteOrLocalEvent({ ...weekly, account: account('microsoft') })).toBeNull()
+    expect(sent[0]).toMatchObject({ recurrence: ['RRULE:FREQ=WEEKLY'], start: { timeZone: 'America/Chicago' } })
+    expect(sent[1]).toMatchObject({
+      start: { dateTime: '2030-03-06T12:00:00', timeZone: 'America/Chicago' },
+      recurrence: { pattern: { type: 'weekly', daysOfWeek: ['wednesday'], interval: 1 }, range: { type: 'noEnd', startDate: '2030-03-06' } }
+    })
+    expect(stored).toEqual([])
+  })
+
+  it.each(['gmail', 'microsoft'])('is not kept on the phone alone when %s refuses it', async (provider) => {
+    vi.stubGlobal('fetch', async () => new Response('no', { status: 403 }))
+    await expect(createRemoteOrLocalEvent({ ...lunch, account: account(provider) })).rejects.toThrow('did not save the event (error 403)')
+    expect(stored).toEqual([])
+  })
+})
+
+describe('what the person answered', () => {
+  const event = (status: string, more: object = {}) =>
+    ({ status: 'confirmed', accountEmail: 'Me@example.com', attendees: [{ email: 'me@example.com', status }], ...more }) as never
+
+  it('is shown beside the meeting', () => {
+    expect(meetingState(event('declined'))).toEqual({ label: 'Declined', off: true })
+    expect(meetingState(event('tentative'))).toEqual({ label: 'Maybe', off: false })
+    expect(meetingState(event('accepted'))).toBeNull()
+    expect(meetingState(event('accepted', { status: 'cancelled' }))).toEqual({ label: 'Cancelled', off: true })
+  })
+
+  it('takes a declined meeting out of the clashes', () => {
+    const at = { id: 'e', title: 'Review', startAt: 0, endAt: 10 }
+    const of = (status: string) => ({ ...at, accountEmail: 'me@example.com', attendees: [{ email: 'me@example.com', status }] })
+    expect(findTimeConflicts({ startAt: 5, endAt: 8 }, [of('declined')])).toEqual([])
+    expect(findTimeConflicts({ startAt: 5, endAt: 8 }, [of('accepted')])).toHaveLength(1)
+  })
+
+  it('is read from Outlook, which keeps it beside the guest list', async () => {
+    capture({
+      value: [{
+        id: 'e', subject: 'Review', responseStatus: { response: 'declined' },
+        start: { dateTime: '2030-05-14T10:00:00' }, end: { dateTime: '2030-05-14T11:00:00' },
+        attendees: [{ emailAddress: { address: 'me@example.com' }, status: { response: 'none' } }]
+      }]
+    })
+    db.accounts = [account('microsoft')]
+    await syncAllCalendars()
+    expect(stored).toMatchObject([{ attendees: [{ email: 'me@example.com', status: 'declined' }], status: 'confirmed' }])
   })
 })

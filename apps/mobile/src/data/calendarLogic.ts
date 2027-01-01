@@ -1,4 +1,4 @@
-import { daysIntoWeek, findTimeConflicts } from '@everybox/shared'
+import { daysIntoWeek, eventAnswer, findTimeConflicts, type CalendarEvent } from '@everybox/shared'
 import { recipientParts } from './composeLogic'
 import type { MobileInvite } from './demoData'
 
@@ -145,6 +145,20 @@ export function inviteWindow(invite: Pick<MobileInvite, 'startIso' | 'endIso'>):
 
 export function isInviteCancelled(invite: Pick<MobileInvite, 'status' | 'method'>): boolean {
   return invite.status === 'CANCELLED' || (invite.method || '').toUpperCase() === 'CANCEL'
+}
+
+/**
+ * What the calendar says beside a meeting: that it is off (cancelled, or declined by this account), or
+ * only a maybe. Null for one that simply takes place.
+ */
+export function meetingState(
+  event: Pick<CalendarEvent, 'status' | 'attendees' | 'accountEmail'>
+): { label: 'Cancelled' | 'Declined' | 'Maybe' | 'Tentative'; off: boolean } | null {
+  const answer = eventAnswer(event.attendees, event.accountEmail)
+  if (event.status === 'cancelled') return { label: 'Cancelled', off: true }
+  if (answer === 'declined') return { label: 'Declined', off: true }
+  if (answer === 'tentative') return { label: 'Maybe', off: false }
+  return event.status === 'tentative' ? { label: 'Tentative', off: false } : null
 }
 
 export type InviteResponse = 'accepted' | 'tentative' | 'declined'

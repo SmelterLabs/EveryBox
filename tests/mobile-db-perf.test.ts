@@ -393,7 +393,7 @@ describe('mobile SQLite v14 optimization: PRAGMAs, migration, indexes, and EXPLA
     )
 
     const { mod, db } = await loadFreshMobileDb(v13)
-    expect(db.getFirstSync<{ user_version: number }>('PRAGMA user_version;')?.user_version).toBe(14)
+    expect(db.getFirstSync<{ user_version: number }>('PRAGMA user_version;')?.user_version).toBe(15)
 
     const indexes = new Set(
       db

@@ -22,6 +22,7 @@ import {
   type NativeImapMessage
 } from '../../modules/everybox-mail-native/src'
 import {
+  recomputeThreadsFromMessages,
   deleteMessagesByRemoteIds,
   deleteThreadsLocally,
   getKvSetting,
@@ -514,6 +515,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             deleteThreadsLocally([sourceDraft.threadId])
           } else {
             getMobileDb().runSync('DELETE FROM messages WHERE id = ?;', [sourceDraft.messageId])
+            recomputeThreadsFromMessages(getMobileDb(), [sourceDraft.threadId])
           }
         }
         flushed += 1

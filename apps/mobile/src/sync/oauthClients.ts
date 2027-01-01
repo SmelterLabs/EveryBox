@@ -29,6 +29,19 @@ export const DEFAULT_GOOGLE_ANDROID_CLIENT_ID = (
   process.env.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID || ''
 ).trim()
 
+const GOOGLE_MAIL_AND_CALENDAR_SCOPES = [
+  'https://www.googleapis.com/auth/gmail.modify',
+  'https://www.googleapis.com/auth/gmail.send',
+  'https://www.googleapis.com/auth/calendar'
+]
+
+/** Google lets people leave permissions unticked, and may not tick them by default. */
+export function missingGooglePermissions(granted: string | undefined): boolean {
+  if (!granted) return false
+  const have = new Set(granted.split(' '))
+  return GOOGLE_MAIL_AND_CALENDAR_SCOPES.some((scope) => !have.has(scope))
+}
+
 export function oauthSecretKey(provider: 'gmail' | 'microsoft', accountId: string): string {
   return `${provider}_tokens:${accountId}`
 }
@@ -58,14 +71,7 @@ export async function signInWithGooglePkce(clientId?: string): Promise<StoredOAu
     redirectUri,
     usePKCE: true,
     responseType: AuthSession.ResponseType.Code,
-    scopes: [
-      'openid',
-      'email',
-      'profile',
-      'https://www.googleapis.com/auth/gmail.modify',
-      'https://www.googleapis.com/auth/gmail.send',
-      'https://www.googleapis.com/auth/calendar'
-    ]
+    scopes: ['openid', 'email', 'profile', ...GOOGLE_MAIL_AND_CALENDAR_SCOPES]
   })
 
   const result = await request.promptAsync(GOOGLE_DISCOVERY)
@@ -87,6 +93,9 @@ export async function signInWithGooglePkce(clientId?: string): Promise<StoredOAu
     GOOGLE_DISCOVERY
   )
 
+  if (missingGooglePermissions(tokenRes.scope)) {
+    throw new Error("Some permissions were not ticked. Sign in again and tick all of them on Google's last page.")
+  }
   const accessToken = tokenRes.accessToken
   const expiresInSec = tokenRes.expiresIn ?? 3600
   const profile = await fetchGoogleUserInfo(accessToken)

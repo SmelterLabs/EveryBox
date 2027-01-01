@@ -9,8 +9,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - **Conversations on Android open with the newest email on top:** The phone and tablet now show a conversation the way the computer does: the newest email in a card with its account's color, the three before it below as short previews with **Show more**, and everything older in an **Older** tile, with deleted email in an **In Trash** tile. Everyone has their own color, quoted text waits behind **Show quoted text**, and the **earlier** button jumps past a long email.
 
+### Added
+- **Repeating events on Android:** A new event can repeat daily, weekly or monthly in Google, Microsoft and computer-synced calendars.
+- **Fix an account on Android without removing it:** **Settings › Accounts** now has **Change password or servers** for password accounts and **Sign in again** for Google and Microsoft. New details are checked before they replace the old ones. Signing in again used to add a second copy of the account.
+- **Start with your email address on Android:** Type it, and EveryBox opens the right sign-in. The eye button shows the password you typed.
+
 ### Fixed
 - **Android no longer answers or forwards a deleted email:** When the newest message of a conversation was in Trash, **Reply All** added its recipients, **Forward** sent that message, and the quick reply box named its sender. All of them, and AI drafts, now use the newest message that was not deleted.
+- **A draft cannot go out twice from Android:** After **Send Draft** on a reply, the draft stayed in the conversation looking unsent, also once it had gone. It now shows **Sending…** with **Undo**, and leaves the conversation when it is out.
+- **Android asks before sending an empty message:** As on the computer, a message with no text and no files is sent only after you confirm.
+- **Android says when an event was not saved:** If Google, Microsoft or your computer refused a new event, the phone said "Added" and kept it only on the phone. It now says why and keeps the form open.
+- **Declined meetings look declined on Android:** They are dimmed, crossed out and marked, and no longer count as a conflict or as your next meeting. **Maybe** and **Cancelled** are marked as well.
+- **Plain reasons when an account does not connect on Android:** The message names the server that could not be found, explains that Gmail needs an App Password, and says when a Google permission was left unticked.
 - **Replies from Android quote the real time:** The line above quoted text could read "On Dec 31 at Yesterday". It now always has the time.
 - **EveryBox starts on minimal Linux systems:** The package did not ask for two system libraries it needs (`libasound2` and `libgbm1`), so on a system without them it installed but did not open. They are now installed along with EveryBox.
 

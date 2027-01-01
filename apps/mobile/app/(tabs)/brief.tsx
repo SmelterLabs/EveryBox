@@ -10,6 +10,7 @@ import { sendingDomain } from '../../src/data/composeLogic'
 import { accountInScope } from '../../src/data/workflowLogic'
 import { getThemeTokens } from '@everybox/shared'
 import { checkMailQuietly, syncCalendarsQuietly, useMobileStore } from '../../src/store/useMobileStore'
+import { meetingState } from '../../src/data/calendarLogic'
 import { FocusPillStrip } from '../../src/components/FocusPillStrip'
 import { AccountBadge } from '../../src/components/AccountBadge'
 
@@ -119,6 +120,7 @@ export default function BriefScreen() {
         (ev) =>
           ev.startAt < endToday &&
           ev.endAt > startToday &&
+          !meetingState(ev)?.off &&
           accountInScope(ev.accountId, focusAccountId, accountScope)
       )
       .sort((a, b) => Number(b.allDay) - Number(a.allDay) || a.startAt - b.startAt)

@@ -22,6 +22,8 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   Lock,
   ShieldCheck
 } from 'lucide-react-native'
@@ -32,6 +34,7 @@ import {
   getThemeTokens,
   type AccountIconId
 } from '@everybox/shared'
+import { listAccounts } from '../src/db/mobileDatabase'
 import { useMobileStore } from '../src/store/useMobileStore'
 import {
   DEFAULT_GOOGLE_ANDROID_CLIENT_ID,
@@ -51,37 +54,46 @@ const ACCOUNT_ICONS: AccountIconId[] = [
 ]
 
 export default function AddAccountScreen() {
-  const { presetId } = useLocalSearchParams<{ presetId?: string }>()
+  /** `accountId` opens the sign-in details of a connected account; `email` fills in the address typed before */
+  const params = useLocalSearchParams<{ presetId?: string; accountId?: string; email?: string }>()
+  const { presetId } = params
   const router = useRouter()
   const insets = useSafeAreaInsets()
 
   const themeId = useMobileStore((s) => s.themeId)
   const connectImapAccount = useMobileStore((s) => s.connectImapAccount)
   const connectOAuthAccount = useMobileStore((s) => s.connectOAuthAccount)
+  const updateImapAccount = useMobileStore((s) => s.updateImapAccount)
   const showToast = useMobileStore((s) => s.showToast)
+  const [editing] = useState(() => listAccounts().find((a) => a.id === params.accountId))
   const theme = getThemeTokens(themeId)
 
   const initialPreset = useMemo(
-    () => (presetId ? findPresetById(presetId) : findPresetById('gmail-imap')),
-    [presetId]
+    () =>
+      editing
+        ? findPresetByEmail(editing.email) ?? findPresetById('custom-imap')
+        : findPresetById(presetId ?? 'gmail-imap'),
+    [presetId, editing]
   )
   const isOAuthPreset =
-    initialPreset?.provider === 'gmail' || initialPreset?.provider === 'microsoft'
+    !editing &&
+    (initialPreset?.provider === 'gmail' || initialPreset?.provider === 'microsoft')
 
   const [oauthClientId, setOauthClientId] = useState(
     initialPreset?.provider === 'gmail' ? DEFAULT_GOOGLE_ANDROID_CLIENT_ID : ''
   )
   const redirectUri = oauthRedirectUri(initialPreset?.provider === 'gmail' ? 'gmail' : 'microsoft', oauthClientId)
   const [name, setName] = useState('')
-  const [email, setEmail] = useState('')
+  const [email, setEmail] = useState(editing?.email ?? params.email ?? '')
   const [password, setPassword] = useState('')
-  const [username, setUsername] = useState('')
-  const [imapHost, setImapHost] = useState(initialPreset?.imapHost ?? '')
-  const [imapPort, setImapPort] = useState(String(initialPreset?.imapPort ?? 993))
-  const [imapSecure, setImapSecure] = useState(initialPreset?.imapSecure ?? true)
-  const [smtpHost, setSmtpHost] = useState(initialPreset?.smtpHost ?? '')
-  const [smtpPort, setSmtpPort] = useState(String(initialPreset?.smtpPort ?? 465))
-  const [smtpSecure, setSmtpSecure] = useState(initialPreset?.smtpSecure ?? true)
+  const [showPassword, setShowPassword] = useState(false)
+  const [username, setUsername] = useState(editing && editing.username !== editing.email ? editing.username ?? '' : '')
+  const [imapHost, setImapHost] = useState(editing?.imapHost ?? initialPreset?.imapHost ?? '')
+  const [imapPort, setImapPort] = useState(String(editing?.imapPort ?? initialPreset?.imapPort ?? 993))
+  const [imapSecure, setImapSecure] = useState(editing?.imapSecure ?? initialPreset?.imapSecure ?? true)
+  const [smtpHost, setSmtpHost] = useState(editing?.smtpHost ?? initialPreset?.smtpHost ?? '')
+  const [smtpPort, setSmtpPort] = useState(String(editing?.smtpPort ?? initialPreset?.smtpPort ?? 465))
+  const [smtpSecure, setSmtpSecure] = useState(editing?.smtpSecure ?? initialPreset?.smtpSecure ?? true)
   const [color, setColor] = useState(COLOR_SWATCHES[0])
   const [icon, setIcon] = useState<AccountIconId>('home')
   const [showAdvanced, setShowAdvanced] = useState(!initialPreset?.imapHost)
@@ -138,7 +150,7 @@ export default function AddAccountScreen() {
       setErrorMsg('Enter a valid email address.')
       return
     }
-    if (!password) {
+    if (!password && !editing) {
       setErrorMsg('Enter your password or app password.')
       return
     }
@@ -154,19 +166,30 @@ export default function AddAccountScreen() {
         activePreset?.authMode === 'app-password'
           ? password.replace(/\s+/g, '')
           : password
-      await connectImapAccount({
-        name: name.trim() || email.trim().split('@')[0],
-        email: email.trim(),
+      const signIn = {
         username: username.trim() || undefined,
         password: cleanPassword,
-        color,
-        icon,
         imapHost: imapHost.trim(),
         imapPort: Number.parseInt(imapPort, 10) || 993,
         imapSecure,
         smtpHost: smtpHost.trim(),
         smtpPort: Number.parseInt(smtpPort, 10) || 465,
         smtpSecure
+      }
+      // Hidden again while it is checked
+      setShowPassword(false)
+      if (editing) {
+        await updateImapAccount(editing.id, signIn)
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+        router.back()
+        return
+      }
+      await connectImapAccount({
+        ...signIn,
+        name: name.trim() || email.trim().split('@')[0],
+        email: email.trim(),
+        color,
+        icon
       })
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
       router.replace('/(tabs)')
@@ -201,7 +224,7 @@ export default function AddAccountScreen() {
           <ArrowLeft size={22} color={theme.textPrimary} strokeWidth={2.1} />
         </Pressable>
         <Text style={[styles.title, { color: theme.textPrimary }]}>
-          {activePreset?.name ?? 'Add Email Account'}
+          {editing ? `Sign-in for ${editing.name}` : activePreset?.name ?? 'Add Email Account'}
         </Text>
       </View>
 
@@ -252,23 +275,25 @@ export default function AddAccountScreen() {
           </View>
         )}
 
-        <View style={styles.fieldGroup}>
-          <Text style={[styles.label, { color: theme.textSecondary }]}>Account Label</Text>
-          <TextInput
-            value={name}
-            onChangeText={setName}
-            placeholder="e.g. Personal, Work, Studio"
-            placeholderTextColor={theme.textMuted}
-            style={[
-              styles.input,
-              {
-                backgroundColor: theme.bgElevated,
-                borderColor: theme.borderStrong,
-                color: theme.textPrimary
-              }
-            ]}
-          />
-        </View>
+        {!editing && (
+          <View style={styles.fieldGroup}>
+            <Text style={[styles.label, { color: theme.textSecondary }]}>Account Label</Text>
+            <TextInput
+              value={name}
+              onChangeText={setName}
+              placeholder="e.g. Personal, Work, Studio"
+              placeholderTextColor={theme.textMuted}
+              style={[
+                styles.input,
+                {
+                  backgroundColor: theme.bgElevated,
+                  borderColor: theme.borderStrong,
+                  color: theme.textPrimary
+                }
+              ]}
+            />
+          </View>
+        )}
 
         {isOAuthPreset ? (
           <>
@@ -331,6 +356,7 @@ export default function AddAccountScreen() {
               <TextInput
                 value={email}
                 onChangeText={handleEmailChange}
+                editable={!editing}
                 placeholder="you@example.com"
                 placeholderTextColor={theme.textMuted}
                 keyboardType="email-address"
@@ -362,67 +388,85 @@ export default function AddAccountScreen() {
                   value={password}
                   onChangeText={setPassword}
                   placeholder={
-                    activePreset?.authMode === 'app-password'
+                    editing
+                      ? 'Leave empty to keep the current one'
+                      : activePreset?.authMode === 'app-password'
                       ? '16-character app password'
                       : 'Account password'
                   }
                   placeholderTextColor={theme.textMuted}
-                  secureTextEntry
+                  secureTextEntry={!showPassword}
                   autoCapitalize="none"
                   autoCorrect={false}
                   style={[styles.passwordInput, { color: theme.textPrimary }]}
                 />
+                {password.length > 0 && (
+                  <Pressable
+                    onPress={() => setShowPassword((shown) => !shown)}
+                    accessibilityRole="button"
+                    accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}
+                    hitSlop={12}
+                  >
+                    {showPassword ? (
+                      <EyeOff size={18} color={theme.textSecondary} />
+                    ) : (
+                      <Eye size={18} color={theme.textSecondary} />
+                    )}
+                  </Pressable>
+                )}
               </View>
             </View>
           </>
         )}
 
-        {/* Color & Icon Picker */}
-        <View style={styles.fieldGroup}>
-          <Text style={[styles.label, { color: theme.textSecondary }]}>Account Color &amp; Icon</Text>
-          <View style={styles.swatchRow}>
-            {COLOR_SWATCHES.map((c) => (
-              <Pressable
-                key={c}
-                onPress={() => {
-                  void Haptics.selectionAsync()
-                  setColor(c)
-                }}
-                style={[
-                  styles.colorDot,
-                  {
-                    backgroundColor: c,
-                    borderColor: color === c ? theme.textPrimary : 'transparent',
-                    borderWidth: color === c ? 2.5 : 0
-                  }
-                ]}
-              />
-            ))}
-          </View>
-          <View style={styles.swatchRow}>
-            {ACCOUNT_ICONS.map((ic) => {
-              const selected = icon === ic
-              return (
+        {/* Color & Icon Picker; a connected account has it in Settings */}
+        {!editing && (
+          <View style={styles.fieldGroup}>
+            <Text style={[styles.label, { color: theme.textSecondary }]}>Account Color &amp; Icon</Text>
+            <View style={styles.swatchRow}>
+              {COLOR_SWATCHES.map((c) => (
                 <Pressable
-                  key={ic}
+                  key={c}
                   onPress={() => {
                     void Haptics.selectionAsync()
-                    setIcon(ic)
+                    setColor(c)
                   }}
                   style={[
-                    styles.iconChoice,
+                    styles.colorDot,
                     {
-                      backgroundColor: selected ? theme.bgSelected : theme.bgElevated,
-                      borderColor: selected ? color : theme.borderSubtle
+                      backgroundColor: c,
+                      borderColor: color === c ? theme.textPrimary : 'transparent',
+                      borderWidth: color === c ? 2.5 : 0
                     }
                   ]}
-                >
-                  <AccountBadge icon={ic} color={color} size="sm" />
-                </Pressable>
-              )
-            })}
+                />
+              ))}
+            </View>
+            <View style={styles.swatchRow}>
+              {ACCOUNT_ICONS.map((ic) => {
+                const selected = icon === ic
+                return (
+                  <Pressable
+                    key={ic}
+                    onPress={() => {
+                      void Haptics.selectionAsync()
+                      setIcon(ic)
+                    }}
+                    style={[
+                      styles.iconChoice,
+                      {
+                        backgroundColor: selected ? theme.bgSelected : theme.bgElevated,
+                        borderColor: selected ? color : theme.borderSubtle
+                      }
+                    ]}
+                  >
+                    <AccountBadge icon={ic} color={color} size="sm" />
+                  </Pressable>
+                )
+              })}
+            </View>
           </View>
-        </View>
+        )}
 
         {/* Advanced Server Settings (IMAP/SMTP only) */}
         {!isOAuthPreset && (
@@ -598,7 +642,9 @@ export default function AddAccountScreen() {
                 ? initialPreset?.provider === 'gmail'
                   ? 'Sign in with Google'
                   : 'Sign in with Microsoft'
-                : 'Test & Connect Account'}
+                : editing
+                  ? 'Test & Save'
+                  : 'Test & Connect Account'}
             </Text>
           )}
         </Pressable>

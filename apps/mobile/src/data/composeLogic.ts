@@ -210,6 +210,11 @@ export function splitQuotedText(body: string): { own: string; quoted: string } {
   return { own, quoted: body.slice(own.length) }
 }
 
+/** True when the person wrote nothing of their own; quoted mail alone does not count. */
+export function isMessageEmpty(body: string): boolean {
+  return splitQuotedText(body).own.replace(/[\s\u200b-\u200d\ufeff]+/g, '') === ''
+}
+
 // ---- Recipient autocomplete -------------------------------------------------------------------
 
 /** The part of a recipient field still being typed: what follows the last comma or semicolon. */

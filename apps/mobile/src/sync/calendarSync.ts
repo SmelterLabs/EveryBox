@@ -1,5 +1,5 @@
 import { sha256 } from '@noble/hashes/sha2'
-import { extractMeetingUrl, type CalendarEvent } from '@everybox/shared'
+import { clockIn, extractMeetingUrl, graphRecurrence, repeatOf, type CalendarEvent } from '@everybox/shared'
 import {
   deleteCalendarEventById,
   getKvSetting,
@@ -333,7 +333,7 @@ async function syncGoogleCalendar(account: StoredAccount): Promise<number> {
     hangoutLink?: string
     start?: { dateTime?: string; date?: string }
     end?: { dateTime?: string; date?: string }
-    attendees?: Array<{ displayName?: string; email?: string }>
+    attendees?: Array<{ displayName?: string; email?: string; responseStatus?: string; organizer?: boolean }>
   }
   interface GoogleEventsPage {
     items?: GoogleEvent[]
@@ -420,7 +420,8 @@ async function syncGoogleCalendar(account: StoredAccount): Promise<number> {
       meetingUrl,
       attendees: (item.attendees || [])
         .filter((a) => Boolean(a.email))
-        .map((a) => ({ name: a.displayName, email: a.email! })),
+        .map((a) => ({ name: a.displayName, email: a.email!, status: a.responseStatus, organizer: a.organizer })),
+      status: item.status === 'tentative' ? 'tentative' : 'confirmed',
       source: 'google'
     })
   }
@@ -446,7 +447,7 @@ interface MicrosoftSeriesMasterMeta {
   bodyPreview?: string
   location?: string
   meetingUrl?: string
-  attendees?: Array<{ name?: string; email: string }>
+  attendees?: StoredCalendarEventRow['attendees']
 }
 
 interface MicrosoftCalSyncCursor {
@@ -477,7 +478,10 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
     end?: { dateTime?: string }
     isAllDay?: boolean
     onlineMeeting?: { joinUrl?: string }
-    attendees?: Array<{ emailAddress?: { name?: string; address?: string } }>
+    attendees?: Array<{ emailAddress?: { name?: string; address?: string }; status?: { response?: string } }>
+    isOrganizer?: boolean
+    isCancelled?: boolean
+    responseStatus?: { response?: string }
     '@removed'?: { reason?: string }
   }
   interface GraphCalPage {
@@ -533,6 +537,17 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
   const seriesMasters: Record<string, MicrosoftSeriesMasterMeta> =
     isIncremental && saved?.seriesMasters ? { ...saved.seriesMasters } : {}
 
+  const own = account.email.trim().toLowerCase()
+  const guestsOf = (item: GraphEvent): StoredCalendarEventRow['attendees'] =>
+    (item.attendees || [])
+      .filter((a) => Boolean(a.emailAddress?.address))
+      .map((a) => {
+        const email = a.emailAddress!.address!
+        // Outlook keeps the person's own answer beside the guest list, not in it
+        const answer = email.toLowerCase() === own && !item.isOrganizer ? item.responseStatus?.response : a.status?.response
+        return { name: a.emailAddress?.name, email, status: answer === 'tentativelyAccepted' ? 'tentative' : answer }
+      })
+
   // First pass: capture/update seriesMaster templates so occurrences can inherit omitted fields
   for (const item of result.items) {
     if (!item.id || item.type !== 'seriesMaster') continue
@@ -548,9 +563,7 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
       bodyPreview: item.bodyPreview,
       location: loc || undefined,
       meetingUrl: masterMeetingUrl || undefined,
-      attendees: (item.attendees || [])
-        .filter((a) => Boolean(a.emailAddress?.address))
-        .map((a) => ({ name: a.emailAddress?.name, email: a.emailAddress!.address! }))
+      attendees: guestsOf(item)
     }
   }
 
@@ -579,9 +592,7 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
       item.onlineMeeting?.joinUrl ||
       extractMeetingUrl(`${loc}\n${description}`) ||
       master?.meetingUrl
-    const itemAttendees = (item.attendees || [])
-      .filter((a) => Boolean(a.emailAddress?.address))
-      .map((a) => ({ name: a.emailAddress?.name, email: a.emailAddress!.address! }))
+    const itemAttendees = guestsOf(item)
 
     rows.push({
       id: `mscal|${account.id}|${item.id}`,
@@ -597,6 +608,7 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
       allDay: Boolean(item.isAllDay),
       meetingUrl,
       attendees: itemAttendees.length > 0 ? itemAttendees : (master?.attendees || []),
+      status: item.isCancelled ? 'cancelled' : 'confirmed',
       source: 'microsoft'
     })
   }
@@ -621,6 +633,16 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
   return rows.length + removedCount
 }
 
+/** Whether a new event of this account can repeat: an event kept only on this device is stored as one date. */
+export function canRepeatEvents(account: Pick<StoredAccount, 'provider'> | undefined): boolean {
+  return account?.provider === 'gmail' || account?.provider === 'microsoft' || account?.provider === 'companion'
+}
+
+/**
+ * Saves a new event where the account keeps its calendar: Google, Microsoft, the paired desktop, or this
+ * device for an account without one. Throws when the service refuses. Returns null for a repeating event,
+ * whose dates have ids of their own that the next sync brings.
+ */
 export async function createRemoteOrLocalEvent(opts: {
   account?: StoredAccount
   title: string
@@ -629,176 +651,93 @@ export async function createRemoteOrLocalEvent(opts: {
   allDay: boolean
   location?: string
   description?: string
-}): Promise<StoredCalendarEventRow> {
-  const meetingUrl = extractMeetingUrl(`${opts.location || ''}\n${opts.description || ''}`)
-  const accountId = opts.account?.id ?? 'local'
-  const calendarName = opts.account?.name ?? 'Local'
-
-  // Push to Google Calendar if Gmail OAuth account
-  if (opts.account?.provider === 'gmail') {
-    try {
-      const token = await getValidOAuthAccessToken('gmail', opts.account.id)
-      const body = opts.allDay
-        ? {
-            summary: opts.title,
-            location: opts.location || '',
-            description: opts.description || '',
-            start: { date: localDateString(opts.startAt) },
-            end: { date: allDayEndDate(opts) }
-          }
-        : {
-            summary: opts.title,
-            location: opts.location || '',
-            description: opts.description || '',
-            start: { dateTime: new Date(opts.startAt).toISOString() },
-            end: { dateTime: new Date(opts.endAt).toISOString() }
-          }
-      const resp = await fetch(
-        'https://www.googleapis.com/calendar/v3/calendars/primary/events',
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(body)
-        }
-      )
-      if (resp.ok) {
-        const created = (await resp.json()) as { id: string }
-        const row: StoredCalendarEventRow = {
-          id: `gcal|${opts.account.id}|${created.id}`,
-          accountId: opts.account.id,
-          calendarId: 'primary',
-          calendarName,
-          remoteId: created.id,
-          title: opts.title,
-          description: opts.description || '',
-          location: opts.location || '',
-          startAt: opts.startAt,
-          endAt: opts.endAt,
-          allDay: opts.allDay,
-          meetingUrl,
-          attendees: [],
-          source: 'google'
-        }
-        upsertCalendarEvents([row])
-        return row
-      }
-    } catch {
-      // Fall through to local SQLite save
-    }
-  }
-
-  // Push to Microsoft Graph Calendar if Microsoft OAuth account
-  if (opts.account?.provider === 'microsoft') {
-    try {
-      const token = await getValidOAuthAccessToken('microsoft', opts.account.id)
-      const resp = await fetch('https://graph.microsoft.com/v1.0/me/events', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          subject: opts.title,
-          isAllDay: opts.allDay,
-          body: { contentType: 'Text', content: opts.description || '' },
-          location: { displayName: opts.location || '' },
-          // An all-day event must start and end at midnight, so its dates are sent as written
-          start: {
-            dateTime: opts.allDay ? `${localDateString(opts.startAt)}T00:00:00` : new Date(opts.startAt).toISOString(),
-            timeZone: 'UTC'
-          },
-          end: {
-            dateTime: opts.allDay ? `${allDayEndDate(opts)}T00:00:00` : new Date(opts.endAt).toISOString(),
-            timeZone: 'UTC'
-          }
-        })
-      })
-      if (resp.ok) {
-        const created = (await resp.json()) as { id: string }
-        const row: StoredCalendarEventRow = {
-          id: `mscal|${opts.account.id}|${created.id}`,
-          accountId: opts.account.id,
-          calendarId: 'primary',
-          calendarName,
-          remoteId: created.id,
-          title: opts.title,
-          description: opts.description || '',
-          location: opts.location || '',
-          startAt: opts.startAt,
-          endAt: opts.endAt,
-          allDay: opts.allDay,
-          meetingUrl,
-          attendees: [],
-          source: 'microsoft'
-        }
-        upsertCalendarEvents([row])
-        return row
-      }
-    } catch {
-      // Fall through to local SQLite save
-    }
-  }
-
-  // Push to Desktop Companion if Companion account
-  if (opts.account?.provider === 'companion') {
-    try {
-      const { createCompanionCalendarEvent } = await import('./companionClient')
-      const created = await createCompanionCalendarEvent(opts.account, {
-        title: opts.title,
-        startAt: opts.startAt,
-        endAt: opts.endAt,
-        allDay: opts.allDay,
-        location: opts.location,
-        description: opts.description
-      })
-      if (created.ok && created.id) {
-        const row: StoredCalendarEventRow = {
-          id: `comp|${opts.account.id}|${created.id}`,
-          accountId: opts.account.id,
-          calendarId: 'companion',
-          calendarName,
-          remoteId: created.id,
-          title: opts.title,
-          description: opts.description || '',
-          location: opts.location || '',
-          startAt: opts.startAt,
-          endAt: opts.endAt,
-          allDay: opts.allDay,
-          meetingUrl,
-          attendees: [],
-          source: 'companion' as StoredCalendarEventRow['source']
-        }
-        upsertCalendarEvents([row])
-        return row
-      }
-    } catch {
-      // Fall through to local SQLite save
-    }
-  }
-
-  // Local SQLite calendar event (default for IMAP / offline)
-  const localId = `local|${accountId}|${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-  const row: StoredCalendarEventRow = {
-    id: localId,
-    accountId,
-    calendarId: 'local',
-    calendarName,
-    remoteId: localId,
+  recurrence?: string
+}): Promise<StoredCalendarEventRow | null> {
+  const { account } = opts
+  const location = opts.location || ''
+  const description = opts.description || ''
+  const repeat = canRepeatEvents(account) ? repeatOf(opts) : null
+  const row = (id: string, remoteId: string, calendarId: string, source: StoredCalendarEventRow['source']): StoredCalendarEventRow => ({
+    id,
+    accountId: account?.id ?? 'local',
+    calendarId,
+    calendarName: account?.name ?? 'Local',
+    remoteId,
     title: opts.title,
-    description: opts.description || '',
-    location: opts.location || '',
+    description,
+    location,
     startAt: opts.startAt,
     endAt: opts.endAt,
     allDay: opts.allDay,
-    meetingUrl,
+    meetingUrl: extractMeetingUrl(`${location}\n${description}`),
     attendees: [],
-    source: 'local'
+    source
+  })
+
+  let created: StoredCalendarEventRow
+  if (account?.provider === 'gmail') {
+    const token = await getValidOAuthAccessToken('gmail', account.id)
+    const at = (ms: number) => ({ dateTime: new Date(ms).toISOString(), ...(repeat && { timeZone: repeat.timeZone }) })
+    const resp = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        summary: opts.title,
+        location,
+        description,
+        start: opts.allDay ? { date: localDateString(opts.startAt) } : at(opts.startAt),
+        end: opts.allDay ? { date: allDayEndDate(opts) } : at(opts.endAt),
+        ...(repeat && { recurrence: [`RRULE:FREQ=${repeat.freq}`] })
+      })
+    })
+    if (!resp.ok) throw new Error(`Google did not save the event (error ${resp.status}).`)
+    const { id } = (await resp.json()) as { id: string }
+    created = row(`gcal|${account.id}|${id}`, id, 'primary', 'google')
+  } else if (account?.provider === 'microsoft') {
+    const token = await getValidOAuthAccessToken('microsoft', account.id)
+    const at = (ms: number) =>
+      repeat
+        ? { dateTime: clockIn(ms, repeat.timeZone), timeZone: repeat.timeZone }
+        : { dateTime: new Date(ms).toISOString(), timeZone: 'UTC' }
+    // An all-day event must start and end at midnight, so its dates are sent as written
+    const start = opts.allDay ? { dateTime: `${localDateString(opts.startAt)}T00:00:00`, timeZone: 'UTC' } : at(opts.startAt)
+    const resp = await fetch('https://graph.microsoft.com/v1.0/me/events', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        subject: opts.title,
+        isAllDay: opts.allDay,
+        body: { contentType: 'Text', content: description },
+        location: { displayName: location },
+        start,
+        end: opts.allDay ? { dateTime: `${allDayEndDate(opts)}T00:00:00`, timeZone: 'UTC' } : at(opts.endAt),
+        ...(repeat && { recurrence: graphRecurrence(repeat.freq, start.dateTime.slice(0, 10)) })
+      })
+    })
+    if (!resp.ok) throw new Error(`Microsoft did not save the event (error ${resp.status}).`)
+    const { id } = (await resp.json()) as { id: string }
+    created = row(`mscal|${account.id}|${id}`, id, 'primary', 'microsoft')
+  } else if (account?.provider === 'companion') {
+    const { createCompanionCalendarEvent } = await import('./companionClient')
+    const answer = await createCompanionCalendarEvent(account, {
+      title: opts.title,
+      startAt: opts.startAt,
+      endAt: opts.endAt,
+      allDay: opts.allDay,
+      location: opts.location,
+      description: opts.description,
+      ...(repeat && { recurrence: opts.recurrence, timeZone: repeat.timeZone })
+    })
+    if (!answer.ok) throw new Error(answer.error || 'Your computer could not save the event.')
+    if (!answer.id) return null
+    created = row(`comp|${account.id}|${answer.id}`, answer.id, 'companion', 'companion')
+  } else {
+    const id = `local|${account?.id ?? 'local'}|${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    created = row(id, id, 'local', 'local')
   }
-  upsertCalendarEvents([row])
-  return row
+  if (repeat) return null
+  upsertCalendarEvents([created])
+  return created
 }
 
 export async function deleteRemoteOrLocalEvent(
