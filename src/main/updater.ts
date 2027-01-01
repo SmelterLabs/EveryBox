@@ -1372,7 +1372,7 @@ export async function applyAppUpdate(
               if (!signatureBytes || signatureBytes.length === 0) {
                 throw new Error(UNVERIFIED_MESSAGES.signatureMissing)
               }
-              sigPath = join(dirname(installerPath), `${basename(installerPath)}.sig`)
+              sigPath = `${installerPath}.sig`
               await writeFile(sigPath, signatureBytes, { flag: 'wx' })
               emit('restarting', 'Enter your password when Linux asks. EveryBox restarts when the update is installed.')
               await (deps.installPackage || defaultInstallPackage)(installerPath, sigPath, expectedSha256)

@@ -1,5 +1,4 @@
 const fs = require('fs')
-const path = require('path')
 const {
   withAppBuildGradle,
   withDangerousMod,
@@ -175,9 +174,10 @@ function withReleaseSigning(config) {
   config = withDangerousMod(config, [
     'android',
     async (mod) => {
-      const proguardPath = path.join(mod.modRequest.platformProjectRoot, 'app', 'proguard-rules.pro')
+      const appDir = `${mod.modRequest.platformProjectRoot}/app`
+      const proguardPath = `${appDir}/proguard-rules.pro`
       const existing = fs.existsSync(proguardPath) ? fs.readFileSync(proguardPath, 'utf8') : ''
-      fs.mkdirSync(path.dirname(proguardPath), { recursive: true })
+      fs.mkdirSync(appDir, { recursive: true })
       fs.writeFileSync(proguardPath, appendProGuardKeepRules(existing), 'utf8')
       return mod
     }

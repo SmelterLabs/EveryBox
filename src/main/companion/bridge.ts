@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { networkInterfaces, hostname } from 'os'
 import { createHash, randomBytes, randomUUID } from 'crypto'
 import { mkdir, open, readdir, rm, stat } from 'fs/promises'
-import { join, resolve, sep } from 'path'
+import { isAbsolute, join, relative, resolve, sep } from 'path'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { SyncManager, ThreadMutationSnapshot } from '../mail/sync-manager'
@@ -772,10 +772,8 @@ function isManagedUploadFilename(name: string): boolean {
 }
 
 function isPathInsideDir(filePath: string, dirPath: string): boolean {
-  const normalizedFile = resolve(filePath)
-  const normalizedDir = resolve(dirPath)
-  const prefix = normalizedDir.endsWith(sep) ? normalizedDir : `${normalizedDir}${sep}`
-  return normalizedFile.startsWith(prefix)
+  const rel = relative(dirPath, filePath)
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
 function cleanUploadFilename(value: unknown): string {
@@ -977,7 +975,6 @@ export class CompanionBridge {
 
   private isScheduledAttachmentInUse(filePath: string): boolean {
     if (typeof this.db.listScheduledEmails !== 'function') return false
-    const target = resolve(filePath)
     for (const item of this.db.listScheduledEmails()) {
       const status = item.status as string
       const active =
@@ -986,7 +983,7 @@ export class CompanionBridge {
         Boolean(this.syncManager?.isSendingScheduled?.(item.id))
       if (!active) continue
       for (const att of item.attachments || []) {
-        if (att.localPath && resolve(att.localPath) === target) return true
+        if (att.localPath && relative(filePath, att.localPath) === '') return true
       }
     }
     return false

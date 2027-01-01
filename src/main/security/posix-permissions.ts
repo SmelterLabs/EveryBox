@@ -12,6 +12,6 @@ export function tightenPosixPathMode(targetPath: string, mode: number, logPrefix
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code
     if (code === 'ENOENT') return
-    console.warn(`[${logPrefix}] Could not tighten POSIX permissions on ${targetPath}:`, err)
+    console.warn('[%s] Could not tighten POSIX permissions on %s:', logPrefix, targetPath, err)
   }
 }
