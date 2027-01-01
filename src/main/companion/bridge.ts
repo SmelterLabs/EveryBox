@@ -72,6 +72,9 @@ const MAX_BODY_BYTES = 1_048_576 // 1 MiB
 // Requests that do not open (wrong key, replayed, garbage) allowed per source address per minute.
 // Failures never cancel the active pairing secret, so a stranger cannot stop a phone pairing.
 const MAX_FAILED_PER_MINUTE = 10
+// Per-device sliding-window rate limit for Companion Bridge AI routes (/assistant/ask, /autopilot/compile).
+export const COMPANION_AI_RATE_LIMIT_MAX = 15
+export const COMPANION_AI_RATE_LIMIT_WINDOW_MS = 60_000
 // Files cross the bridge in pieces, because one request or reply stays under MAX_BODY_BYTES once sealed
 export const COMPANION_FILE_CHUNK_BYTES = 256 * 1024
 export const COMPANION_FILE_FETCH_MAX_CHUNK_BYTES = 1024 * 1024
@@ -819,6 +822,7 @@ export class CompanionBridge {
   // Cached decrypted paired devices so requests do not call DPAPI safeStorage.decryptString per HTTP hit
   private cachedDevices: readonly CompanionDevice[] | null = null
   private failures = new Map<string, { count: number; since: number }>()
+  private aiCallsByDevice = new Map<string, number[]>()
   private lastSeenByDeviceId = new Map<string, number>()
   private lastSeenPersistedAt = new Map<string, number>()
   private lastSeenPersistTimer: ReturnType<typeof setTimeout> | null = null
@@ -1466,6 +1470,7 @@ export class CompanionBridge {
     if (!id) return this.getStatus()
     const remaining = this.loadDevices().filter((d) => d.id !== id)
     this.clearDeviceSyncStateForDevice(id)
+    this.aiCallsByDevice.delete(id)
     this.lastSeenByDeviceId.delete(id)
     this.lastSeenPersistedAt.delete(id)
     this.persistDeviceLastSeenNow()
@@ -1476,6 +1481,7 @@ export class CompanionBridge {
   revokeTokens(): CompanionBridgeStatus {
     this.saveDevices([])
     this.clearAllDeviceSyncState()
+    this.aiCallsByDevice.clear()
     this.lastSeenByDeviceId.clear()
     this.lastSeenPersistedAt.clear()
     this.persistDeviceLastSeenNow()
@@ -1715,6 +1721,22 @@ export class CompanionBridge {
   /** Whether a paired phone may read and change this conversation. */
   private isSharedThread<T extends FiledThread>(thread: T | null | undefined): thread is T {
     return Boolean(thread && this.isSharedAccount(thread.accountId) && !this.isWithheld(thread))
+  }
+
+  private checkAiRateLimit(deviceId: string | undefined, now = Date.now()): CompanionReply | null {
+    const key = deviceId || '__unknown__'
+    const cutoff = now - COMPANION_AI_RATE_LIMIT_WINDOW_MS
+    const recent = (this.aiCallsByDevice.get(key) ?? []).filter((at) => at > cutoff)
+    if (recent.length >= COMPANION_AI_RATE_LIMIT_MAX) {
+      this.aiCallsByDevice.set(key, recent)
+      return {
+        status: 429,
+        body: { ok: false, error: 'Too many AI requests from this device. Please wait a minute and try again.' }
+      }
+    }
+    recent.push(now)
+    this.aiCallsByDevice.set(key, recent)
+    return null
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -4075,6 +4097,8 @@ export class CompanionBridge {
 
     if (path === '/assistant/ask') {
       if (!this.assistantAccess) return { status: 503, body: { ok: false, error: 'The assistant is not ready yet.' } }
+      const rateLimited = this.checkAiRateLimit(phone.deviceId)
+      if (rateLimited) return rateLimited
       const question = typeof body.question === 'string' ? body.question.trim().slice(0, 2000) : ''
       if (!question) return { status: 400, body: { ok: false, error: 'Ask a question first.' } }
       const accountIds = this.requestedAccountIds(body)
@@ -4099,6 +4123,8 @@ export class CompanionBridge {
 
     if (path === '/autopilot/compile') {
       if (!this.assistantAccess) return { status: 503, body: { ok: false, error: 'Rules are not ready yet.' } }
+      const rateLimited = this.checkAiRateLimit(phone.deviceId)
+      if (rateLimited) return rateLimited
       const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 2000) : ''
       if (!prompt) return { status: 400, body: { ok: false, error: 'Describe what the rule should do.' } }
       const compiled = await this.assistantAccess.compileRule(prompt)

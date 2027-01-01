@@ -69,6 +69,7 @@ import {
   isAgentCliProvider,
   ollamaCloudModelInUse,
   selectFirstRunningLocalAI,
+  setBackgroundCloudCallStore,
   setOllamaCloudRefusedHandler
 } from './ai/provider'
 import { builtInGoogleClient, resolveGoogleClient } from './oauth/googleClient'
@@ -3212,6 +3213,7 @@ if (!gotSingleInstanceLock) {
   stallLogger.start()
   await updateMailDatabaseLayout(userData)
   db = new GlassmailDB(userData)
+  setBackgroundCloudCallStore(db)
   secrets = new SecretStore(userData)
   // Migrate any legacy plaintext Google OAuth Client Secret out of SQLite into DPAPI SecretStore
   const initialSettings = db.getSettings()
