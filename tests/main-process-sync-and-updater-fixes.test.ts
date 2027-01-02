@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { realpath } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -56,9 +57,9 @@ describe('Desktop main-process, sync, and updater fixes', () => {
     writeFileSync(sharedFile, 'shared-bytes')
     writeFileSync(userPickedFile, 'user-bytes')
 
-    const realOrphan = realpathSync(orphanFile)
-    const realShared = realpathSync(sharedFile)
-    const realUser = realpathSync(userPickedFile)
+    const realOrphan = await realpath(orphanFile)
+    const realShared = await realpath(sharedFile)
+    const realUser = await realpath(userPickedFile)
 
     const draftThreadId = `${account.id}|draft-thread-1`
     const draftMsg: Message = {
@@ -133,8 +134,8 @@ describe('Desktop main-process, sync, and updater fixes', () => {
     const abandonedFile = join(abandonedDir, 'abandoned.pdf')
     writeFileSync(restoredFile, 'restored-bytes')
     writeFileSync(abandonedFile, 'abandoned-bytes')
-    const realRestored = realpathSync(restoredFile)
-    const realAbandoned = realpathSync(abandonedFile)
+    const realRestored = await realpath(restoredFile)
+    const realAbandoned = await realpath(abandonedFile)
 
     const forwardedFiles = new ForwardedFiles(db, forwardedDir, async () => ({ ok: false, error: 'unused' }))
     forwardedFiles.scheduleReleaseOrphaned([realRestored, realAbandoned], 40)

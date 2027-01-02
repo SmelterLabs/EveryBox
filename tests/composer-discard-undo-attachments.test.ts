@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { realpath } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import React, { act } from 'react'
@@ -99,7 +100,7 @@ describe('Composer Discard + Undo preserves forwarded-file attachments without f
     mkdirSync(hashDir, { recursive: true })
     const keptFile = join(hashDir, 'report.pdf')
     writeFileSync(keptFile, 'pdf-bytes')
-    const realKeptFile = realpathSync(keptFile)
+    const realKeptFile = await realpath(keptFile)
 
     const threadId = `${ACCOUNT.id}|conv-1`
     const draftMsg: Message = {
@@ -136,7 +137,8 @@ describe('Composer Discard + Undo preserves forwarded-file attachments without f
     const syncManager = new SyncManager(db, new SecretStore(dir), vi.fn())
     syncManager.setOnDraftAttachmentPathsCleared(async (paths) => {
       for (const p of paths) {
-        if (existsSync(p) && realpathSync(p) === p) authorizedLocalAttachmentPaths.add(p)
+        const resolved = await realpath(p).catch(() => null)
+        if (resolved && resolved === p) authorizedLocalAttachmentPaths.add(resolved)
       }
       // Short grace period in test to simulate leaving the undone draft open past the 15s cleanup
       forwardedFiles.scheduleReleaseOrphaned(paths, 50)

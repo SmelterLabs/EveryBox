@@ -119,12 +119,21 @@ export class ForwardedFiles {
     const root = await realpath(this.dir).catch(() => null)
     if (!root) return
     const prefix = `${root}${sep}`
+    const prefixLower = process.platform === 'win32' ? prefix.toLowerCase() : prefix
     const seenFolders = new Set<string>()
     for (const candidate of candidatePaths) {
       if (!candidate) continue
       const resolved = await realpath(candidate).catch(() => null)
-      if (!resolved || !resolved.startsWith(prefix)) continue
-      if (this.db.isDraftAttachmentPathAuthorized(resolved)) continue
+      if (!resolved) continue
+      const resolvedCmp = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+      if (!resolvedCmp.startsWith(prefixLower)) continue
+      // Check both canonical realpath and the original stored spelling (e.g., Windows 8.3 short paths)
+      if (
+        this.db.isDraftAttachmentPathAuthorized(resolved) ||
+        (candidate !== resolved && this.db.isDraftAttachmentPathAuthorized(candidate))
+      ) {
+        continue
+      }
       const rel = resolved.slice(prefix.length)
       const topDir = rel.split(sep)[0]
       if (!topDir || topDir === '.' || topDir === '..' || seenFolders.has(topDir)) continue
@@ -164,8 +173,14 @@ export class ForwardedFiles {
       const info = await lstat(entry).catch(() => null)
       if (!info || nowMs - info.mtimeMs < UNUSED_FILE_MAX_AGE_MS) continue
       const [file] = await readdir(entry).catch(() => [])
-      const path = file ? await realpath(join(entry, file)).catch(() => null) : null // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- a name read from this folder
-      if (path && this.db.isDraftAttachmentPathAuthorized(path)) continue
+      const rawPath = file ? join(entry, file) : null
+      const path = rawPath ? await realpath(rawPath).catch(() => null) : null // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- a name read from this folder
+      if (
+        (path && this.db.isDraftAttachmentPathAuthorized(path)) ||
+        (rawPath && rawPath !== path && this.db.isDraftAttachmentPathAuthorized(rawPath))
+      ) {
+        continue
+      }
       await rm(entry, { recursive: true, force: true }).catch(() => undefined)
     }
   }
