@@ -9,7 +9,7 @@
     <img src="https://img.shields.io/badge/Android-Phone%20%26%20Tablet%20Companion-059669?style=flat-square&logo=android&logoColor=white" alt="Android Phone & Tablet Companion" />
     <img src="https://img.shields.io/badge/MCP-Prompt--Injection%20Firewall-DC2626?style=flat-square" alt="MCP Prompt-Injection Firewall" />
     <img src="https://img.shields.io/badge/Private%20AI-%240%20Extra%20Cost-6D28D9?style=flat-square" alt="Private AI $0 Extra Cost" />
-    <img src="https://img.shields.io/badge/Storage-Local%20SQLite%20%2B%20DPAPI-0F766E?style=flat-square&logo=sqlite&logoColor=white" alt="Local-First SQLite + DPAPI" />
+    <img src="https://img.shields.io/badge/Storage-Local%20SQLite%20%2B%20OS%20Keyring-0F766E?style=flat-square&logo=sqlite&logoColor=white" alt="Local-First SQLite + OS Keyring" />
     <a href="https://github.com/SmelterLabs/EveryBox/actions/workflows/ci.yml"><img src="https://github.com/SmelterLabs/EveryBox/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   </p>
 
@@ -80,18 +80,18 @@ EveryBox sits locally in front of your accounts as a **read-only MCP firewall** 
 
 - **Per-call randomized prompt-injection boundaries:** Every tool call generates a fresh randomized tag (`<email_content_…>`), strips any attacker-supplied matching tags, and wraps **every untrusted field** — email bodies, subjects, snippets, sender/recipient display names & addresses, attachment filenames & MIME types, and calendar event titles, calendar names, and locations.
 - **Structurally read-only by design:** Opens the local SQLite database in `{ readOnly: true }` mode and exposes **zero send, reply, archive, move, or delete tools**. Even if an attacker crafts a prompt injection inside an email, the connected agent cannot mutate or send mail through EveryBox.
-- **Zero raw credentials shared with agents:** Claude Desktop, Cursor, or custom local agents never see your Gmail OAuth tokens, IMAP passwords, or Windows DPAPI secrets.
-- **Fail-closed privacy perimeter (accounts, folders, senders & subdomains):** Hide entire accounts, sensitive folders (such as Legal, HR, Finance, or Waiting), or specific senders, `@domain`, or bare domains (including subdomains) across `from`/`to`/`cc`/`bcc` — enforced uniformly across search, thread reads, overviews, waiting lists, and even mailbox unread counts. If every account is hidden, nothing is exposed.
+- **Zero raw credentials shared with agents:** Claude Desktop, Cursor, or custom local agents never see your Gmail OAuth tokens, IMAP passwords, or Windows DPAPI / Linux keyring secrets.
+- **Fail-closed privacy perimeter (accounts, folders, senders & subdomains):** Hide entire accounts, sensitive folders (Junk, Trash, and Drafts are hidden by default), or specific senders, `@domain`, or bare domains (including subdomains) across `from`/`to`/`cc`/`bcc` — enforced uniformly across search, thread reads, overviews, waiting lists, and even mailbox unread counts. If every account is hidden, nothing is exposed.
 - **Native confirmation gate on widening visibility:** Enabling MCP or broadening which accounts, folders, or senders agents can read requires an explicit native OS confirmation dialog.
 
-Enable it in **Settings › MCP**, choose what stays hidden, and point Claude Desktop, Cursor, or any MCP client at the local server:
+Enable it in **Settings › MCP Agents** (which toggles access and copies the ready-to-paste client JSON) and point Claude Desktop, Cursor, or any MCP client at the local server:
 
 ```json
 {
   "mcpServers": {
     "everybox": {
       "command": "node",
-      "args": ["C:/path/to/EveryBox/out/main/mcp-server.js"]
+      "args": ["<path-to-EveryBox>/out/main/mcp-server.js"]
     }
   }
 }
@@ -107,7 +107,7 @@ Enable it in **Settings › MCP**, choose what stays hidden, and point Claude De
   <tr>
     <td width="50%" valign="top">
       <strong>Autopilot Rules, Habit Learning &amp; Voice Personas</strong><br />
-      Plain-English AI rules with Match Preview and undo logs, background pre-drafts, 2FA auto-clean, local Habit Learning suggestions, and distinct learned writing voices for Personal, Customer, Colleague, and Executive mail.<br /><br />
+      Plain-English AI rules with Match Preview and undo logs, background pre-drafts, 2FA auto-clean, local Habit Learning suggestions, and distinct learned writing voices for Personal, Business (General), Customer, Colleague, and Executive mail.<br /><br />
       <img src="docs/screenshots/autopilot.png" alt="EveryBox Autopilot and Voice Personas" width="100%" />
     </td>
     <td width="50%" valign="top">
@@ -147,7 +147,7 @@ Ordered from EveryBox's most transformative everyday advantages to the craft det
 Combine multiple **Gmail**, **Outlook.com / Microsoft 365**, **IMAP/SMTP**, and **Classic Outlook** accounts in one calm inbox (type your email address and EveryBox finds the right way to connect, and **edit any account later without losing its mail**), then slice down to All Accounts, a single inbox, or any saved **Workspace** (`Personal`, `Company A`, `Client B`) in one click or keystroke. Focus toggles filter **Mail, Search, Today Brief, and Combined Calendar together**, while per-account colors, icons, and row tints (`gradient`, `bar`, `dot`) make it effortless to know which identity you're acting from.
 
 #### 2. Private, \$0 Extra-Cost Two-Speed AI & Learned Voice Personas
-EveryBox pairs a blazing-fast **Fast Sorter (Decision AI)** tier for post-ingest classification, priority pills, and implicit event extraction with a heavier **Writer & Assistant** tier for live-streamed drafting, vision/image-aware summaries, and multi-turn **Inbox Assistant** chat — all powered by **Ollama / LM Studio / local OpenAI-compatible servers**, your existing **Claude / Codex / Antigravity CLI** subscriptions (sandboxed with tools disabled), or your own API keys (Anthropic, Gemini, OpenAI, Grok). Scan your sent mail locally to build distinct **Voice Personas** (`Personal`, `Business`, `Customer`, `Colleague`, `Executive`, `Custom`) with 1-click sample previews so replies actually sound like you.
+EveryBox pairs a blazing-fast **Fast Sorter (Decision AI)** tier for post-ingest classification, priority pills, and implicit event extraction with a heavier **Writer & Assistant** tier for live-streamed drafting, vision/image-aware summaries, and multi-turn **Inbox Assistant** chat — all powered by **Ollama / LM Studio / local OpenAI-compatible servers**, your existing **Claude / Codex / Antigravity CLI** subscriptions (sandboxed with tools disabled), or your own API keys (Anthropic, Gemini, OpenAI, Grok). Scan your sent mail locally to build distinct **Voice Personas** (`Personal`, `Business (General)`, `Business · Customer`, `Business · Colleague`, `Business · Executive`) with 1-click sample previews so replies actually sound like you.
 
 #### 3. Built-In MCP Prompt-Injection Firewall for AI Agents
 Put a local security boundary between untrusted email/calendar data and AI agents like **Claude Desktop**, **Cursor**, or custom MCP workflows. Runs strictly read-only against local SQLite with **zero send or delete tools**, wraps every untrusted surface (bodies, subjects, senders, attachments, and calendar titles/locations) in per-call randomized `<email_content_…>` tags, enforces fail-closed account, folder, and sender/domain/subdomain redaction across every query and count, keeps raw OAuth/IMAP credentials off your agents, and gates visibility changes behind a native OS confirmation dialog.
@@ -165,10 +165,10 @@ Stop filing the same receipts, notifications, and newsletters by hand. Describe 
 Switch between **EveryBox**, **Classic Outlook** (ribbon, Favorites, Focused/Other split), and **Gmail** desktop shells in one click — paired with 5 WCAG-calibrated themes (`Light`, `Paper`, `Dark`, `Black (OLED)`, `Graphite`) and matched Windows titlebar chrome. Bridge live **Classic Outlook Desktop** stores via Windows COM/MAPI, import local *"Calendar (This computer only)"* folders without duplicates, and keep legacy IMAP hosts (Network Solutions, GoDaddy, Fastmail, cPanel) fast and offline-ready.
 
 #### 8. Local-First Speed, Offline Durability & Instant Mail Arrival
-Engineered to feel instantaneous even on large, multi-year mailboxes: ~1-second cold startup, local SQLite + FTS5 full-text and natural-language search (`"pdf from maya last week"`), overflow-free message table layout (bodies stored last so folder listing never churns disk), zero-dependency virtualized `ThreadList`, granular UI topic updates, and isolated per-pane React error boundaries (`Reload pane` recovery). **IMAP IDLE push** and configurable Gmail polling bring new mail in fast, while a persistent SQLite **remote mutation outbox**, IMAP `UIDVALIDITY` reconciliation, Windows sleep/wake recovery, and 1-click **Reconnect / Retry** sync health keep every action reliable.
+Engineered to feel instantaneous even on large, multi-year mailboxes: ~1-second cold startup, local SQLite + FTS5 full-text and natural-language search (`"pdf from maya last week"`), dedicated `message_bodies` table (keeping message bodies off folder-listing scans), zero-dependency virtualized `ThreadList`, granular UI topic updates, and isolated per-pane React error boundaries (`Reload pane` recovery). **IMAP IDLE push** and configurable Gmail and Microsoft polling bring new mail in fast, while a persistent SQLite **remote mutation outbox**, IMAP `UIDVALIDITY` reconciliation, Windows sleep/wake recovery, and 1-click **Reconnect / Retry** sync health keep every action reliable.
 
 #### 9. Commercial-Grade Privacy & Anti-Phishing Protection
-All synced mail, calendar events, Habit Learning profiles, and search indexes stay on your machine (`%APPDATA%\everybox\`, or `~/.config/everybox/` on Linux), with credentials encrypted via Windows **DPAPI** or the Linux desktop keyring (`Electron safeStorage`) and Android Keystore / SQLCipher on mobile. Ships with Shadow-DOM sanitized HTML email rendering, tracking-pixel stripping, default remote-image blocking with a revocable **Trusted Image Senders** list, `Opens <host>` link tooltips with `userinfo@host` anti-phishing blocking, scam and lookalike sender warnings, Mark-of-the-Web protected attachment opening, and native confirmation gates before destructive actions or switching to cloud/CLI AI.
+All synced mail, calendar events, Habit Learning profiles, and search indexes stay on your machine (`%APPDATA%\everybox\`, or `~/.config/everybox/` on Linux with `0700`/`0600` POSIX permissions), with credentials encrypted via Windows **DPAPI** or the Linux desktop keyring (`Electron safeStorage`) and Android Keystore / SQLCipher on mobile. Ships with Shadow-DOM sanitized HTML email rendering, tracking-pixel stripping, default desktop remote-image blocking with a revocable **Trusted Image Senders** list, `Opens <host>` link tooltips with `userinfo@host` anti-phishing blocking, scam and lookalike sender warnings, Mark-of-the-Web protected attachment opening, signed Linux `.deb.sig` updates, AI rate/daily caps with redirect blocking, and native confirmation gates before destructive actions or switching to cloud/CLI AI.
 
 #### 10. High-Velocity Daily Triage & Everyday Craft
 Turn a 45-minute morning inbox slog into 5 calm minutes: **Today Brief**, full-window keyboard **Triage** (`E` Archive · `H` Snooze · `R` Reply · `J` Next), People vs. Updates split, **1-click 2FA code copy pills** with auto-clean, conditional **"Only If No Reply"** follow-up reminders, **Snooze**, **Undo Send**, **Send Later**, reusable **Snippets** (`Ctrl+Shift+S`), **writing in the reading pane or a floating window**, a Gmail-style **minimize-to-bottom Composer dock** with SQLite autosave and synced-draft editing/sending across desktop and mobile, **conversations that open with the newest email on top**, pop-out thread windows, multi-select (`Ctrl/Cmd+Click`, `Shift+Click`, `Shift+Arrow`), per-message folder tags in multi-folder conversations, draggable pane splitters, 1-click Subscriptions Unsubscribe, customizable shortcuts, and a built-in **Stable / Main in-app updater**.
@@ -183,7 +183,7 @@ Turn a 45-minute morning inbox slog into 5 calm minutes: **Today Brief**, full-w
 | **Multi-Entity Founder / Fractional Exec** | Create Workspaces (`Ctrl+1` Personal, `Ctrl+2` Company A, `Ctrl+3` Client B). Toggle one account or any subset and watch both your inbox and combined calendar filter instantly. Match **Voice Personas** to each role so replies always strike the right tone. |
 | **Classic Outlook Escape Hatch** | Switch the UI shell to **Classic Outlook**, bridge live Classic Outlook Desktop stores or import local *"Calendar (This computer only)"* folders in 1 click via Windows COM/MAPI, and keep IMAP accounts fast and offline-ready. |
 | **5-Minute Morning Triage** | Let the **Fast Sorter** tag priority threads and pre-draft replies that need a human response. Scan **Today Brief**, copy 2FA codes in one click, click **Start triage** for keyboard triage, and add implicit meeting dates to your calendar with a single click. |
-| **Local-AI & Privacy Purist** | Point EveryBox at local Ollama / LM Studio or connect your existing **Claude / Codex / Antigravity CLI** subscription for \$0 extra API cost. Remote images and trackers stay blocked by default, deceptive `userinfo@host` links are blocked, and expired 2FA codes auto-clean. |
+| **Local-AI & Privacy Purist** | Point EveryBox at local Ollama / LM Studio or connect your existing **Claude / Codex / Antigravity CLI** subscription for \$0 extra API cost. Remote images and trackers stay blocked by default on desktop, deceptive `userinfo@host` links are blocked, and expired 2FA codes auto-clean. |
 | **Desk-to-Pocket Android Workflow** | Pair your Android phone or tablet by scanning one QR code in **Settings › Phone Sync**. Triage on the train, RSVP to meetings with live cross-account conflict warnings, search your entire desktop archive, or ask your desktop's private AI from your phone. |
 
 ---
@@ -215,7 +215,7 @@ Everything else is in the [changelog](CHANGELOG.md).
 - *(Optional)* **Ollama** or **LM Studio** for 100% local AI inference
 
 ### Run Locally
-```powershell
+```sh
 git clone https://github.com/SmelterLabs/EveryBox.git
 cd EveryBox
 npm install
@@ -223,7 +223,7 @@ npm run dev
 ```
 
 ### Build & Package
-```powershell
+```sh
 npm run typecheck  # TypeScript check (main + renderer)
 npm test           # Vitest suite
 npm run build      # Production build -> out/
@@ -239,15 +239,16 @@ Or double-click `launch-everybox.bat` after building to launch the production El
 
 | Shortcut | Action |
 | :--- | :--- |
+| `?` | Open Keyboard Shortcuts help modal |
 | `Ctrl+K` | Open Command Palette |
 | `Ctrl+1..9` | Switch saved Workspaces (coupled Mail + Calendar focus) |
 | `E` · `H` · `R` · `J` · `Esc` | In full-window Triage (open it with **Start triage** in Today Brief or from the Command Palette): Archive · Snooze · Reply · Next · Exit |
 | `J` / `K` | Navigate threads up / down |
-| `Ctrl+Click` / `Shift+Click` | Multi-select or range-select threads (plus `Shift+Arrow`) |
+| `Ctrl+Click` / `Shift+Click` | Multi-select or range-select threads (plus `Shift+Arrow` and `Ctrl+A` in EveryBox) |
 | `Ctrl+Shift+S` | Insert Snippet while composing |
 | `Shift+Delete` | Permanently delete selected thread(s); in Gmail accounts, move them to Trash |
 
-*(Every shortcut is customizable in **Settings › Shortcuts** to match your Gmail or Outlook muscle memory.)*
+*(Every shortcut is customizable in **Settings › Shortcut Keys** to match your Gmail or Outlook muscle memory.)*
 
 ---
 
@@ -255,7 +256,7 @@ Or double-click `launch-everybox.bat` after building to launch the production El
 
 - **Android Companion Play Store Release & Direct-Account Polish** — expanding direct on-device attachment and calendar support alongside the full desktop-parity Companion Bridge (`apps/mobile`)
 - **macOS Desktop & iOS Companion Apps** — built on the same `@everybox/shared` core with native platform ergonomics
-- **Standalone Calendar Providers** — Apple iCloud, Fastmail, Yahoo, Zoho, and decoupled CalDAV/ICS feeds
+- **Calendar-Only Standalone Providers** — adding Apple iCloud, Fastmail, Yahoo, Zoho, or CalDAV/ICS calendars without linking a mail account (two-way CalDAV and read-only ICS feeds are already supported on linked mail accounts)
 - **Code-Signed Public Releases & Verified OAuth Clients**
 
 ---
@@ -265,7 +266,7 @@ Or double-click `launch-everybox.bat` after building to launch the production El
 - [User Guide](USER-GUIDE.md) — Connecting accounts, Classic Outlook import, Workspaces, Phone Sync, shortcuts, and AI setup
 - [Feature Map](FEATURE-MAP.md) — Complete capability index grouped by workflow with source and test links
 - [Changelog](CHANGELOG.md) — Release history and latest additions
-- [Technical Guide](TECHNICAL-GUIDE.md) — Architecture, SQLite/FTS5 storage, DPAPI & security boundaries, IPC, and build commands
+- [Technical Guide](TECHNICAL-GUIDE.md) — Architecture, SQLite/FTS5 storage, OS credential storage & security boundaries, IPC, and build commands
 - [Product Spec](PRODUCT.md) — Product vision, positioning, principles, and constraints
 - [Design System](DESIGN.md) — Visual language, 5 themes, typography, and layout details
 - [Android Architecture](docs/mobile/ARCHITECTURE.md) & [Android Design Spec](docs/mobile/ANDROID-DESIGN-SPEC.md)

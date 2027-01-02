@@ -6,8 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **Signed Linux updates & tighter POSIX permissions:** Linux `.deb` updates now verify a detached ECDSA P-256 signature (`.deb.sig`) in addition to package name and SHA-256 before installing via `pkexec`, and user-data directories and SQLite files on Linux are tightened to `0700`/`0600`.
+- **Desktop & Android AI caps and redirect blocking:** Added interactive cloud call ceilings (30/min and 2,000/day on desktop; 15/min and 500/day on Android), default output-token and response-size caps, and `3xx` redirect blocking across desktop and Android AI/remote requests.
+- **Mobile Companion Bridge & Android release hardening:** Added per-device upload isolation, scheduled-attachment overwrite/discard guards (`HTTP 409`), per-device rate limits on AI, destructive, and failed-auth bridge routes, `https://`-only unsubscribe enforcement, externalized Android release signing, and R8 minification.
+
 ### Changed
 - **Conversations on Android open with the newest email on top:** The phone and tablet now show a conversation the way the computer does: the newest email in a card with its account's color, the three before it below as short previews with **Show more**, and everything older in an **Older** tile, with deleted email in an **In Trash** tile. Everyone has their own color, quoted text waits behind **Show quoted text**, and the **earlier** button jumps past a long email.
+- **Single-message emails start with quoted or forwarded content expanded:** Conversations with only one visible message (such as a forwarded email or standalone reply) now start with quoted or forwarded content expanded across all three desktop looks and Triage, keeping the `...` button to fold it away.
 
 ### Added
 - **Spam and Not spam that remember the sender:** **Spam** moves an email to Junk and sends new mail from that company there too, in all your accounts. **Not spam** brings it back and keeps mail proven to be from that sender out of Junk. A scam your mail provider caught using your bank's name blocks only the fakes, not the bank. Both have **Undo**, work on the computer and on Android, and can be reviewed under **Settings › Privacy › Spam senders**.
@@ -49,6 +55,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Settings › Accounts stays up to date after connecting, editing, and removing:** Connecting an account in Settings now scrolls the connection checks into view and announces them; removing an account clears its **Connected** card, **Edit** button, saved-edit checks, and contact-import offer right away; the **Connected** card is shown once so opening **Add an account** later starts at the email address question; and clicking **Open account settings** on an already-connected message clears the message and add form while opening that account's settings at its top with focus inside it.
 - **Switching themes stays on Appearance › Themes:** Choosing EveryBox, Outlook Classic, or Gmail in **Settings › Appearance › Themes** no longer jumps back to **Accounts**.
 - **Clearer messages for Classic Outlook, calendars, and Google sign-in:** Computers without Classic Outlook now explain that Classic Outlook is not installed (and that the new Outlook app cannot be read that way) with a **Sign in with Microsoft instead** button, and other Classic Outlook errors are translated into plain English; calendar checks now look up the server name before asking for a separate calendar password (naming misspelled servers and explaining when an existing server belongs to another provider) and show "Leave empty to keep the current one" only when a calendar password is actually stored; and the Google sign-in note now explains why Google shows its warning, what EveryBox can and cannot see, that your password is typed only at Google, and links to the [privacy policy](PRIVACY.md) before telling you what to click.
+- **Message headers stay readable in a narrow pane:** In the EveryBox look, long sender and subject headers wrap cleanly when the reading pane is narrow.
 
 ### Changed
 - **A conversation opens with its newest email on top:** The newest message comes first in a card with its account's color, the three before it follow in slimmer cards, and everything older waits in an **Older** stack that takes one tile until you open it. Messages in Trash get their own **In Trash** stack instead of a line each. Everyone has their own color, your own messages are blue, and long earlier emails show their first lines with **Show more** (which also reveals quoted text and a signature you have already seen). Unread messages never go into the stack, and drafts stay at the top. This is the EveryBox look; Gmail and Outlook Classic keep their own order.
@@ -81,7 +88,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Mail sent hours after it was written shows when it arrived:** In IMAP accounts, a newsletter written at 4:41 AM and delivered at 7:04 PM was listed under 4:41 AM, below mail you had already seen, and could look like a deleted message coming back. It is now listed at the time it arrived, as in Gmail, Microsoft and Outlook accounts. Mail already in EveryBox keeps its old time.
 - **Unsubscribe links work in IMAP accounts:** EveryBox never found the unsubscribe link in IMAP mail, so those mailing lists were missing from **Subscriptions** and could be listed under **People**. New mail from a list now appears in **Subscriptions** and under **Updates**.
 
-## [0.7.0] - 2026-12-31
+## [0.7.0] - 2026-12-30
 
 ### Added
 - **Sign in with Google works right away:** Connect Gmail and Google Calendar with one sign-in on Google's own page. Creating your own Google credentials first is no longer needed; if you already use your own, they keep working. Google has not reviewed EveryBox yet, so it shows a warning before you continue, and the sign-in screen explains what to click.
@@ -112,6 +119,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Android performance:** Added local contact, poll, sender-verdict, and list indexes; faster Wi-Fi-to-VPN companion failover; incremental companion and calendar sync; batched Microsoft actions; faster WebView document preparation; and fixed a runaway resize loop on full-viewport HTML emails.
 
 ### Fixed
+- **Classic Outlook moves no longer fail on mail already in the target folder:** Moving a conversation when one of its messages is already in the destination folder now succeeds cleanly instead of erroring.
 - **Drafts match your mail server:** A draft that could not be uploaded was kept on the computer without a word, and stayed listed even after the email was sent from another app. It is now marked **Only on this computer**, EveryBox says so when it saves one, and it goes away once the same email is in **Sent**.
 - **IMAP mail is no longer stored twice:** After an earlier update, some messages were stored a second time and could show up twice in a conversation, drafts included. The extra copies are removed at the next sync. Nothing changes on the mail server.
 - **A sent message no longer comes back as unsent:** When Outlook or a mail server took too long to confirm a message, EveryBox reopened it as if it had failed, and closing it saved a draft of mail that had already gone out. EveryBox now looks in **Sent** first and reports it as sent when it is there. If it still cannot tell, it says the message may have been sent. The text of a message on its way out is no longer restored into a new reply either.
@@ -168,8 +176,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Phone Sync folder and move support:** The desktop bridge lists, creates, renames and deletes custom folders for a paired phone, moves conversations to any folder or another shared account, and includes each message's folder in synced conversations.
 - **Dates and weeks that follow your region:** The calendar, Today view, mail list and assistant write dates and times the way your Windows region does, and weeks start on your region's first day. **Settings › Appearance** has the date format and the first day of the week; the Android app has the first day and the hour style under **Settings → Calendar**. If you already use EveryBox, your dates and Sunday week start stay as they are until you change them.
 - **Working days and hours:** Choose which days and times the assistant offers when you ask for free time, in **Settings › Appearance**. It starts as Monday to Friday, 9 to 5.
+- **Automatic conversation selection & advance on delete:** Wide desktop layouts (EveryBox at `720px+`, Outlook Classic, and Gmail split-pane) and Android medium/wide tablet layouts open the top conversation automatically and advance to the next conversation after deleting or archiving; desktop adds **When Switching Accounts** (`Newest Email`, `Last Viewed Email`, or `Inbox Home`) in **Settings › Appearance**.
+- **Resizable list/reader splitters:** Drag the divider between the message list and reading pane on desktop (all three shells) and Android tablets to resize them, or double-click / double-tap it to reset to the default width.
+- **Per-message folder tags on desktop:** Messages outside the active folder show a small folder pill in multi-folder conversations on desktop as well as Android.
 
 ### Fixed
+- **Sending and editing synced drafts on desktop and Android:** Drafts synced from mail providers can be sent directly or edited and sent without losing headers or formatting.
+- **Android email images:** Standalone Android loads remote images by default and syncs its image policy and trusted-sender list with a paired desktop; HTML background/`srcset` images and inline `cid:` images now render reliably.
+- **Answer meeting invites and remove cancelled meetings across all accounts:** Real Accept/Maybe/Decline RSVPs and cancelled-meeting removal work across Gmail, IMAP, and Classic Outlook.
+- **Eliminated main-thread UI freezes:** Moved blocking SQLite writes and Companion Bridge I/O off the main thread so the window stays responsive during sync.
+- **Updater compares against the running build:** On the `Main` channel, update checks compare against the running build's commit rather than the git checkout on disk, surfacing a restart-required state when a rebuild is already waiting.
 - **Deleting an email in its own window closes the window:** Undo moves to the main window and puts the email back in its original folder. The window stays open if the delete fails or a reply is in progress there. Deleting an email opened from Trash in its own window now asks first, as the main window does.
 - **Claude with your own API key works again:** The default model, Claude Sonnet 4.5, was retired by Anthropic. EveryBox now uses Claude Sonnet 5.6, and a saved setting that still names the retired model is moved automatically.
 - **No more blank or cut-off answers from newer Claude models:** EveryBox reads the answer correctly when Claude thinks first, leaves room for it, and shows a clear message if Claude declines or returns nothing.
