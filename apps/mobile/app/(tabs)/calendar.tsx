@@ -9,10 +9,13 @@ import {
   CalendarPlus,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Copy,
   Layers,
   Lock,
+  Mail,
   MapPin,
+  Paperclip,
   Pencil,
   Plus,
   Settings,
@@ -24,7 +27,14 @@ import {
 } from 'lucide-react-native'
 import { useAccountScope } from '../../src/store/useWorkflowStore'
 import { accountInScope } from '../../src/data/workflowLogic'
-import { getThemeTokens, hexToRgba } from '@everybox/shared'
+import { offerCompose } from '../../src/data/composeHandoff'
+import {
+  buildEmailAttendeesDraft,
+  buildMeetingPrepDossier,
+  getThemeTokens,
+  hexToRgba,
+  type MeetingPrepAttachment
+} from '@everybox/shared'
 import { checkMailQuietly, syncCalendarsQuietly, useFirstDayOfWeek, useMobileStore } from '../../src/store/useMobileStore'
 import type { MobileCalendarItem } from '../../src/data/demoData'
 import {
@@ -116,6 +126,77 @@ export default function CombinedCalendarScreen() {
   )
 
   const theme = getThemeTokens(themeId)
+
+  const selectedMeetingPrep = useMemo(() => {
+    if (!selectedEvent) return null
+    const scopedThreads = threads.filter((t) => accountInScope(t.accountId, focusAccountId, accountScope))
+    const scopedPastEvents = calendarEvents.filter((ev) =>
+      accountInScope(ev.accountId, focusAccountId, accountScope)
+    )
+    const candidateAttachments: MeetingPrepAttachment[] = []
+    for (const t of scopedThreads) {
+      for (const m of t.messages) {
+        if (!m.attachments || m.attachments.length === 0) continue
+        for (let idx = 0; idx < m.attachments.length; idx++) {
+          const att = m.attachments[idx]
+          candidateAttachments.push({
+            id: att.id || `${m.id}-att-${idx}`,
+            messageId: m.id,
+            threadId: t.id,
+            accountId: t.accountId,
+            accountColor: t.accountColor,
+            filename: att.filename,
+            mimeType: att.mimeType || 'application/octet-stream',
+            size: att.size || 0,
+            date: t.lastMessageAt,
+            senderEmail: m.fromEmail || t.latestFrom.email,
+            senderName: m.fromName || t.latestFrom.name,
+            threadSubject: t.subject
+          })
+        }
+      }
+    }
+    return buildMeetingPrepDossier({
+      event: selectedEvent.primary,
+      ownAccountEmails: accounts.map((a) => a.email),
+      candidateThreads: scopedThreads.map((t) => ({
+        id: t.id,
+        accountId: t.accountId,
+        accountColor: t.accountColor,
+        accountIcon: t.accountIcon,
+        accountEmail: t.accountEmail,
+        subject: t.subject,
+        snippet: t.snippet,
+        participants: [
+          t.latestFrom,
+          ...t.messages.flatMap((m) => [
+            { name: m.fromName, email: m.fromEmail },
+            ...(m.toAddresses || []).map((a) => ({ name: a.name || '', email: a.email })),
+            ...(m.ccAddresses || []).map((a) => ({ name: a.name || '', email: a.email }))
+          ])
+        ],
+        latestFrom: t.latestFrom,
+        lastMessageAt: t.lastMessageAt,
+        messageCount: t.messageCount,
+        isRead: t.isRead,
+        hasAttachments: t.hasAttachments,
+        folderRole: t.folderRole
+      })),
+      candidateAttachments,
+      candidatePastEvents: scopedPastEvents,
+      maxThreads: 4,
+      maxAttachments: 4,
+      maxPastMeetings: 2
+    })
+  }, [selectedEvent, accounts, threads, calendarEvents, focusAccountId, accountScope])
+
+  const selectedEmailDraft = useMemo(() => {
+    if (!selectedEvent) return null
+    return buildEmailAttendeesDraft(
+      selectedEvent.primary,
+      accounts.map((a) => a.email)
+    )
+  }, [selectedEvent, accounts])
   // Recomputed when the screen is shown on a new day
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const today = useMemo(() => startOfDay(Date.now()), [todayKey])
@@ -941,6 +1022,135 @@ export default function CombinedCalendarScreen() {
                 </ScrollView>
               )}
 
+              {selectedMeetingPrep &&
+                (selectedMeetingPrep.recentThreads.length > 0 ||
+                  selectedMeetingPrep.attachments.length > 0 ||
+                  selectedMeetingPrep.pastMeetings.length > 0 ||
+                  Boolean(selectedEmailDraft)) && (
+                  <View
+                    style={[
+                      styles.prepCard,
+                      { backgroundColor: theme.bgMain, borderColor: theme.borderSubtle }
+                    ]}
+                  >
+                    <View style={styles.prepHeaderRow}>
+                      <Text numberOfLines={1} style={[styles.prepHeading, { color: theme.textMuted }]}>
+                        MEETING PREP · {selectedMeetingPrep.summaryLine}
+                      </Text>
+                      {selectedEmailDraft && (
+                        <Pressable
+                          onPress={() => {
+                            const draft = selectedEmailDraft
+                            const evAccountId = selectedEvent.primary.accountId
+                            setSelectedEvent(null)
+                            offerCompose({ accountId: evAccountId, body: draft.body })
+                            router.push({
+                              pathname: '/compose',
+                              params: { to: draft.to, subject: draft.subject }
+                            })
+                          }}
+                          accessibilityRole="button"
+                          style={[
+                            styles.prepEmailBtn,
+                            { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }
+                          ]}
+                        >
+                          <Mail size={12} color={theme.accent} />
+                          <Text style={[styles.prepEmailBtnText, { color: theme.textPrimary }]}>
+                            Email attendees
+                          </Text>
+                        </Pressable>
+                      )}
+                    </View>
+                    {selectedMeetingPrep.recentThreads.map((t) => (
+                      <Pressable
+                        key={t.id}
+                        onPress={() => {
+                          setSelectedEvent(null)
+                          router.push({ pathname: '/thread/[id]', params: { id: t.id } })
+                        }}
+                        accessibilityRole="button"
+                        style={[styles.prepThreadRow, { borderColor: theme.borderSubtle }]}
+                      >
+                        <View style={[styles.occDot, { backgroundColor: t.accountColor }]} />
+                        <View style={{ flex: 1 }}>
+                          <View style={styles.prepTitleRow}>
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.prepThreadSubject,
+                                { color: theme.textPrimary, fontWeight: t.isRead ? '500' : '700', flex: 1 }
+                              ]}
+                            >
+                              {t.subject}
+                            </Text>
+                            {t.waitingOnYou && (
+                              <Text
+                                style={[
+                                  styles.prepWaitingBadge,
+                                  { backgroundColor: theme.amberSoft, color: theme.amber }
+                                ]}
+                              >
+                                Awaiting reply
+                              </Text>
+                            )}
+                          </View>
+                          {Boolean(t.snippet) && (
+                            <Text numberOfLines={1} style={[styles.prepThreadSnippet, { color: theme.textSecondary }]}>
+                              {t.snippet}
+                            </Text>
+                          )}
+                        </View>
+                      </Pressable>
+                    ))}
+                    {selectedMeetingPrep.attachments.length > 0 && (
+                      <View style={[styles.prepSubSection, { borderColor: theme.borderSubtle }]}>
+                        <View style={styles.prepSubLabelRow}>
+                          <Paperclip size={11} color={theme.textMuted} />
+                          <Text style={[styles.prepSubLabel, { color: theme.textMuted }]}>
+                            Shared files ({selectedMeetingPrep.attachments.length})
+                          </Text>
+                        </View>
+                        <View style={styles.prepChipWrap}>
+                          {selectedMeetingPrep.attachments.map((att) => (
+                            <Pressable
+                              key={att.id}
+                              onPress={() => {
+                                setSelectedEvent(null)
+                                router.push({ pathname: '/thread/[id]', params: { id: att.threadId } })
+                              }}
+                              accessibilityRole="button"
+                              style={[
+                                styles.prepFileChip,
+                                { backgroundColor: theme.bgElevated, borderColor: theme.borderStrong }
+                              ]}
+                            >
+                              <Paperclip size={11} color={theme.accent} />
+                              <Text numberOfLines={1} style={[styles.prepFileText, { color: theme.textPrimary }]}>
+                                {att.filename}
+                              </Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      </View>
+                    )}
+                    {selectedMeetingPrep.pastMeetings.length > 0 && (
+                      <View style={[styles.prepPastRow, { borderColor: theme.borderSubtle }]}>
+                        <Clock size={11} color={theme.textMuted} />
+                        <Text numberOfLines={1} style={[styles.prepPastText, { color: theme.textSecondary }]}>
+                          Last met:{' '}
+                          {selectedMeetingPrep.pastMeetings
+                            .map(
+                              (pm) =>
+                                `${new Date(pm.startAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} (${pm.title})`
+                            )
+                            .join(' · ')}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                )}
+
               {selectedMeeting && (
                 <View style={[styles.sheetActions, { marginTop: 14 }]}>
                   <Pressable
@@ -1283,5 +1493,74 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between'
   },
   modalTitle: { fontSize: 18, fontWeight: '700', flex: 1 },
-  modalDesc: { fontSize: 14, lineHeight: 21 }
+  modalDesc: { fontSize: 14, lineHeight: 21 },
+  prepCard: {
+    marginTop: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 10,
+    gap: 8
+  },
+  prepHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8
+  },
+  prepHeading: { fontSize: 11, fontWeight: '700', letterSpacing: 0.4, flex: 1 },
+  prepEmailBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 4
+  },
+  prepEmailBtnText: { fontSize: 11, fontWeight: '600' },
+  prepThreadRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 6,
+    borderTopWidth: StyleSheet.hairlineWidth
+  },
+  prepTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  prepThreadSubject: { fontSize: 13 },
+  prepWaitingBadge: {
+    fontSize: 10,
+    fontWeight: '700',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 999,
+    overflow: 'hidden'
+  },
+  prepThreadSnippet: { fontSize: 12, marginTop: 1 },
+  prepSubSection: {
+    paddingTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 6
+  },
+  prepSubLabelRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  prepSubLabel: { fontSize: 11, fontWeight: '600' },
+  prepChipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  prepFileChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    maxWidth: 200
+  },
+  prepFileText: { fontSize: 11.5, fontWeight: '500' },
+  prepPastRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth
+  },
+  prepPastText: { fontSize: 11.5, flex: 1 }
 })

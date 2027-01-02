@@ -418,6 +418,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           /** A send time the desktop keeps; set only for accounts that send through it */
           scheduleAt?: number
           sourceDraft?: SourceDraftRef
+          schedulingHoldBatchIds?: string[]
         }
         // An older version of the app stored a recipient as it was typed
         const plain = (list: string[]): string[] =>
@@ -516,6 +517,9 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           const companionDraft = sourceDraft
             ? extractCompanionDraftIds(account.id, sourceDraft.threadId, sourceDraft.messageId)
             : null
+          const companionHoldIds = (payload.schedulingHoldBatchIds || [])
+            .filter((id) => id.startsWith('desktop:'))
+            .map((id) => id.slice('desktop:'.length))
           await sendCompanionMessageWithExtras(account, {
             to: payload.to,
             cc: payload.cc,
@@ -528,6 +532,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             attachments: uploads,
             scheduleAt: payload.scheduleAt,
             requestId: item.id,
+            ...(companionHoldIds.length > 0 ? { schedulingHoldBatchIds: companionHoldIds } : {}),
             ...(companionDraft
               ? {
                   draftThreadId: companionDraft.desktopThreadId,
@@ -567,6 +572,44 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
         }
         markQueueItemComplete(item.id)
         discardPickedFiles(files)
+        if (payload.schedulingHoldBatchIds && payload.schedulingHoldBatchIds.length > 0) {
+          const sentHoldIds = payload.schedulingHoldBatchIds
+          const sentAt = Date.now()
+          void import('../store/useWorkflowStore')
+            .then(({ useWorkflowStore }) => {
+              const wf = useWorkflowStore.getState()
+              if (account.provider === 'companion') {
+                if (payload.scheduleAt) {
+                  // Desktop now owns the scheduled email and rebound its holds to scheduled:<id>.
+                  wf.dropPendingDesktopSchedulingHolds(sentHoldIds)
+                } else {
+                  wf.finalizeSchedulingHoldsOnSend({
+                    batchIds: sentHoldIds,
+                    accountId: account.id,
+                    threadId: payload.gmailThreadId
+                      ? `${account.id}::${payload.gmailThreadId}`
+                      : payload.threadId || null,
+                    subject: payload.subject,
+                    recipients: [...payload.to, ...(payload.cc || [])],
+                    sentAt
+                  })
+                }
+                void wf.refreshFromDesktop()
+              } else {
+                wf.finalizeSchedulingHoldsOnSend({
+                  batchIds: sentHoldIds,
+                  accountId: account.id,
+                  threadId: payload.gmailThreadId
+                    ? `${account.id}::${payload.gmailThreadId}`
+                    : payload.threadId || null,
+                  subject: payload.subject,
+                  recipients: [...payload.to, ...(payload.cc || [])],
+                  sentAt
+                })
+              }
+            })
+            .catch(() => undefined)
+        }
         if (sourceDraft && (isOwnDraft || account.provider === 'companion')) {
           const remaining = loadThreadMessages(sourceDraft.threadId)
           if (remaining.length <= 1) {
