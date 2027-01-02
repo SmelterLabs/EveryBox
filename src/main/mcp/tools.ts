@@ -7,6 +7,15 @@ import type { GlassmailDB } from '../db/database'
 import type { Message, ThreadSummary } from '../../shared/types'
 import { parseNaturalLanguageSearch } from '../ai/nl-search'
 import { folderNamesInside, isOpenDraft } from '../../../packages/shared/src/message-folder'
+import {
+  computeAvailabilityDays,
+  formatAvailabilityBlock,
+  getLocalTimeZone,
+  isValidTimeZone,
+  pickRecommendedSlots,
+  shortTimeZoneName
+} from '../../../packages/shared/src/availability'
+import { isPrepThreadWaitingOnYou, normalizePrepEmail } from '../../../packages/shared/src/meeting-prep'
 import { isHiddenFromAgents, isThreadHiddenFromAgents, parseLabels, type FiledMessage } from '../db/agent-visibility'
 import { NONEMPTY_BCC_SQL } from '../db/messages-layout'
 import { dedupeThreadMessages } from '../mail/threading'
@@ -63,6 +72,34 @@ export const TOOLS = [
       type: 'object',
       properties: {
         days: { type: 'number', description: 'Number of days ahead (default 7)' }
+      }
+    }
+  },
+  {
+    name: 'get_meeting_prep',
+    description:
+      'Assemble a local zero-cloud meeting prep dossier for an upcoming calendar event: recent email threads with attendees, shared attachments, and past meetings across non-hidden accounts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        event_id: { type: 'string', description: 'Calendar event ID (optional; defaults to next upcoming event or first matching query)' },
+        query: { type: 'string', description: 'Optional event title filter when event_id is omitted' },
+        days: { type: 'number', description: 'Days ahead to search when event_id is omitted (default 7)' }
+      }
+    }
+  },
+  {
+    name: 'find_free_slots',
+    description:
+      'Find conflict-free meeting slots across non-hidden calendars respecting configured working hours, without exposing event titles or attendees.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        days: { type: 'number', description: 'Days ahead to scan (1-14, default 5)' },
+        duration_minutes: { type: 'number', description: 'Meeting length in minutes (15-240, default 30)' },
+        buffer_minutes: { type: 'number', description: 'Buffer minutes before/after existing events (0-60, default 0)' },
+        timezone: { type: 'string', description: 'Optional second IANA timezone (e.g. America/New_York) for dual-timezone formatting' },
+        max_slots: { type: 'number', description: 'Maximum slots to return (1-20, default 8)' }
       }
     }
   }
@@ -187,12 +224,18 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
   const involvesHiddenPerson = (threadId: string): boolean =>
     hiddenSenders.length > 0 && hasHiddenParticipant(db.getThreadMetadata(threadId, { includeDuplicates: true })?.messages || [])
 
+  const hasHiddenEventParticipant = (e: { accountId: string; organizer?: { name?: string; email?: string }; attendees: Array<{ name?: string; email?: string }> }): boolean =>
+    hiddenSenders.length > 0 &&
+    [e.organizer, ...e.attendees].some(
+      (p) => isSenderHidden(p?.email) || Boolean(p?.name && !p.email && outlookIds.has(e.accountId))
+    )
+
   // Without meetings held with hidden people, and without times no calendar can show
   const visibleEvents = (days: number) =>
     db
       .listCalendarEvents(Date.now(), Date.now() + days * 86400_000, visibleIds)
       .filter((e) => !Number.isNaN(new Date(e.startAt).getTime()) && !Number.isNaN(new Date(e.endAt).getTime()))
-      .filter((e) => ![e.organizer, ...e.attendees].some((p) => isSenderHidden(p?.email)))
+      .filter((e) => !hasHiddenEventParticipant(e))
 
   // Listings are judged on the thread's stored messages, like read_thread: a thread is left out when a hidden
   // sender took part in any message (from/to/cc/bcc), and its subject, snippet and sender come from its newest visible message.
@@ -1006,6 +1049,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
     const events = visibleEvents(days).slice(0, 100)
     return {
       events: events.map((e) => ({
+        event_id: e.id,
         title: wrapUntrusted(e.title),
         account: e.accountEmail,
         calendar: e.calendarName ? wrapUntrusted(e.calendarName) : '',
@@ -1013,6 +1057,182 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
         end: new Date(e.endAt).toISOString(),
         location: e.location ? wrapUntrusted(e.location) : ''
       }))
+    }
+  }
+
+  if (name === 'get_meeting_prep') {
+    const eventIdArg = typeof args.event_id === 'string' ? args.event_id.trim() : ''
+    const queryArg = typeof args.query === 'string' ? args.query.trim().toLowerCase() : ''
+    let targetEvent = eventIdArg ? db.getCalendarEventById(eventIdArg) : null
+    if (eventIdArg) {
+      // Explicit event_id must never fall back to another event (prevents existence oracle)
+      const eventVisible =
+        Boolean(targetEvent) &&
+        visibleIds.includes(targetEvent!.accountId) &&
+        !hasHiddenEventParticipant(targetEvent!)
+      if (!eventVisible) return { error: 'Event not found or hidden.' }
+    } else {
+      const days = clampDays(args.days, 7)
+      const upcoming = visibleEvents(days)
+      targetEvent = queryArg
+        ? upcoming.find((e) => (e.title || '').toLowerCase().includes(queryArg)) || null
+        : upcoming[0] || null
+      if (!targetEvent) return { error: 'No matching upcoming calendar event found.' }
+    }
+
+    // Over-fetch before MCP privacy filtering so hidden items never starve visible results
+    const dossier = db.getMeetingPrep(targetEvent!.id, {
+      accountIds: visibleIds,
+      maxThreads: 32,
+      maxAttachments: 32,
+      maxPastMeetings: 16
+    })
+    if (!dossier) return { error: 'Event not found or hidden.' }
+
+    // Filter every thread through the exact same MCP privacy rules as search_mail/read_thread
+    const visibleThreadMap = new Map<string, ThreadSummary>()
+    if (dossier.recentThreads.length > 0) {
+      const candidateSummaries = dossier.recentThreads
+        .map((t) => db.getThreadMetadata(t.id))
+        .filter((t): t is NonNullable<typeof t> => Boolean(t))
+      for (const vt of filterVisible(candidateSummaries)) {
+        visibleThreadMap.set(vt.id, vt)
+      }
+    }
+    const safeThreads = dossier.recentThreads
+      .filter((t) => visibleThreadMap.has(t.id))
+      .slice(0, 6)
+    const safeThreadIds = new Set(safeThreads.map((t) => t.id))
+
+    // Verify each attachment's owning message is itself visible (never hidden folder, label, draft, or hidden participant)
+    const visibleMessageIds = new Set<string>()
+    if (safeThreadIds.size > 0) {
+      const msgsByThread = db.getMessagesMetadataByThreadIds(Array.from(safeThreadIds))
+      for (const msgs of msgsByThread.values()) {
+        for (const m of msgs) {
+          if (!isMessageHidden(m) && !m.isDraft && !hasHiddenParticipant([m])) {
+            visibleMessageIds.add(m.id)
+          }
+        }
+      }
+    }
+    const safeAttachments = dossier.attachments
+      .filter(
+        (a) =>
+          safeThreadIds.has(a.threadId) &&
+          visibleMessageIds.has(a.messageId) &&
+          !isSenderHidden(a.senderEmail)
+      )
+      .slice(0, 8)
+
+    const safePastMeetings = dossier.pastMeetings
+      .filter((pm) => {
+        const full = db.getCalendarEventById(pm.id)
+        if (!full || !visibleIds.includes(full.accountId)) return false
+        return !hasHiddenEventParticipant(full)
+      })
+      .slice(0, 4)
+
+    const ownEmails = new Set(
+      db
+        .listAccounts()
+        .map((a) => normalizePrepEmail(a.email))
+        .filter(Boolean)
+    )
+    const safeAttendees = dossier.attendees.filter((a) => !isSenderHidden(a.email))
+
+    return {
+      event_id: targetEvent!.id,
+      title: wrapUntrusted(targetEvent!.title),
+      account: targetEvent!.accountEmail,
+      start: new Date(targetEvent!.startAt).toISOString(),
+      end: new Date(targetEvent!.endAt).toISOString(),
+      attendees: wrapPeople(safeAttendees.map((a) => ({ name: a.name, email: a.email }))),
+      recent_threads: safeThreads.map((t) => {
+        const vt = visibleThreadMap.get(t.id)!
+        return {
+          thread_id: t.id,
+          account: vt.accountEmail,
+          subject: wrapUntrusted(vt.subject),
+          snippet: wrapUntrusted(vt.snippet),
+          date: new Date(vt.lastMessageAt).toISOString(),
+          unread: !vt.isRead,
+          waiting_on_you: isPrepThreadWaitingOnYou(vt, ownEmails)
+        }
+      }),
+      attachments: safeAttachments.map((a) => ({
+        thread_id: a.threadId,
+        filename: wrapUntrusted(a.filename),
+        mimeType: wrapUntrusted(a.mimeType),
+        size: a.size,
+        from: wrapPeople([{ name: a.senderName, email: a.senderEmail }])
+      })),
+      past_meetings: safePastMeetings.map((pm) => ({
+        event_id: pm.id,
+        title: wrapUntrusted(pm.title),
+        calendar: wrapUntrusted(pm.calendarName),
+        start: new Date(pm.startAt).toISOString()
+      }))
+    }
+  }
+
+  if (name === 'find_free_slots') {
+    const days = Math.max(1, Math.min(14, Math.round(Number(args.days) || 5)))
+    const durationMinutes = Math.max(15, Math.min(240, Math.round(Number(args.duration_minutes) || 30)))
+    const bufferMinutes = Math.max(0, Math.min(60, Math.round(Number(args.buffer_minutes) || 0)))
+    const maxSlots = Math.max(1, Math.min(20, Math.round(Number(args.max_slots) || 8)))
+    const rawTz = typeof args.timezone === 'string' ? args.timezone.trim() : ''
+    if (rawTz && !isValidTimeZone(rawTz)) {
+      return { error: `Invalid IANA timezone: ${rawTz}` }
+    }
+    const nowMs = Date.now()
+    const rangeEndAt = nowMs + days * 86_400_000
+    const bufferMs = bufferMinutes * 60_000
+    const visibleCalendarAccounts = db
+      .listAccounts()
+      .filter((a) => visibleIds.includes(a.id) && a.isEnabled && a.calendarEnabled !== false)
+    const visibleCalendarIds = visibleCalendarAccounts.map((a) => a.id)
+    // Strictly compute over visible calendar-enabled accounts and non-hidden participants, padded by bufferMs
+    const events =
+      visibleCalendarIds.length === 0
+        ? []
+        : db
+            .listCalendarEvents(nowMs - bufferMs, rangeEndAt + bufferMs, visibleCalendarIds)
+            .filter((e) => !Number.isNaN(new Date(e.startAt).getTime()) && !Number.isNaN(new Date(e.endAt).getTime()))
+            .filter((e) => !hasHiddenEventParticipant(e))
+    const ownEmails = visibleCalendarAccounts.map((a) => a.email).filter(Boolean)
+    const dayGroups = computeAvailabilityDays(events, {
+      rangeStartAt: nowMs,
+      rangeEndAt,
+      durationMinutes,
+      nowMs,
+      workingHours: settings.workingHours,
+      bufferMinutes,
+      maxDays: days,
+      includeDaysOff: false,
+      ownAccountEmails: ownEmails
+    })
+    const primaryTz = getLocalTimeZone()
+    const secondaryTz = rawTz && rawTz !== primaryTz ? rawTz : undefined
+    const recommended = pickRecommendedSlots(dayGroups, Math.min(3, maxSlots))
+    const flatSlots = dayGroups.flatMap((d) => d.slots).slice(0, maxSlots)
+    const formatted = formatAvailabilityBlock(recommended, {
+      primaryTimeZone: primaryTz,
+      secondaryTimeZone: secondaryTz
+    })
+    return {
+      timezone: primaryTz,
+      timezone_label: shortTimeZoneName(nowMs, primaryTz),
+      secondary_timezone: secondaryTz ?? null,
+      duration_minutes: durationMinutes,
+      buffer_minutes: bufferMinutes,
+      days_scanned: days,
+      slots: flatSlots.map((s) => ({
+        start: new Date(s.startAt).toISOString(),
+        end: new Date(s.endAt).toISOString(),
+        day: s.dayKey
+      })),
+      recommended_text: formatted.text
     }
   }
 

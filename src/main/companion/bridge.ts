@@ -21,6 +21,7 @@ import type {
   ImplicitCalendarEvent,
   ParsedSearchQuery,
   Reminder,
+  SchedulingHoldBatch,
   Workspace,
   SendEmailPayload,
   ThreadSummary
@@ -33,6 +34,7 @@ import { parseSenderRules } from '../../../packages/shared/src/sender-rules'
 import { stripHiddenCharacters } from '../../../packages/shared/src/classifier'
 import { getInviteCardActions } from '../../../packages/shared/src/invite-actions'
 import { isOpenDraft } from '../../../packages/shared/src/message-folder'
+import { MAX_SCHEDULING_HOLD_SLOTS } from '../../../packages/shared/src/scheduling-holds'
 import { parseSendEmailPayload } from '../security/ipc-input'
 import { parseAutopilotRule } from '../security/guards'
 import { threadUnsubscribeMessage } from '../db/unsubscribe'
@@ -934,6 +936,39 @@ export class CompanionBridge {
       const thread = r.threadId ? this.db.getThreadMetadata(r.threadId) : null
       return !thread || !this.isWithheld(thread)
     })
+  }
+
+  /** Live, sent scheduling hold batches belonging to accounts shared with the phone. */
+  private sharedSchedulingHolds(): SchedulingHoldBatch[] {
+    if (typeof this.db.listActiveReconciledSchedulingHolds !== 'function') return []
+    const shared = this.sharedAccountIds()
+    if (shared.length === 0) return []
+    const hidden = this.hiddenFolderKeys(shared)
+    return this.db.listActiveReconciledSchedulingHolds(shared).filter((b) => {
+      const thread = b.threadId
+        ? typeof this.db.getThreadMetadata === 'function'
+          ? this.db.getThreadMetadata(b.threadId)
+          : this.db.getThreadDetail(b.threadId)
+        : null
+      return !thread || !this.isWithheld(thread, hidden)
+    })
+  }
+
+  /** Looks up one scheduling hold batch the phone is permitted to act on (shared account, non-withheld thread). */
+  private sharedSchedulingHoldBatch(batchId: unknown): SchedulingHoldBatch | null {
+    if (typeof batchId !== 'string' || !batchId.trim()) return null
+    if (typeof this.db.getSchedulingHoldBatch !== 'function') return null
+    const batch = this.db.getSchedulingHoldBatch(batchId.trim())
+    if (!batch) return null
+    const shared = this.sharedAccountIds()
+    if (!shared.includes(batch.accountId)) return null
+    const thread = batch.threadId
+      ? typeof this.db.getThreadMetadata === 'function'
+        ? this.db.getThreadMetadata(batch.threadId)
+        : this.db.getThreadDetail(batch.threadId)
+      : null
+    if (thread && this.isWithheld(thread, this.hiddenFolderKeys(shared))) return null
+    return batch
   }
 
   /** Saved workspaces as a phone sees them: only shared accounts, and none that would be empty of them. */
@@ -3529,9 +3564,8 @@ export class CompanionBridge {
     if (path === '/calendar/update') {
       const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : ''
       const ev = eventId ? this.db.getCalendarEventById(eventId) : null
-      if (!ev) return { status: 404, body: { ok: false, error: 'Event not found' } }
-      if (!this.isSharedAccount(ev.accountId)) {
-        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      if (!ev || !this.isSharedAccount(ev.accountId)) {
+        return { status: 404, body: { ok: false, error: 'Event not found' } }
       }
       if (ev.readOnly) {
         return { status: 403, body: { ok: false, error: 'Read-only calendar events cannot be edited' } }
@@ -3553,7 +3587,43 @@ export class CompanionBridge {
           return { status: 400, body: { ok: false, error: `Invalid event ${field}` } }
         }
       }
-      // Guests are left as they are: a phone edits what the event says and when it is
+      let attendees: string[] | undefined
+      if (body.attendees !== undefined && body.attendees !== null) {
+        if (
+          !Array.isArray(body.attendees) ||
+          body.attendees.length > 50 ||
+          !body.attendees.every((v) => typeof v === 'string')
+        ) {
+          return { status: 400, body: { ok: false, error: 'Invalid event attendees' } }
+        }
+        const cleaned: string[] = []
+        const seen = new Set<string>()
+        for (const raw of body.attendees) {
+          const trimmed = raw.trim().slice(0, 320)
+          if (!trimmed) continue
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+            return { status: 400, body: { ok: false, error: `Invalid attendee email: ${trimmed}` } }
+          }
+          const key = trimmed.toLowerCase()
+          if (seen.has(key)) continue
+          seen.add(key)
+          cleaned.push(trimmed)
+        }
+        attendees = cleaned
+      }
+      if (
+        body.sendUpdates !== undefined &&
+        body.sendUpdates !== null &&
+        body.sendUpdates !== 'all' &&
+        body.sendUpdates !== 'none'
+      ) {
+        return { status: 400, body: { ok: false, error: 'Invalid sendUpdates value' } }
+      }
+      const sendUpdates =
+        body.sendUpdates === 'all' || body.sendUpdates === 'none'
+          ? (body.sendUpdates as 'all' | 'none')
+          : undefined
+      // Guests are left as they are unless explicitly supplied (e.g. confirming a scheduling hold)
       const result = await this.calendarManager!.updateEvent({
         eventId: ev.id,
         title,
@@ -3564,7 +3634,9 @@ export class CompanionBridge {
         location: typeof body.location === 'string' ? body.location : undefined,
         startAt,
         endAt,
-        allDay: Boolean(body.allDay)
+        allDay: Boolean(body.allDay),
+        ...(attendees !== undefined ? { attendees } : {}),
+        ...(sendUpdates !== undefined ? { sendUpdates } : {})
       })
       if (result.ok) {
         this.bumpCalendarRevision()
@@ -3869,6 +3941,17 @@ export class CompanionBridge {
       }
       this.db.updateScheduledStatus(id, 'cancelled')
       this.db.clearDraftAttachmentPaths(`scheduled:${id}`)
+      if (this.calendarManager && typeof this.db.listSchedulingHoldsByDraftKey === 'function') {
+        const heldBatches = this.db.listSchedulingHoldsByDraftKey(`scheduled:${id}`, item.accountId)
+        if (heldBatches.length > 0) {
+          let releasedAny = false
+          for (const hb of heldBatches) {
+            const r = await this.calendarManager.releaseSchedulingHolds(hb.id).catch(() => ({ ok: false, releasedCount: 0 }))
+            if (r.releasedCount > 0 || r.ok) releasedAny = true
+          }
+          if (releasedAny) this.bumpCalendarRevision()
+        }
+      }
       // Files that came from a phone were kept only for this message
       const uploadDir = this.fileAccess?.uploadDir
       for (const att of item.attachments || []) {
@@ -4046,7 +4129,147 @@ export class CompanionBridge {
             .filter((t) => typeof t.snoozedUntil === 'number' && !this.isWithheld(t, hidden))
             .map((t) => ({ threadId: t.id, accountId: t.accountId, until: t.snoozedUntil as number }))
         : []
-      return { status: 200, body: { ok: true, snoozed, reminders: this.sharedReminders() } }
+      return {
+        status: 200,
+        body: { ok: true, snoozed, reminders: this.sharedReminders(), schedulingHolds: this.sharedSchedulingHolds() }
+      }
+    }
+
+    if (path === '/scheduling-holds/create') {
+      if (!this.calendarManager) {
+        return { status: 503, body: { ok: false, error: 'Calendar is unavailable on desktop.' } }
+      }
+      const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
+      if (!accountId || !this.sharedAccountIds().includes(accountId)) {
+        return { status: 404, body: { ok: false, error: 'That account is not shared with this device.' } }
+      }
+      const threadId = typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim() : null
+      if (threadId) {
+        const thread =
+          typeof this.db.getThreadMetadata === 'function'
+            ? this.db.getThreadMetadata(threadId)
+            : this.db.getThreadDetail(threadId)
+        if (!this.isSharedThread(thread) || thread?.accountId !== accountId) {
+          return { status: 404, body: { ok: false, error: 'Unknown conversation' } }
+        }
+      }
+      const rawSlots = Array.isArray(body.slots)
+        ? (body.slots as unknown[])
+            .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+            .map((s) => ({ startAt: Number(s.startAt), endAt: Number(s.endAt) }))
+            .filter((s) => Number.isFinite(s.startAt) && Number.isFinite(s.endAt) && s.endAt > s.startAt)
+            .slice(0, MAX_SCHEDULING_HOLD_SLOTS)
+        : []
+      if (rawSlots.length === 0) {
+        return { status: 400, body: { ok: false, error: 'Provide at least one valid time slot.' } }
+      }
+      const recipients = Array.isArray(body.recipients)
+        ? (body.recipients as unknown[])
+            .filter((r): r is string => typeof r === 'string' && Boolean(r.trim()))
+            .map((r) => r.trim())
+            .slice(0, 50)
+        : []
+      const res = await this.calendarManager.createSchedulingHolds({
+        accountId,
+        threadId,
+        draftKey: typeof body.draftKey === 'string' && body.draftKey.trim() ? body.draftKey.trim().slice(0, 120) : null,
+        sentAt: typeof body.sentAt === 'number' && Number.isFinite(body.sentAt) ? body.sentAt : null,
+        subject: typeof body.subject === 'string' ? body.subject.trim().slice(0, 200) : '',
+        recipients,
+        title: typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '',
+        timeZone: typeof body.timeZone === 'string' ? body.timeZone.trim() : undefined,
+        secondaryTimeZone:
+          typeof body.secondaryTimeZone === 'string' && body.secondaryTimeZone.trim()
+            ? body.secondaryTimeZone.trim()
+            : null,
+        slots: rawSlots
+      })
+      if (res.created > 0) {
+        this.bumpCalendarRevision()
+        this.broadcastDataUpdated()
+      }
+      return {
+        status: res.ok ? 200 : 500,
+        body: { ...res, schedulingHolds: this.sharedSchedulingHolds() }
+      }
+    }
+
+    if (path === '/scheduling-holds/confirm') {
+      if (!this.calendarManager) {
+        return { status: 503, body: { ok: false, error: 'Calendar is unavailable on desktop.' } }
+      }
+      const batch = this.sharedSchedulingHoldBatch(body.batchId)
+      if (!batch) {
+        return { status: 404, body: { ok: false, error: 'These calendar holds are no longer there.' } }
+      }
+      const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : ''
+      if (!eventId) {
+        return { status: 400, body: { ok: false, error: 'Choose a held time slot to confirm.' } }
+      }
+      if (body.attendees !== undefined && body.attendees !== null) {
+        if (!Array.isArray(body.attendees) || body.attendees.length > 50) {
+          return { status: 400, body: { ok: false, error: 'Attendees must be a list of up to 50 email addresses.' } }
+        }
+      }
+      let attendees: string[] | undefined
+      if (Array.isArray(body.attendees)) {
+        attendees = []
+        const seen = new Set<string>()
+        for (const raw of body.attendees) {
+          if (typeof raw !== 'string') {
+            return { status: 400, body: { ok: false, error: 'Attendees must be a list of email addresses.' } }
+          }
+          const trimmed = raw.trim().slice(0, 320)
+          if (!trimmed) continue
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+            return { status: 400, body: { ok: false, error: `Invalid attendee email: ${trimmed}` } }
+          }
+          const key = trimmed.toLowerCase()
+          if (seen.has(key)) continue
+          seen.add(key)
+          attendees.push(trimmed)
+        }
+      }
+      if (body.sendUpdates !== undefined && body.sendUpdates !== 'all' && body.sendUpdates !== 'none') {
+        return { status: 400, body: { ok: false, error: 'sendUpdates must be all or none.' } }
+      }
+      const res = await this.calendarManager.confirmSchedulingHold({
+        batchId: batch.id,
+        eventId,
+        title: typeof body.title === 'string' ? body.title.trim().slice(0, 160) : undefined,
+        attendees,
+        description: typeof body.description === 'string' ? body.description.slice(0, 2000) : undefined,
+        sendUpdates: body.sendUpdates === 'none' ? 'none' : 'all'
+      })
+      if (res.ok) {
+        this.bumpCalendarRevision()
+        this.broadcastDataUpdated()
+      }
+      return {
+        status: res.ok ? 200 : 400,
+        body: { ...res, schedulingHolds: this.sharedSchedulingHolds() }
+      }
+    }
+
+    if (path === '/scheduling-holds/release') {
+      const rateLimited = this.checkDestructiveRateLimit(phone.deviceId)
+      if (rateLimited) return rateLimited
+      if (!this.calendarManager) {
+        return { status: 503, body: { ok: false, error: 'Calendar is unavailable on desktop.' } }
+      }
+      const batch = this.sharedSchedulingHoldBatch(body.batchId)
+      if (!batch) {
+        return { status: 404, body: { ok: false, error: 'These calendar holds are no longer there.' } }
+      }
+      const res = await this.calendarManager.releaseSchedulingHolds(batch.id)
+      if (res.releasedCount > 0 || res.ok) {
+        this.bumpCalendarRevision()
+        this.broadcastDataUpdated()
+      }
+      return {
+        status: res.ok ? 200 : 500,
+        body: { ...res, schedulingHolds: this.sharedSchedulingHolds() }
+      }
     }
 
     if (path === '/snooze') {
@@ -4434,6 +4657,45 @@ export class CompanionBridge {
       ...(scheduleAt ? { scheduleAt } : {})
     }
     const result = await this.syncManager.sendEmail(payload)
+    if (result.ok) {
+      const candidateHoldIds = new Set<string>(sent.schedulingHoldBatchIds || [])
+      if (typeof this.db.listSchedulingHoldsByDraftKey === 'function') {
+        if (resolvedDraftThreadId) {
+          for (const b of this.db.listSchedulingHoldsByDraftKey(`draft:${resolvedDraftThreadId}`, sent.accountId)) {
+            candidateHoldIds.add(b.id)
+          }
+        }
+        if (draftReplyThreadId && resolvedDraftRemoteId) {
+          for (const b of this.db.listSchedulingHoldsByDraftKey(`reply:${draftReplyThreadId}`, sent.accountId)) {
+            candidateHoldIds.add(b.id)
+          }
+        }
+      }
+      const allowedIds = Array.from(candidateHoldIds).filter((id) => {
+        const b = this.sharedSchedulingHoldBatch(id)
+        return Boolean(b && b.accountId === sent.accountId)
+      })
+      if (allowedIds.length > 0) {
+        if (result.scheduledId && typeof this.db.rebindDraftSchedulingHolds === 'function') {
+          this.db.rebindDraftSchedulingHolds(
+            allowedIds,
+            sent.accountId,
+            `scheduled:${result.scheduledId}`,
+            sent.subject,
+            [...sent.to, ...(sent.cc || [])]
+          )
+        } else if (!result.scheduledId && typeof this.db.finalizeSchedulingHoldsOnSend === 'function') {
+          this.db.finalizeSchedulingHoldsOnSend({
+            batchIds: allowedIds,
+            accountId: sent.accountId,
+            threadId: threadId || null,
+            subject: sent.subject,
+            recipients: [...sent.to, ...(sent.cc || [])],
+            sentAt: Date.now()
+          })
+        }
+      }
+    }
     // A file sent now is finished with; one that waits for a scheduled time stays until then
     if (result.ok && !result.scheduledId) {
       for (const att of uploads.attachments) {

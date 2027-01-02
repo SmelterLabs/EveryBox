@@ -1246,6 +1246,8 @@ export interface SendEmailPayload {
   draftRemoteId?: string
   attachments?: ComposerAttachment[]
   scheduleAt?: number
+  /** Tentative scheduling hold batch ids created while composing this message; finalized on send/save. */
+  schedulingHoldBatchIds?: string[]
   /**
    * A calendar object sent with the message (a forwarded invite, a proposed new time). Only the
    * main process sets this: a message parsed from the window or a paired phone never carries it.
@@ -1421,3 +1423,26 @@ export interface AppUpdateApplyResult {
   installerPath?: string
   error?: string
 }
+
+export type {
+  MeetingPrepAttachment,
+  MeetingPrepAttendee,
+  MeetingPrepDossier,
+  MeetingPrepPastMeeting,
+  MeetingPrepSummary,
+  MeetingPrepThread
+} from './meeting-prep'
+
+export type {
+  ConfirmSchedulingHoldPayload,
+  ConfirmSchedulingHoldResult,
+  CreateSchedulingHoldBatchPayload,
+  CreateSchedulingHoldsResult,
+  FinalizeSchedulingHoldsOnSendPayload,
+  HoldReplyMatch,
+  ReleaseSchedulingHoldsResult,
+  SchedulingHoldBatch,
+  SchedulingHoldBatchStatus,
+  SchedulingHoldSlot,
+  SchedulingHoldSlotStatus
+} from './scheduling-holds'

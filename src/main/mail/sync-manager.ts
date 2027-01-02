@@ -2614,6 +2614,19 @@ export class SyncManager {
         if (res.ok) {
           this.db.updateScheduledStatus(item.id, 'sent')
           this.db.clearDraftAttachmentPaths(`scheduled:${item.id}`, item.accountId)
+          if (typeof this.db.listSchedulingHoldsByDraftKey === 'function') {
+            const scheduledHolds = this.db.listSchedulingHoldsByDraftKey(`scheduled:${item.id}`, item.accountId)
+            if (scheduledHolds.length > 0 && typeof this.db.finalizeSchedulingHoldsOnSend === 'function') {
+              this.db.finalizeSchedulingHoldsOnSend({
+                batchIds: scheduledHolds.map((b) => b.id),
+                accountId: item.accountId,
+                threadId: item.replyToThreadId || null,
+                subject: item.subject,
+                recipients: [...item.to, ...(item.cc || [])],
+                sentAt: Date.now()
+              })
+            }
+          }
           this.onSyncUpdate()
         } else if (isPending(item.id)) {
           const attemptNow = Date.now()
