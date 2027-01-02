@@ -1067,10 +1067,7 @@ async function checkMainChannelGit(
 
   let canAutoApply = false
   let applyBlockedReason: string | undefined
-  if (restartRequired) {
-    // The newer code is already in the checkout: nothing to pull, only rebuild and relaunch
-    canAutoApply = true
-  } else if (commitsBehind > 0) {
+  if (restartRequired || commitsBehind > 0) {
     if (isDirty) {
       const sample =
         dirtyTrackedPaths.length > 0
@@ -1081,6 +1078,8 @@ async function checkMainChannelGit(
       const branchLabel = currentBranch || 'detached HEAD'
       applyBlockedReason = `Currently checked out on "${branchLabel}". Switch to the main branch before auto-updating from Main.`
     } else {
+      // Clean checkout on main: either newer commits are already on disk (rebuild & relaunch)
+      // or commits can be fast-forwarded cleanly from origin/main.
       canAutoApply = true
     }
   }

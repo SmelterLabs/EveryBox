@@ -44,7 +44,9 @@ export function buildShortcutHelpGroups(
         { keys: key('snooze'), desc: 'Snooze until tomorrow' },
         { keys: key('toggleRead'), desc: 'Mark read / unread' },
         { keys: 'V', desc: 'Move to folder' },
-        { keys: 'X / Shift+Click', desc: 'Select / range-select threads' }
+        { keys: `X / ${modKeyPrefix}Click`, desc: 'Select / toggle threads' },
+        { keys: 'Shift+Click / Shift+Arrow', desc: 'Range-select threads' },
+        { keys: `${modKeyPrefix}A`, desc: 'Select all visible threads' }
       ]
     },
     {
@@ -145,7 +147,7 @@ export const ShortcutHelpModal: React.FC<ShortcutHelpModalProps> = ({ open, onCl
           className="flex items-center justify-between border-t px-5 py-2.5 text-[11.5px]"
           style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
         >
-          <span>Tip: Customize any shortcut in Settings › Shortcuts.</span>
+          <span>Tip: Customize any shortcut in Settings › Shortcut Keys.</span>
           <span>Press Esc or ? to close</span>
         </div>
       </div>

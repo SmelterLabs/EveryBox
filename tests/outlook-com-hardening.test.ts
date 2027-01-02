@@ -652,4 +652,48 @@ describe.runIf(process.platform === 'win32')('Outlook COM inline CID matching wi
       rmSync(dbDir, { recursive: true, force: true })
     }
   }, 60_000)
+
+  it('extracts folded List-Unsubscribe transport headers during Classic Outlook sync so lists appear in Subscriptions', async () => {
+    const dbDir = mkdtempSync(join(tmpdir(), 'everybox-unsub-db-'))
+    const db = new GlassmailDB(dbDir)
+    try {
+      db.upsertAccount(account)
+      harness.fakeOutlook = [
+        `$hdrs = "Received: from mail.example.invalid\`r\`nList-Unsubscribe: <mailto:unsub@news.example.invalid?subject=bye>,\`r\`n <https://news.example.invalid/unsubscribe/abc123>\`r\`nFrom: News <news@news.example.invalid>"`,
+        `$pa = New-Object psobject`,
+        `$pa | Add-Member -MemberType ScriptMethod -Name GetProperty -Value { param($t) if ($t -like '*0x007D001F') { $hdrs } else { '' } }`,
+        `$atts = New-Object psobject -Property @{ Count = 0 }`,
+        `$mail = New-Object psobject -Property @{ Class = 43; EntryID = 'unsub-entry-1'; ReceivedTime = (Get-Date); FlagStatus = 0; UnRead = $true; ConversationID = 'unsub-conv-1'; SenderEmailType = 'SMTP'; SenderEmailAddress = 'news@news.example.invalid'; SenderName = 'Daily Digest'; Subject = 'Weekly Newsletter'; Body = 'Welcome to the weekly digest.'; HTMLBody = '<p>Welcome to the weekly digest.</p>'; Recipients = @(); Attachments = $atts; PropertyAccessor = $pa }`,
+        `$script:inbox = New-Object psobject -Property @{ Name = 'Inbox'; FolderPath = '\\\\user@example.com\\Inbox'; UnReadItemCount = 1; Folders = @(); Items = @($mail) }`,
+        `$store = New-Object psobject`,
+        `$store | Add-Member -MemberType ScriptMethod -Name GetDefaultFolder -Value { param($id) if ($id -eq 6) { $script:inbox } else { $null } }`,
+        `$store | Add-Member -MemberType ScriptMethod -Name GetRootFolder -Value { New-Object psobject -Property @{ Folders = @() } }`,
+        `$script:fakeNs = New-Object psobject -Property @{ Accounts = @(New-Object psobject -Property @{ SmtpAddress = 'user@example.com'; DeliveryStore = $store }); Stores = @() }`,
+        `$outlook = New-Object psobject`,
+        `$outlook | Add-Member -MemberType ScriptMethod -Name GetNamespace -Value { param($n) $script:fakeNs }`
+      ].join('\r\n')
+
+      const res = await syncOutlookComAccount(account, db)
+      expect(res.synced).toBe(1)
+
+      const msg = db.getThreadDetail(`${account.id}|unsub-conv-1`)!.messages[0]
+      expect(msg.unsubscribeUrl).toBe('https://news.example.invalid/unsubscribe/abc123')
+      expect(msg.unsubscribeMailto).toBe('mailto:unsub@news.example.invalid?subject=bye')
+      expect(msg.category).toBe('updates')
+
+      const subs = db.listSubscriptions([account.id])
+      expect(subs).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            senderEmail: 'news@news.example.invalid',
+            unsubscribeUrl: 'https://news.example.invalid/unsubscribe/abc123',
+            unsubscribeMailto: 'mailto:unsub@news.example.invalid?subject=bye'
+          })
+        ])
+      )
+    } finally {
+      db.close()
+      rmSync(dbDir, { recursive: true, force: true })
+    }
+  }, 60_000)
 })

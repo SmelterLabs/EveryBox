@@ -25,6 +25,7 @@ import {
   classifyCategory,
   detectScamWarning,
   extractSignInCode,
+  parseListUnsubscribe,
   stripTrackingPixels
 } from './classifier'
 import { MaybeSentError, prepareOutgoingBodies } from './rfc822-builder'
@@ -658,6 +659,7 @@ interface RawComMessage {
   hasAttachments?: boolean
   attachments?: { filename: string; size: number; index: number; contentId?: string; isInline?: boolean }[]
   meetingInvite?: RawComMeetingInvite | null
+  listUnsubscribe?: string
   isOther: boolean
   cached?: boolean
   /** The Received (name only) and Authentication-Results lines at the top of the headers; absent when not read */
@@ -740,7 +742,7 @@ if ($knownPath -and (Test-Path -LiteralPath $knownPath)) {
 # What the receiving server says about the sender. It adds its lines on top of what it was sent, and the first
 # Received line shows where they end, so the top is passed on as it stands and judged by the caller.
 function Read-SenderCheck($item) {
-  $check = @{ headers = ''; hasHeaders = $false; type = '' }
+  $check = @{ headers = ''; hasHeaders = $false; type = ''; listUnsubscribe = '' }
   try { $check.type = [string]$item.SenderEmailType } catch {}
   try {
     $all = [string]$item.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x007D001F')
@@ -757,6 +759,11 @@ function Read-SenderCheck($item) {
       $m = $m.NextMatch()
     }
     $check.headers = $lines -join "\`n"
+    $unsubMatch = [regex]::Match($all, '(?im)^List-Unsubscribe:((?:[^\\r\\n]+|\\r?\\n[ \\t])*)')
+    if ($unsubMatch.Success) {
+      $unsubVal = ($unsubMatch.Groups[1].Value -replace '\\r?\\n[ \\t]+', ' ').Trim()
+      $check.listUnsubscribe = Limit-JsonBytes $unsubVal 4096
+    }
   } catch {}
   return $check
 }
@@ -1005,6 +1012,7 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
           checkHeaders      = $check.headers
           hasHeaders        = $check.hasHeaders
           senderType        = $check.type
+          listUnsubscribe   = $check.listUnsubscribe
           folderRole        = $role
           folderName        = $folderLabel
           fromName          = $fromName
@@ -1281,7 +1289,9 @@ try {
     const cleanHtml = stripped.html
     const trackersBlocked = stripped.trackersBlocked
 
-    const hasUnsub = /unsubscribe/i.test(m.bodyText || '') || /unsubscribe/i.test(rawHtml)
+    const unsub = parseListUnsubscribe(m.listUnsubscribe || undefined)
+    const hasUnsub =
+      Boolean(unsub.url || unsub.mailto) || /unsubscribe/i.test(m.bodyText || '') || /unsubscribe/i.test(rawHtml)
     const category =
       m.folderRole === 'inbox' && focusedMode === 'other-to-updates'
         ? m.isOther
@@ -1403,6 +1413,8 @@ try {
       }),
       signInCode,
       trackersBlocked,
+      unsubscribeUrl: unsub.url,
+      unsubscribeMailto: unsub.mailto,
       scamWarning,
       calendarInvite,
       senderVerified: sender.verified

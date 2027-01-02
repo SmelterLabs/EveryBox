@@ -28,7 +28,7 @@ const SETTINGS = {
   undoSendSeconds: 5,
   ai: { provider: 'unconfigured' },
   privacy: { blockRemoteImages: true, stripTrackingPixels: true, trustedImageSenders: [] },
-  mcp: { enabled: false, allowMutations: false, hiddenAccountIds: [], hiddenFolders: [], hiddenSenders: [] }
+  mcp: { enabled: false, hiddenAccountIds: [], hiddenFolders: [], hiddenSenders: [] }
 } as unknown as AppSettings
 
 function makeMessage(id: string): Message {

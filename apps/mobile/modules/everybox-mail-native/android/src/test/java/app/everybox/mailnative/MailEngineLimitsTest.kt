@@ -203,4 +203,90 @@ class MailEngineLimitsTest {
     assertEquals("<real@example.com>", present["messageId"])
     assertEquals("hello", present["bodyText"])
   }
+
+  @Test
+  fun referencedSmallInlinePictureIsInlinedAndNotDuplicatedAsAttachment() {
+    val msg = multipart(
+      listOf(
+        "Content-Type: text/html; charset=utf-8\r\n\r\n<p>Hi <img src=\"cid:logo@example.com\"></p>",
+        "Content-Type: image/png; name=logo.png\r\nContent-Disposition: inline; filename=logo.png\r\nContent-ID: <logo@example.com>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo="
+      )
+    )
+    val parsed = parse(msg)
+    val html = parsed["bodyHtml"] as String
+    val attachments = parsed["attachments"] as List<*>
+    assertTrue(html.contains("data:image/png;base64,iVBORw0KGgo="))
+    assertTrue(!html.contains("cid:logo@example.com"))
+    assertEquals(0, attachments.size)
+  }
+
+  @Test
+  fun oversizedNamedInlinePictureFallsBackToAttachment() {
+    val bigPayload = "A".repeat(1_050_000)
+    val msg = multipart(
+      listOf(
+        "Content-Type: text/html; charset=utf-8\r\n\r\n<p><img src=\"cid:huge@example.com\"></p>",
+        "Content-Type: image/png; name=huge.png\r\nContent-Disposition: inline; filename=huge.png\r\nContent-ID: <huge@example.com>\r\n\r\n$bigPayload"
+      )
+    )
+    val parsed = parse(msg)
+    val html = parsed["bodyHtml"] as String
+    @Suppress("UNCHECKED_CAST")
+    val attachments = parsed["attachments"] as List<Map<String, Any?>>
+    assertTrue(html.contains("cid:huge@example.com"))
+    assertEquals(1, attachments.size)
+    assertEquals("huge.png", attachments[0]["filename"])
+    assertEquals("image/png", attachments[0]["contentType"])
+  }
+
+  @Test
+  fun unreferencedNamedInlinePictureIsListedAsAttachment() {
+    val msg = multipart(
+      listOf(
+        "Content-Type: text/html; charset=utf-8\r\n\r\n<p>Hello without image reference</p>",
+        "Content-Type: image/jpeg; name=photo.jpg\r\nContent-Disposition: inline; filename=photo.jpg\r\nContent-ID: <unused@example.com>\r\nContent-Transfer-Encoding: base64\r\n\r\n/9j/4AAQ"
+      )
+    )
+    val parsed = parse(msg)
+    @Suppress("UNCHECKED_CAST")
+    val attachments = parsed["attachments"] as List<Map<String, Any?>>
+    assertEquals(1, attachments.size)
+    assertEquals("photo.jpg", attachments[0]["filename"])
+    assertEquals("image/jpeg", attachments[0]["contentType"])
+  }
+
+  @Test
+  fun plainTextEmailKeepsNamedContentIdPictureAsAttachment() {
+    val msg = multipart(
+      listOf(
+        "Content-Type: text/plain; charset=utf-8\r\n\r\nPlain text only",
+        "Content-Type: image/png; name=diagram.png\r\nContent-ID: <diagram@example.com>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo="
+      )
+    )
+    val parsed = parse(msg)
+    @Suppress("UNCHECKED_CAST")
+    val attachments = parsed["attachments"] as List<Map<String, Any?>>
+    assertEquals("", parsed["bodyHtml"])
+    assertEquals(1, attachments.size)
+    assertEquals("diagram.png", attachments[0]["filename"])
+    assertEquals("image/png", attachments[0]["contentType"])
+  }
+
+  @Test
+  fun duplicateContentIdNamedPictureRemainsInAttachments() {
+    val msg = multipart(
+      listOf(
+        "Content-Type: text/html; charset=utf-8\r\n\r\n<p><img src=\"cid:dup@example.com\"></p>",
+        "Content-Type: image/png; name=first.png\r\nContent-Disposition: inline; filename=first.png\r\nContent-ID: <dup@example.com>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=",
+        "Content-Type: image/png; name=second.png\r\nContent-Disposition: inline; filename=second.png\r\nContent-ID: <dup@example.com>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo="
+      )
+    )
+    val parsed = parse(msg)
+    val html = parsed["bodyHtml"] as String
+    @Suppress("UNCHECKED_CAST")
+    val attachments = parsed["attachments"] as List<Map<String, Any?>>
+    assertTrue(html.contains("data:image/png;base64,iVBORw0KGgo="))
+    assertEquals(1, attachments.size)
+    assertEquals("second.png", attachments[0]["filename"])
+  }
 }

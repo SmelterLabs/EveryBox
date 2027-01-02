@@ -6,6 +6,7 @@ import type { GlassmailDB } from '../db/database'
 import { sanitizeAttachmentFilename } from '../security/attachments'
 
 const UNUSED_FILE_MAX_AGE_MS = 2 * 24 * 60 * 60_000
+export const DRAFT_DISCARD_RELEASE_DELAY_MS = 15_000
 
 type ForwardOf = NonNullable<ComposerAttachment['forwardOf']>
 
@@ -27,6 +28,7 @@ export interface ForwardedFileSource {
  */
 export class ForwardedFiles {
   private readonly fetching = new Map<string, Promise<string>>()
+  private readonly pendingReleases = new Set<ReturnType<typeof setTimeout>>()
 
   constructor(
     private readonly db: GlassmailDB,
@@ -107,6 +109,63 @@ export class ForwardedFiles {
     return { ok: true, attachments: ready }
   }
 
+  /**
+   * Immediately removes kept forwarded-file folders for any candidate path no longer
+   * referenced by any draft or scheduled email in `draft_authorized_attachments`.
+   * Only entries strictly inside `this.dir` are eligible; user files elsewhere are untouched.
+   */
+  async releaseOrphaned(candidatePaths: readonly string[]): Promise<void> {
+    if (candidatePaths.length === 0) return
+    const root = await realpath(this.dir).catch(() => null)
+    if (!root) return
+    const prefix = `${root}${sep}`
+    const prefixLower = process.platform === 'win32' ? prefix.toLowerCase() : prefix
+    const seenFolders = new Set<string>()
+    for (const candidate of candidatePaths) {
+      if (!candidate) continue
+      const resolved = await realpath(candidate).catch(() => null)
+      if (!resolved) continue
+      const resolvedCmp = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+      if (!resolvedCmp.startsWith(prefixLower)) continue
+      // Check both canonical realpath and the original stored spelling (e.g., Windows 8.3 short paths)
+      if (
+        this.db.isDraftAttachmentPathAuthorized(resolved) ||
+        (candidate !== resolved && this.db.isDraftAttachmentPathAuthorized(candidate))
+      ) {
+        continue
+      }
+      const rel = resolved.slice(prefix.length)
+      const topDir = rel.split(sep)[0]
+      if (!topDir || topDir === '.' || topDir === '..' || seenFolders.has(topDir)) continue
+      seenFolders.add(topDir)
+      await rm(join(root, topDir), { recursive: true, force: true }).catch(() => undefined) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- topDir is a single path segment inside realpath(this.dir)
+    }
+  }
+
+  /**
+   * Schedules orphaned forwarded-file cleanup after the composer's Undo window passes,
+   * so clicking Undo after discarding a draft can still restore and re-authorize its files.
+   */
+  scheduleReleaseOrphaned(
+    candidatePaths: readonly string[],
+    delayMs: number = DRAFT_DISCARD_RELEASE_DELAY_MS
+  ): void {
+    if (candidatePaths.length === 0) return
+    const snapshot = [...candidatePaths]
+    const timer = setTimeout(() => {
+      this.pendingReleases.delete(timer)
+      void this.releaseOrphaned(snapshot).catch(() => undefined)
+    }, Math.max(0, delayMs))
+    timer.unref?.()
+    this.pendingReleases.add(timer)
+  }
+
+  /** Cancels any pending delayed cleanup timers (for shutdown or tests). */
+  cancelPendingReleases(): void {
+    for (const timer of this.pendingReleases) clearTimeout(timer)
+    this.pendingReleases.clear()
+  }
+
   /** Removes files no saved draft or scheduled message holds, once they are two days old. */
   async sweep(nowMs: number = Date.now()): Promise<void> {
     for (const name of await readdir(this.dir).catch(() => [])) {
@@ -114,8 +173,14 @@ export class ForwardedFiles {
       const info = await lstat(entry).catch(() => null)
       if (!info || nowMs - info.mtimeMs < UNUSED_FILE_MAX_AGE_MS) continue
       const [file] = await readdir(entry).catch(() => [])
-      const path = file ? await realpath(join(entry, file)).catch(() => null) : null // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- a name read from this folder
-      if (path && this.db.isDraftAttachmentPathAuthorized(path)) continue
+      const rawPath = file ? join(entry, file) : null // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- a name read from this folder
+      const path = rawPath ? await realpath(rawPath).catch(() => null) : null
+      if (
+        (path && this.db.isDraftAttachmentPathAuthorized(path)) ||
+        (rawPath && rawPath !== path && this.db.isDraftAttachmentPathAuthorized(rawPath))
+      ) {
+        continue
+      }
       await rm(entry, { recursive: true, force: true }).catch(() => undefined)
     }
   }

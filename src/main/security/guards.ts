@@ -44,6 +44,21 @@ export function localAiDetectUrl(raw: unknown, savedUrls: (string | undefined)[]
 
 export { connectionFailureMessage, isGmailHost } from '../../../packages/shared/src/connection-errors'
 
+/** Safely extracts a Google OAuth refresh_token from persisted secret JSON; corrupt JSON returns undefined. */
+export function extractGoogleRefreshToken(rawTokenJson: string | null | undefined): string | undefined {
+  if (!rawTokenJson) return undefined
+  try {
+    const parsed = JSON.parse(rawTokenJson) as { refresh_token?: unknown } | null
+    if (parsed && typeof parsed === 'object' && typeof parsed.refresh_token === 'string') {
+      const trimmed = parsed.refresh_token.trim()
+      return trimmed || undefined
+    }
+  } catch {
+    // Corrupt token JSON must never block account cleanup or deletion
+  }
+  return undefined
+}
+
 const ACTION_TYPES: AutopilotAction['type'][] = ['archive', 'trash', 'markRead', 'star', 'moveToFolder', 'notify', 'preDraft']
 const VALID_BUNDLES = new Set([
   'action',

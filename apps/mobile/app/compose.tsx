@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
   Modal,
@@ -53,7 +54,9 @@ import {
 import {
   attachmentLimitBytes,
   attachmentLimitError,
+  buildInitialComposeBody,
   completeRecipient,
+  composeReplyHeaders,
   draftSendProblem,
   findDraftMessage,
   formatScheduleLabel,
@@ -67,13 +70,14 @@ import {
   recipientsIn,
   scheduleTimeError,
   splitQuotedText,
+  type ComposeMode,
   type OutgoingAttachment,
   type SourceDraftRef
 } from '../src/data/composeLogic'
 import { useExtrasStore } from '../src/store/useExtrasStore'
 
 type ToneKey = 'shorter' | 'warmer' | 'polish' | 'executive'
-type NormalizedMode = 'new' | 'reply' | 'replyAll' | 'forward'
+type NormalizedMode = ComposeMode
 
 const TONE_REWRITES: Record<ToneKey, string> = {
   polish:
@@ -299,17 +303,15 @@ export default function ComposerScreen() {
     return ''
   })()
 
-  const initialBody = (() => {
-    if (existingDraft) return existingDraft.bodyText
-    if (sourceDraftMsg) return sourceDraftMsg.body || ''
-    if (offered.body) return offered.body
-    if (params.body) return params.body
-    if (replyThread) {
-      if (mode === 'forward') return buildForwardedBody(replyThread.subject, latestReplyMsg)
-      if (mode === 'reply' || mode === 'replyAll') return buildQuotedBody(latestReplyMsg)
-    }
-    return ''
-  })()
+  const initialBody = buildInitialComposeBody({
+    mode,
+    existingDraftBody: existingDraft ? existingDraft.bodyText : null,
+    sourceDraftBody: sourceDraftMsg ? sourceDraftMsg.body || '' : null,
+    offeredBody: offered.body,
+    paramBody: params.body,
+    quotedBody: replyThread ? buildQuotedBody(latestReplyMsg) : undefined,
+    forwardedBody: replyThread ? buildForwardedBody(replyThread.subject, latestReplyMsg) : undefined
+  })
 
   const initialTo = existingDraft
     ? existingDraft.toText
@@ -330,13 +332,19 @@ export default function ComposerScreen() {
   const latestSourceExternal = sourceDraftIsReply
     ? [...sourceDraftMessages].reverse().find((m) => m.id !== sourceDraftMsg?.id && !m.isSelf)
     : undefined
-  const effectiveInReplyTo =
-    existingDraft?.inReplyTo ||
-    latestSourceExternal?.messageIdHeader ||
-    latestReplyMsg?.messageIdHeader ||
-    undefined
-  const effectiveReferences =
-    existingDraft?.referencesHeader || effectiveInReplyTo || undefined
+  const initialReplyHeaders = composeReplyHeaders({
+    mode,
+    activeAccountId: initialAccId,
+    existingDraftInReplyTo: existingDraft?.inReplyTo,
+    existingDraftReferences: existingDraft?.referencesHeader,
+    sourceDraftIsReply,
+    sourceDraftThread,
+    latestSourceExternalMessageId: latestSourceExternal?.messageIdHeader,
+    replyThread,
+    latestReplyMessageId: latestReplyMsg?.messageIdHeader
+  })
+  const effectiveInReplyTo = initialReplyHeaders.inReplyTo
+  const effectiveReferences = initialReplyHeaders.references
 
   const draftIdRef = useRef<string>(
     existingDraft?.id || params.draftId || `draft-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
@@ -432,20 +440,26 @@ export default function ComposerScreen() {
       ? draftSendProblem(activeAccount, sourceDraft, attachments.reduce((sum, f) => sum + f.size, 0))
       : null
 
-  // The files of the message being forwarded. A saved forward names its message by Message-ID, as newer
-  // mail may have joined the conversation since.
+  // The files of the message being forwarded. A saved forward created by an older version may still
+  // name its message by Message-ID; otherwise fall back to the latest message in the thread.
   const [forwardedMsg] = useState(() =>
     mode !== 'forward' || isDemoMode
       ? undefined
-      : existingDraft
-        ? replyMessages.find((m) => m.messageIdHeader && m.messageIdHeader === existingDraft.inReplyTo)
-        : latestReplyMsg
+      : (existingDraft?.inReplyTo
+          ? replyMessages.find((m) => m.messageIdHeader === existingDraft.inReplyTo)
+          : undefined) ?? latestReplyMsg
   )
   const [fetchingOriginals, setFetchingOriginals] = useState(Boolean(forwardedMsg?.attachments?.length))
+  const fetchingOriginalsRef = useRef(Boolean(forwardedMsg?.attachments?.length))
+  fetchingOriginalsRef.current = fetchingOriginals
   const [originalsProblem, setOriginalsProblem] = useState<string | null>(null)
   useEffect(() => {
     const files = forwardedMsg?.attachments ?? []
-    if (!forwardedMsg || files.length === 0) return
+    if (!forwardedMsg || files.length === 0) {
+      fetchingOriginalsRef.current = false
+      return
+    }
+    fetchingOriginalsRef.current = true
     let closed = false
     const fetchOriginals = async () => {
       const source = accounts.find((a) => a.id === replyThread?.accountId)
@@ -473,6 +487,7 @@ export default function ComposerScreen() {
         }
       })
       .finally(() => {
+        fetchingOriginalsRef.current = false
         if (!closed) setFetchingOriginals(false)
       })
     return () => {
@@ -640,7 +655,7 @@ export default function ComposerScreen() {
 
   const handleSend = (withoutText = false) => {
     if (!activeAccount) return
-    if (fetchingOriginals) {
+    if (fetchingOriginals || fetchingOriginalsRef.current) {
       showToast("Still getting the original's files. Try again in a moment.", undefined, 2600)
       return
     }
@@ -682,6 +697,18 @@ export default function ComposerScreen() {
     closedOrSentRef.current = true
     deleteLocalDraft(draftIdRef.current)
 
+    const outgoingReplyHeaders = composeReplyHeaders({
+      mode,
+      activeAccountId: activeAccount.id,
+      existingDraftInReplyTo: existingDraft?.inReplyTo,
+      existingDraftReferences: existingDraft?.referencesHeader,
+      sourceDraftIsReply,
+      sourceDraftThread,
+      latestSourceExternalMessageId: latestSourceExternal?.messageIdHeader,
+      replyThread,
+      latestReplyMessageId: latestReplyMsg?.messageIdHeader
+    })
+
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
     sendComposedEmailWithUndo({
       accountId: activeAccount.id,
@@ -690,9 +717,9 @@ export default function ComposerScreen() {
       bcc: bccInput.trim() || undefined,
       subject: subject.trim() || '(No subject)',
       body,
-      inReplyTo: effectiveInReplyTo,
-      references: effectiveReferences,
-      gmailThreadId: sourceDraftIsReply && sourceDraftThread ? sourceDraftThread.id.split('::')[1] : undefined,
+      inReplyTo: outgoingReplyHeaders.inReplyTo,
+      references: outgoingReplyHeaders.references,
+      gmailThreadId: outgoingReplyHeaders.gmailThreadId,
       sendAfter: scheduleAt ?? undefined,
       scheduledLabel: scheduleAt !== null ? formatScheduleLabel(scheduleAt, Date.now()) : undefined,
       draftId: draftIdRef.current,
@@ -791,11 +818,20 @@ export default function ComposerScreen() {
           </Pressable>
           <Pressable
             onPress={() => handleSend()}
-            style={[styles.sendPill, { backgroundColor: theme.accentBtn }]}
+            disabled={fetchingOriginals}
+            accessibilityState={{ disabled: fetchingOriginals, busy: fetchingOriginals }}
+            style={[
+              styles.sendPill,
+              { backgroundColor: theme.accentBtn, opacity: fetchingOriginals ? 0.65 : 1 }
+            ]}
           >
-            <Send size={14} color={theme.onPrimary} strokeWidth={2.3} />
+            {fetchingOriginals ? (
+              <ActivityIndicator size="small" color={theme.onPrimary} />
+            ) : (
+              <Send size={14} color={theme.onPrimary} strokeWidth={2.3} />
+            )}
             <Text style={[styles.sendText, { color: theme.onPrimary }]}>
-              {scheduled ? 'Schedule' : 'Send'}
+              {fetchingOriginals ? 'Attaching…' : scheduled ? 'Schedule' : 'Send'}
             </Text>
           </Pressable>
         </View>

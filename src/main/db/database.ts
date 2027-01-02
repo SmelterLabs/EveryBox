@@ -341,7 +341,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   mcp: {
     enabled: false,
-    allowMutations: false,
     hiddenAccountIds: [],
     hiddenFolders: ['junk', 'trash', 'drafts'],
     hiddenSenders: []
@@ -351,6 +350,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
 // What kv_settings holds for one account, under `<kind>:<account id>`; it goes when the account does
 const ACCOUNT_KV_KINDS = [
   'imap_folder_state',
+  'imap_server_epoch',
   'imap_auth_servers',
   'outlook_auth_servers',
   'outlook_first_read',
@@ -599,6 +599,7 @@ export class GlassmailDB {
 
   /** Clears cached statements and in-memory guards, then closes the underlying SQLite connection. */
   close(): void {
+    if (this.closed) return
     this.closed = true
     this.stmtCache.clear()
     this.recentMutations.clear()
@@ -2606,7 +2607,18 @@ export class GlassmailDB {
           ...(parsed.privacy || {}),
           trustedImageSenders: [...parsedTrusted]
         },
-        mcp: { ...DEFAULT_SETTINGS.mcp, ...(parsed.mcp || {}) }
+        mcp: {
+          enabled: typeof parsed.mcp?.enabled === 'boolean' ? parsed.mcp.enabled : DEFAULT_SETTINGS.mcp.enabled,
+          hiddenAccountIds: Array.isArray(parsed.mcp?.hiddenAccountIds)
+            ? parsed.mcp.hiddenAccountIds.filter((s: unknown): s is string => typeof s === 'string')
+            : [...DEFAULT_SETTINGS.mcp.hiddenAccountIds],
+          hiddenFolders: Array.isArray(parsed.mcp?.hiddenFolders)
+            ? parsed.mcp.hiddenFolders.filter((s: unknown): s is string => typeof s === 'string')
+            : [...DEFAULT_SETTINGS.mcp.hiddenFolders],
+          hiddenSenders: Array.isArray(parsed.mcp?.hiddenSenders)
+            ? parsed.mcp.hiddenSenders.filter((s: unknown): s is string => typeof s === 'string')
+            : [...DEFAULT_SETTINGS.mcp.hiddenSenders]
+        }
       }
     } catch {
       return this.cloneDefaultSettings()
@@ -8121,6 +8133,13 @@ export class GlassmailDB {
     )
   }
 
+  countCalendarEventsByCalDavObjectUrl(accountId: string, caldavObjectUrl: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM calendar_events WHERE account_id = ? AND caldav_object_url = ?')
+      .get(accountId, caldavObjectUrl) as { cnt?: number } | undefined
+    return Number(row?.cnt ?? 0)
+  }
+
   deleteCalendarEventsByCalDavObjectUrl(accountId: string, caldavObjectUrl: string): void {
     this.db
       .prepare('DELETE FROM calendar_events WHERE account_id = ? AND caldav_object_url = ?')
@@ -10710,6 +10729,27 @@ export class GlassmailDB {
       this.db
         .prepare("SELECT 1 FROM messages WHERE account_id = ? AND remote_id = ? AND is_draft = 1 AND folder_role NOT IN ('trash', 'junk')")
         .get(accountId, remoteId)
+    )
+  }
+
+  /** Distinct thread IDs holding a live draft with this remoteId (not in Trash or Junk). */
+  getDraftThreadIds(accountId: string, remoteId: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT DISTINCT thread_id FROM messages WHERE account_id = ? AND remote_id = ? AND is_draft = 1 AND folder_role NOT IN ('trash', 'junk')"
+      )
+      .all(accountId, remoteId) as { thread_id: string }[]
+    return rows.map((r) => r.thread_id)
+  }
+
+  /** True if any live (non-trashed, non-junk) draft remains on this thread. */
+  hasAnyOpenDraftInThread(accountId: string, threadId: string): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 FROM messages WHERE account_id = ? AND thread_id = ? AND is_draft = 1 AND folder_role NOT IN ('trash', 'junk') LIMIT 1"
+        )
+        .get(accountId, threadId)
     )
   }
 

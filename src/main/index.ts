@@ -26,7 +26,13 @@ import {
   parseSendEmailPayload,
   widenedMcpVisibility
 } from './security/ipc-input'
-import { connectionFailureMessage, isGmailHost, localAiDetectUrl, parseAutopilotRule } from './security/guards'
+import {
+  connectionFailureMessage,
+  extractGoogleRefreshToken,
+  isGmailHost,
+  localAiDetectUrl,
+  parseAutopilotRule
+} from './security/guards'
 import { askAboutSavedOllamaCloudModel, confirmLocalAi, shareNewAccountWithAgents } from './security/consent'
 import {
   buildCancelledInviteRemovePrompt,
@@ -70,6 +76,7 @@ import {
   ollamaCloudModelInUse,
   selectFirstRunningLocalAI,
   setBackgroundCloudCallStore,
+  setInteractiveCloudCallStore,
   setOllamaCloudRefusedHandler
 } from './ai/provider'
 import { builtInGoogleClient, resolveGoogleClient } from './oauth/googleClient'
@@ -786,6 +793,18 @@ function registerIpc(): void {
     persistable.dateFormat = cleanDateFormat(settings.dateFormat)
     persistable.firstDayOfWeek = cleanFirstDay(settings.firstDayOfWeek)
     persistable.workingHours = cleanWorkingHours(settings.workingHours)
+    persistable.mcp = {
+      enabled: Boolean(settings.mcp.enabled),
+      hiddenAccountIds: Array.isArray(settings.mcp.hiddenAccountIds)
+        ? settings.mcp.hiddenAccountIds.map((s) => String(s).trim()).filter(Boolean)
+        : [],
+      hiddenFolders: Array.isArray(settings.mcp.hiddenFolders)
+        ? settings.mcp.hiddenFolders.map((s) => String(s).trim()).filter(Boolean)
+        : [],
+      hiddenSenders: Array.isArray(settings.mcp.hiddenSenders)
+        ? settings.mcp.hiddenSenders.map((s) => String(s).trim()).filter(Boolean)
+        : []
+    }
     db.saveSettings(persistable)
     companionBridge?.invalidateSyncCache()
     configureRegion(persistable)
@@ -892,8 +911,7 @@ function registerIpc(): void {
     // Stop active sync / IDLE watchers for this account before chunk-deleting its data
     await syncManager.stopAccount(id)
     // Best effort: ask Google to end this sign-in too, without holding up the removal
-    const googleRefreshToken = (JSON.parse(secrets.get(`google_tokens:${id}`) || '{}') as { refresh_token?: string })
-      .refresh_token
+    const googleRefreshToken = extractGoogleRefreshToken(secrets.get(`google_tokens:${id}`))
     if (googleRefreshToken) {
       void fetch('https://oauth2.googleapis.com/revoke', {
         method: 'POST',
@@ -1679,6 +1697,17 @@ function registerIpc(): void {
   const forwardedFiles = new ForwardedFiles(db, join(app.getPath('userData'), 'forwarded-files'), (source) =>
     resolveAttachmentToCache(source)
   )
+  syncManager.setOnDraftAttachmentPathsCleared(async (paths) => {
+    // Keep still-valid discarded draft attachment paths authorized in memory for this session
+    // (like mail:scheduled-cancel) so clicking Undo on "Draft discarded" can still send or re-save them.
+    for (const candidate of paths) {
+      if (!candidate) continue
+      const resolved = await realpath(candidate).catch(() => null)
+      if (resolved && resolved === candidate) authorizedLocalAttachmentPaths.add(resolved)
+    }
+    // Delay deleting orphaned forwarded-files copies until the Undo window has passed.
+    forwardedFiles.scheduleReleaseOrphaned(paths)
+  })
   void forwardedFiles.sweep().catch(() => undefined)
 
   // A draft is saved without a file that is gone, and says so: refusing it would lose the whole letter.
@@ -3086,10 +3115,17 @@ function registerIpc(): void {
         },
         relaunchAndExit: () => {
           setTimeout(() => {
+            stallLogger?.stop()
+            dataUpdateBroadcaster.stop()
             companionBridge?.stop()
             triageWorker?.stop()
             syncManager?.stop()
             wipeIconProbeDirSync()
+            try {
+              db?.close()
+            } catch {
+              // Best-effort DB close before relaunch
+            }
             app.releaseSingleInstanceLock()
             app.relaunch()
             app.exit(0)
@@ -3097,6 +3133,8 @@ function registerIpc(): void {
         },
         quitApp: () => {
           setTimeout(() => {
+            stallLogger?.stop()
+            dataUpdateBroadcaster.stop()
             companionBridge?.stop()
             triageWorker?.stop()
             syncManager?.stop()
@@ -3172,8 +3210,17 @@ if (!gotSingleInstanceLock) {
   })
 
   app.on('will-quit', () => {
+    stallLogger?.stop()
+    dataUpdateBroadcaster.stop()
     companionBridge?.stop()
+    triageWorker?.stop()
+    syncManager?.stop()
     wipeIconProbeDirSync()
+    try {
+      db?.close()
+    } catch {
+      // Best-effort DB close on quit
+    }
   })
 
   app.whenReady().then(async () => {
@@ -3214,6 +3261,7 @@ if (!gotSingleInstanceLock) {
   await updateMailDatabaseLayout(userData)
   db = new GlassmailDB(userData)
   setBackgroundCloudCallStore(db)
+  setInteractiveCloudCallStore(db)
   secrets = new SecretStore(userData)
   // Migrate any legacy plaintext Google OAuth Client Secret out of SQLite into DPAPI SecretStore
   const initialSettings = db.getSettings()

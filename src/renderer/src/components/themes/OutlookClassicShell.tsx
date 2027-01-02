@@ -63,6 +63,7 @@ import { buildReplyComposerState, messageToAnswer } from '../../utils/replyHelpe
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHoverDom } from '../../hooks/useInstantRowHover'
 import { usePaneZoom } from '../../hooks/usePaneZoom'
+import { useSelectAllVisibleThreads } from '../../hooks/useSelectAllVisibleThreads'
 import { resolveRowActionTargets } from '../../utils/threadSelection'
 import appIcon from '../../assets/icon.png'
 import type {
@@ -769,6 +770,8 @@ export const OutlookClassicShell: React.FC<{
   useEffect(() => {
     setVisibleThreadIds(visibleThreadIds)
   }, [visibleThreadIds, setVisibleThreadIds])
+
+  useSelectAllVisibleThreads(visibleThreadIds)
 
   const hoverLayoutKey = useMemo(() => visibleThreadIds.join(','), [visibleThreadIds])
   const {
@@ -1892,7 +1895,7 @@ export const OutlookClassicShell: React.FC<{
                 <section
                   ref={readerZoomRef}
                   data-reading-pane="true"
-                  className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
+                  className="@container relative flex min-w-0 flex-1 flex-col overflow-hidden"
                   style={{ background: c.readerBg }}
                 >
                   {readerZoomBadge}
@@ -1904,9 +1907,9 @@ export const OutlookClassicShell: React.FC<{
                         className="border-b px-6 py-3.5"
                         style={{ background: c.readerHeaderBg, borderColor: c.border }}
                       >
-                        <div className="flex items-start justify-between gap-3">
-                          <h1 className="text-[18px] font-semibold leading-snug">{selectedThread.subject}</h1>
-                          <div className="flex shrink-0 items-center gap-2">
+                        <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+                          <h1 className="min-w-0 break-words text-[18px] font-semibold leading-snug">{selectedThread.subject}</h1>
+                          <div className="flex max-w-full flex-wrap items-center gap-2">
                             {selectedThread.messages.length > 1 && (
                               <button
                                 onClick={() => {
@@ -2194,8 +2197,8 @@ export const OutlookClassicShell: React.FC<{
                             style={{ borderColor: c.borderSubtle }}
                           >
                             {/* Classic Outlook Message Header with inline Reply/Reply All/Forward */}
-                            <div className="flex items-start justify-between gap-3">
-                              <div className="flex items-start gap-3">
+                            <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 @[420px]:flex-nowrap">
+                              <div className="flex w-full min-w-0 items-start gap-3 @[420px]:w-auto">
                                 {isMulti && !isLatest && (
                                   <button
                                     onClick={() => setExpandedMsgIds((prev) => ({ ...prev, [m.id]: false }))}
@@ -2212,7 +2215,7 @@ export const OutlookClassicShell: React.FC<{
                                 >
                                   {(m.from.name || m.from.email).slice(0, 2).toUpperCase()}
                                 </div>
-                                <div>
+                                <div className="min-w-0 break-words">
                                   <div className="flex flex-wrap items-center gap-1.5 text-[13.5px] font-semibold">
                                     <span>{m.from.name || m.from.email}</span>
                                     <span className="text-[12px] font-normal" style={{ color: c.textMuted }}>
@@ -2273,7 +2276,7 @@ export const OutlookClassicShell: React.FC<{
                               </div>
 
                               {/* Signature Classic Outlook Inline Action Buttons */}
-                              <div className="flex shrink-0 items-center gap-1">
+                              <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1">
                                 <button
                                   onClick={() => openReply('reply', m)}
                                   className="inline-flex items-center gap-1 rounded-[3px] border px-2 py-1 text-[11.5px] transition hover:bg-[var(--bg-hover)]"

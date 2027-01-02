@@ -760,8 +760,9 @@ export const TriageView: React.FC = () => {
             </button>
             <button
               onClick={() => {
+                const outlookPrefixes = settings?.uiTheme === 'outlook-classic'
                 if (detail) {
-                  openComposer(buildReplyComposerState(detail, 'reply'))
+                  openComposer(buildReplyComposerState(detail, 'reply', undefined, { outlookPrefixes }))
                 } else if (currentSummary) {
                   openComposer({
                     mode: 'reply',
@@ -769,7 +770,7 @@ export const TriageView: React.FC = () => {
                     to: currentSummary.latestFrom.email,
                     subject: /^re:/i.test(currentSummary.subject)
                       ? currentSummary.subject
-                      : `Re: ${currentSummary.subject}`,
+                      : `${outlookPrefixes ? 'RE: ' : 'Re: '}${currentSummary.subject}`,
                     replyToThreadId: currentSummary.id
                   })
                 }

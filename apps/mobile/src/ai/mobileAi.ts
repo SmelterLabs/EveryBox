@@ -51,7 +51,7 @@ export const AI_PROVIDER_DEFAULTS: Record<
   },
   openai: {
     label: 'OpenAI',
-    defaultModel: 'gpt-4o-mini',
+    defaultModel: 'gpt-4.1-mini',
     needsKey: true,
     hint: 'Direct device-to-OpenAI HTTPS with your own API key stored in Android Keystore.'
   },

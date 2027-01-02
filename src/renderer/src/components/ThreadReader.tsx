@@ -29,6 +29,7 @@ import {
   Home,
   Mail,
   MapPin,
+  MoreHorizontal,
   RefreshCw,
   Reply,
   ReplyAll,
@@ -135,6 +136,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     settings,
     accounts,
     viewingTrash,
+    viewingJunk,
     selectedThreadId,
     selectedThread,
     storePreDraft,
@@ -175,6 +177,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
       settings: s.settings,
       accounts: s.accounts,
       viewingTrash: s.activeMailbox === 'trash' && !s.activeFolderName && !s.parsedSearch,
+      viewingJunk: s.activeMailbox === 'junk' && !s.activeFolderName && !s.parsedSearch,
       selectedThreadId: s.selectedThreadId,
       selectedThread: s.selectedThread,
       storePreDraft: s.selectedThread
@@ -239,6 +242,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
   const [selectedVoiceId, setSelectedVoiceId] = useState<string | undefined>(undefined)
   const [showSnoozeMenu, setShowSnoozeMenu] = useState(false)
   const [showRemindMenu, setShowRemindMenu] = useState(false)
+  const [showMoreMenu, setShowMoreMenu] = useState(false)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   // Earlier messages that were unread when the conversation was opened stay out of the "Older" pile
   const [unreadIds, setUnreadIds] = useState<Record<string, boolean>>({})
@@ -268,6 +272,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
   } | null>(null)
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
+  const moreMenuRef = useRef<HTMLDivElement | null>(null)
   const draftCardRef = useRef<HTMLDivElement | null>(null)
   const earlierRef = useRef<HTMLDivElement | null>(null)
   const pileRef = useRef<HTMLDivElement | null>(null)
@@ -424,6 +429,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     activeDraftRequestIdRef.current = null
     setShowSnoozeMenu(false)
     setShowRemindMenu(false)
+    setShowMoreMenu(false)
     setContextMenu(null)
     setImplicitEditorState(null)
     setRsvpBusyKey(null)
@@ -434,6 +440,26 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     setRecipientsMsgIds({})
     setOpenPile(null)
   }, [selectedThread?.id])
+
+  useEffect(() => {
+    if (!showMoreMenu) return
+    const onMouseDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setShowMoreMenu(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowMoreMenu(false)
+      }
+    }
+    document.addEventListener('mousedown', onMouseDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [showMoreMenu])
 
   const aiUnconfigured = isAIUnconfigured(settings?.ai)
 
@@ -550,7 +576,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
 
   const deleteAction = deleteActionFor([selectedThread], accounts)
   const deleteLabel = deleteAction === 'trash' ? 'Move to Trash' : 'Delete'
-  const spamAction = spamActionFor([selectedThread])
+  const spamAction = spamActionFor([selectedThread], !isPopout && viewingJunk ? 'junk' : undefined)
   const deleteOpenThread = () => (isPopout ? deletePopoutThread() : trashThreads([selectedThread.id]))
 
   const { drafts, lead, earlier, trashed } = arrangeConversation(selectedThread.messages, viewingTrash)
@@ -599,7 +625,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
   }
 
   const handleReply = (mode: 'reply' | 'replyAll' | 'forward', targetMsg?: Message) => {
-    openComposer(buildReplyComposerState(selectedThread, mode, targetMsg || latestMsg))
+    openComposer(
+      buildReplyComposerState(selectedThread, mode, targetMsg || latestMsg, {
+        outlookPrefixes: settings?.uiTheme === 'outlook-classic'
+      })
+    )
   }
 
   const latestDraftMsg = [...selectedThread.messages].reverse().find(isOpenDraft)
@@ -1728,12 +1758,13 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                 const rect = e.currentTarget.getBoundingClientRect()
                 setShowRemindMenu(false)
                 setShowSnoozeMenu(false)
+                setShowMoreMenu(false)
                 openMoveToPopover([selectedThread.id], selectedThread.accountId, {
                   left: rect.left,
                   top: rect.bottom + 6
                 })
               }}
-              className={actionPill}
+              className={`${actionPill} @max-[380px]:hidden`}
               data-open={moveToPopoverAnchorOpen ? '' : undefined}
               title="Move to folder (V)"
               aria-label="Move to folder"
@@ -1776,6 +1807,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                 onClick={() => {
                   setShowRemindMenu((v) => !v)
                   setShowSnoozeMenu(false)
+                  setShowMoreMenu(false)
                 }}
                 className={actionPill}
                 data-open={showRemindMenu ? '' : undefined}
@@ -1844,6 +1876,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                 onClick={() => {
                   setShowSnoozeMenu((v) => !v)
                   setShowRemindMenu(false)
+                  setShowMoreMenu(false)
                 }}
                 className={actionPill}
                 data-open={showSnoozeMenu ? '' : undefined}
@@ -1887,6 +1920,66 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                   >
                     Next week
                   </button>
+                </div>
+              )}
+            </div>
+
+            <div ref={moreMenuRef} className="relative hidden @max-[380px]:block">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMoreMenu((v) => !v)
+                  setShowRemindMenu(false)
+                  setShowSnoozeMenu(false)
+                }}
+                className={actionPill}
+                data-open={showMoreMenu ? '' : undefined}
+                data-testid="reader-toolbar-overflow-btn"
+                title="More actions"
+                aria-label="More actions"
+                aria-haspopup="menu"
+                aria-expanded={showMoreMenu}
+              >
+                <MoreHorizontal size={16} className={actionIcon} />
+              </button>
+              {showMoreMenu && (
+                <div
+                  role="menu"
+                  data-testid="reader-toolbar-overflow-menu"
+                  className="surface-pop absolute right-0 top-11 z-30 w-48 rounded-xl border p-1.5 shadow-xl"
+                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      setShowMoreMenu(false)
+                      openMoveToPopover([selectedThread.id], selectedThread.accountId, {
+                        left: rect.left,
+                        top: rect.bottom + 6
+                      })
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[13px] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <FolderInput size={15} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
+                    <span>Move to folder</span>
+                  </button>
+                  {spamAction && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setShowMoreMenu(false)
+                        void markSpam([selectedThread.id], spamAction.spam, { isPopout })
+                      }}
+                      title={spamAction.title}
+                      className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[13px] transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <ShieldAlert size={15} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
+                      <span>{spamAction.label}</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>

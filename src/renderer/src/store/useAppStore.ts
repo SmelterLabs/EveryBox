@@ -2267,6 +2267,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   // ---- Multi-Account Focus Toggles ----
   selectAllAccounts: async () => {
+    const behavior = get().settings?.accountSwitchBehavior || 'first-email'
+    const stayOnHome = get().inboxHomeRequested || behavior === 'home'
     const switchSeq = ++mailboxSwitchSeq
     set({
       activeAccountIds: [],
@@ -2276,7 +2278,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       selectedThreadId: null,
       selectedThread: null,
       switchingMailbox: true,
-      inboxHomeRequested: false,
+      inboxHomeRequested: stayOnHome,
       selectionIsAutoDefault: false,
       checkedThreadIds: [],
       lastCheckedThreadId: null
@@ -2300,6 +2302,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const behavior = get().settings?.accountSwitchBehavior || 'first-email'
     const stayOnHome = wasOnHome || behavior === 'home'
+    const rememberedThreadId = behavior === 'last-email' ? get().lastSelectedThreadByAccount[accountId] : undefined
     const switchSeq = ++mailboxSwitchSeq
     set({
       activeAccountIds: [accountId],
@@ -2320,10 +2323,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       // If Inbox Home was explicitly requested (or configured for account switches), keep it open
       if (stayOnHome) return
 
-      if (behavior === 'last-email') {
-        const lastId = get().lastSelectedThreadByAccount[accountId]
-        if (lastId && lastId !== get().selectedThreadId && get().threads.some((t) => t.id === lastId)) {
-          await get().selectThread(lastId, { keepComposer: true })
+      if (behavior === 'last-email' && rememberedThreadId) {
+        if (rememberedThreadId !== get().selectedThreadId && get().threads.some((t) => t.id === rememberedThreadId)) {
+          await get().selectThread(rememberedThreadId, { keepComposer: true })
         }
       }
     } finally {
@@ -2379,17 +2381,28 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (next.length === 0 || next.length === accounts.length) {
       next = []
     }
+    const behavior = get().settings?.accountSwitchBehavior || 'first-email'
+    const stayOnHome = get().inboxHomeRequested || behavior === 'home'
+    const rememberedThreadId =
+      behavior === 'last-email' && next.length === 1 ? get().lastSelectedThreadByAccount[next[0]] : undefined
     const switchSeq = ++mailboxSwitchSeq
     set({
       activeAccountIds: next,
       activeWorkspaceId: next.length === 0 ? 'ws-all' : null,
       activeFolderName: null,
       visibleThreadIds: [],
+      ...(stayOnHome ? { selectedThreadId: null, selectedThread: null, selectionIsAutoDefault: false } : {}),
       switchingMailbox: true,
-      inboxHomeRequested: false
+      inboxHomeRequested: stayOnHome
     })
     try {
       await get().refreshActiveScope()
+      if (stayOnHome) return
+      if (behavior === 'last-email' && rememberedThreadId) {
+        if (rememberedThreadId !== get().selectedThreadId && get().threads.some((t) => t.id === rememberedThreadId)) {
+          await get().selectThread(rememberedThreadId, { keepComposer: true })
+        }
+      }
     } finally {
       if (switchSeq === mailboxSwitchSeq) {
         set({ switchingMailbox: false })
@@ -2398,17 +2411,34 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   selectWorkspace: async (ws) => {
+    const behavior = get().settings?.accountSwitchBehavior || 'first-email'
+    const stayOnHome = get().inboxHomeRequested || behavior === 'home'
+    const rememberedThreadId =
+      behavior === 'last-email' && ws.accountIds.length === 1
+        ? get().lastSelectedThreadByAccount[ws.accountIds[0]]
+        : undefined
     const switchSeq = ++mailboxSwitchSeq
     set({
       activeAccountIds: ws.accountIds,
       activeWorkspaceId: ws.id,
       activeFolderName: null,
       visibleThreadIds: [],
+      selectedThreadId: null,
+      selectedThread: null,
       switchingMailbox: true,
-      inboxHomeRequested: false
+      inboxHomeRequested: stayOnHome,
+      selectionIsAutoDefault: false,
+      checkedThreadIds: [],
+      lastCheckedThreadId: null
     })
     try {
       await get().refreshActiveScope()
+      if (stayOnHome) return
+      if (behavior === 'last-email' && rememberedThreadId) {
+        if (rememberedThreadId !== get().selectedThreadId && get().threads.some((t) => t.id === rememberedThreadId)) {
+          await get().selectThread(rememberedThreadId, { keepComposer: true })
+        }
+      }
     } finally {
       if (switchSeq === mailboxSwitchSeq) {
         set({ switchingMailbox: false })

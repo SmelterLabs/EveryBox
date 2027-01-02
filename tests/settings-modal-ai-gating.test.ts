@@ -46,7 +46,6 @@ function makeSettings(): AppSettings {
     },
     mcp: {
       enabled: false,
-      allowMutations: false,
       hiddenAccountIds: [],
       hiddenFolders: ['junk', 'trash', 'drafts'],
       hiddenSenders: []

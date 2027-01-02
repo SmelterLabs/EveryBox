@@ -1239,19 +1239,22 @@ export async function createCompanionCalendarEvent(
 
 export async function deleteCompanionCalendarEvent(
   account: StoredAccount,
-  eventId: string
-): Promise<{ ok: boolean; error?: string }> {
+  eventId: string,
+  opts?: { allowSeriesDelete?: boolean }
+): Promise<{ ok: boolean; error?: string; code?: string }> {
   if (!account.imapHost || !account.username) {
     throw new Error('No Desktop Companion URL configured.')
   }
   const creds = await loadCredentials(account.id)
   const data = await callBridge(account.imapHost, creds.key, creds.deviceId, '/calendar/delete', {
     accountId: account.username,
-    eventId
+    eventId,
+    ...(opts?.allowSeriesDelete ? { allowSeriesDelete: true } : {})
   })
   return {
     ok: data.ok !== false,
-    error: typeof data.error === 'string' ? data.error : undefined
+    error: typeof data.error === 'string' ? data.error : undefined,
+    code: typeof data.code === 'string' ? data.code : undefined
   }
 }
 

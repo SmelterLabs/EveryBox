@@ -75,7 +75,6 @@ function makeAppSettings(uiTheme: 'outlook-classic' | 'gmail'): AppSettings {
     },
     mcp: {
       enabled: false,
-      allowMutations: false,
       hiddenAccountIds: [],
       hiddenFolders: [],
       hiddenSenders: []

@@ -65,7 +65,6 @@ function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     },
     mcp: {
       enabled: false,
-      allowMutations: false,
       hiddenAccountIds: [],
       hiddenFolders: [],
       hiddenSenders: []

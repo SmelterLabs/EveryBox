@@ -3401,10 +3401,11 @@ export class CompanionBridge {
         return { status: 403, body: { ok: false, error: 'Read-only calendar events cannot be deleted' } }
       }
 
-      let result: { ok: boolean; error?: string }
+      const allowSeriesDelete = body.allowSeriesDelete === true
+      let result: { ok: boolean; error?: string; code?: string }
       if (this.calendarManager) {
-        // The phone shows and removes one date
-        result = await this.calendarManager.deleteEvent(eventId, true)
+        // The phone shows and removes one date unless the user explicitly confirmed deleting the full series
+        result = await this.calendarManager.deleteEvent(eventId, !allowSeriesDelete)
       } else {
         this.db.deleteCalendarEvent(eventId)
         result = { ok: true }
@@ -3414,7 +3415,10 @@ export class CompanionBridge {
         this.bumpCalendarRevision()
         this.broadcastDataUpdated()
       }
-      return { status: result.ok ? 200 : 500, body: { ...result } }
+      return {
+        status: result.ok ? 200 : result.code === 'caldav_series_only' ? 409 : 500,
+        body: { ...result }
+      }
     }
 
     if (path.startsWith('/invite/') || path === '/calendar/update' || path === '/calendar/create-from-implicit') {

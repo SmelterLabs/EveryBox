@@ -227,9 +227,6 @@ export function widenedMcpVisibility(
   if (!prev?.enabled && Boolean(next.enabled)) {
     changes.push('enabling local AI agent (MCP) access')
   }
-  if (!prev?.allowMutations && Boolean(next.allowMutations)) {
-    changes.push('allowing local AI agent (MCP) mutations')
-  }
 
   const prevAccounts = (prev?.hiddenAccountIds || []).map((s) => String(s).trim()).filter(Boolean)
   const nextAccounts = new Set(parseMcpStringList(next.hiddenAccountIds, 'hiddenAccountIds'))

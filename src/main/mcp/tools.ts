@@ -2,6 +2,7 @@
  * Tools of the built-in local MCP server. Read-only: no send or delete tools.
  * Respects Settings › MCP (enabled toggle, hidden accounts/folders/senders).
  */
+import { randomBytes } from 'node:crypto'
 import type { GlassmailDB } from '../db/database'
 import type { Message, ThreadSummary } from '../../shared/types'
 import { parseNaturalLanguageSearch } from '../ai/nl-search'
@@ -869,8 +870,8 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
     return { counts, unreadByAccount }
   }
 
-  // Per-call randomized delimiter tag so untrusted email text cannot close the boundary
-  const boundaryTag = `email_content_${Math.random().toString(36).slice(2, 10)}`
+  // Per-call cryptographically randomized delimiter tag so untrusted email text cannot close the boundary
+  const boundaryTag = `email_content_${randomBytes(8).toString('hex')}`
   const wrapUntrusted = (text: string): string => {
     const safe = String(text || '').replace(new RegExp(`</?${boundaryTag}>`, 'gi'), '')
     return `<${boundaryTag}>${safe}</${boundaryTag}>`
