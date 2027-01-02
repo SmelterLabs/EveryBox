@@ -185,6 +185,14 @@ function isValidEmailAddress(raw: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)
 }
 
+function randomPendingHoldKey(prefix: 'pending-send' | 'pending-discard'): string {
+  const token =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  return `${prefix}:${token}`
+}
+
 const LOCAL_ONLY_SAVED = 'The mail server could not be reached. This draft is only on this computer.'
 
 async function loadAutosave(key: string, accountId?: string): Promise<SavedDraftSnapshot | null> {
@@ -716,14 +724,6 @@ const ComposerDialog: React.FC<{
       ? `draft:${composer.draftThreadId || composer.draftRemoteId}`
       : 'new'
 
-  // Unsaved new messages get a session-scoped hold key so opening another new message during the
-  // undo-send delay never adopts or releases the previous message's calendar holds.
-  const holdDraftKey = composer.replyToThreadId
-    ? `reply:${composer.replyToThreadId}`
-    : composer.draftThreadId || composer.draftRemoteId
-      ? `draft:${composer.draftThreadId || composer.draftRemoteId}`
-      : `new:${composer.sessionId}`
-
   // Everything written into the editor goes through here: the page loads whatever images it shows
   const [hasHeldImages, setHasHeldImages] = useState(false)
   const hasHeldImagesRef = useRef(false)
@@ -923,31 +923,38 @@ const ComposerDialog: React.FC<{
           .rebindDraftSchedulingHolds?.(
             seedRestored.map((item) => item.id),
             finalAccountId,
-            holdDraftKey,
+            autosaveKey,
             finalSubject,
             [...finalTo, ...finalCc]
           )
           .catch(() => undefined)
       }
-      void window.glassmail
-        .listDraftSchedulingHolds?.(holdDraftKey, finalAccountId)
-        .then((batches) => {
-          if (cancelled || !Array.isArray(batches) || batches.length === 0) return
-          const restored = batches
-            .map((b) => ({
-              id: b.id,
-              count: b.slots.filter((s) => s.status === 'held').length
-            }))
-            .filter((b) => b.count > 0)
-          if (restored.length > 0) {
-            setCreatedHoldBatches((prev) => {
-              const byId = new Map(prev.map((item) => [item.id, item]))
-              for (const item of restored) byId.set(item.id, item)
-              return Array.from(byId.values())
-            })
-          }
-        })
-        .catch(() => undefined)
+      // For unsaved new messages ('new'), only adopt DB holds when restoring the matching 'new'
+      // autosave (e.g. after a crash/restart). Saved drafts and replies always load their scoped
+      // holds unless that key is currently mid-send.
+      const shouldLoadStoredHolds =
+        !isAutosaveBeingSent(autosaveKey) && (autosaveKey !== 'new' || shouldRestoreAutosave)
+      if (shouldLoadStoredHolds) {
+        void window.glassmail
+          .listDraftSchedulingHolds?.(autosaveKey, finalAccountId)
+          .then((batches) => {
+            if (cancelled || !Array.isArray(batches) || batches.length === 0) return
+            const restored = batches
+              .map((b) => ({
+                id: b.id,
+                count: b.slots.filter((s) => s.status === 'held').length
+              }))
+              .filter((b) => b.count > 0)
+            if (restored.length > 0) {
+              setCreatedHoldBatches((prev) => {
+                const byId = new Map(prev.map((item) => [item.id, item]))
+                for (const item of restored) byId.set(item.id, item)
+                return Array.from(byId.values())
+              })
+            }
+          })
+          .catch(() => undefined)
+      }
       setShowSchedule(false)
       setShowLinkPopover(false)
       setShowEmojiPicker(false)
@@ -995,7 +1002,6 @@ const ComposerDialog: React.FC<{
     composer.quotedMessage,
     composer.restoredQuotedHtml,
     autosaveKey,
-    holdDraftKey,
     clearPendingAutosaveTimer,
     showInEditor
   ])
@@ -1462,6 +1468,18 @@ const ComposerDialog: React.FC<{
     let cancelPendingHoldRelease: (() => void) | null = null
     if (batchesToRelease.length > 0) {
       if (hadContent) {
+        const targetAcc = restoreSnapshot.accountId
+        if (targetAcc) {
+          void window.glassmail
+            .rebindDraftSchedulingHolds?.(
+              batchesToRelease.map((b) => b.id),
+              targetAcc,
+              randomPendingHoldKey('pending-discard'),
+              subject || '',
+              [...restoreSnapshot.toChips, ...restoreSnapshot.ccChips]
+            )
+            .catch(() => undefined)
+        }
         cancelPendingHoldRelease = scheduleDeferredHoldRelease(
           batchesToRelease.map((b) => b.id),
           6500
@@ -1585,14 +1603,14 @@ const ComposerDialog: React.FC<{
     }
     const draftRestore = makeDraftRestore()
     const secs = settings?.undoSendSeconds ?? 5
-    // Rebind active draft holds to a pending-send key immediately so another composer opened
-    // during the undo-send delay (even on the same thread) never adopts or releases them.
+    // Rebind active draft holds to a unique pending-send key immediately so another composer
+    // opened during the undo-send delay (or after restart) never adopts or releases them.
     if (holdBatchIds.length > 0 && targetAccountId) {
       void window.glassmail
         .rebindDraftSchedulingHolds?.(
           holdBatchIds,
           targetAccountId,
-          `pending-send:${composer.sessionId}:${Date.now()}`,
+          randomPendingHoldKey('pending-send'),
           payload.subject,
           [...recipients, ...ccList]
         )
@@ -1913,7 +1931,7 @@ const ComposerDialog: React.FC<{
         const res = await window.glassmail.createSchedulingHolds({
           accountId: targetAccountId,
           threadId: composer.replyToThreadId || null,
-          draftKey: holdDraftKey,
+          draftKey: autosaveKey,
           sentAt: null,
           subject: subject || '',
           recipients,
@@ -1926,6 +1944,22 @@ const ComposerDialog: React.FC<{
           const batchId = res.batch.id
           const createdCount = res.created
           setCreatedHoldBatches((prev) => [...prev, { id: batchId, count: createdCount }])
+          // Persist the autosave immediately alongside the hold batch so a crash right after
+          // inserting times recovers both the message text and its calendar holds.
+          clearPendingAutosaveTimer()
+          void persistAutosave(autosaveKey, {
+            accountId: targetAccountId,
+            toChips: recipients,
+            ccChips: mergeRecipients(ccChips, ccInput),
+            bccChips: mergeRecipients(bccChips, bccInput),
+            subject,
+            bodyHtml: readBodyHtml(),
+            bodyText: readBodyText(),
+            attachments,
+            quotedMessage: composer.quotedMessage,
+            restoredQuotedHtml,
+            savedAt: Date.now()
+          })
           if (res.failed === 0) {
             showToast(
               `Inserted ${slots.length} ${slots.length === 1 ? 'time' : 'times'} & held ${res.created} on calendar`,

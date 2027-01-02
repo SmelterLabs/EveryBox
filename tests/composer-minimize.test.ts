@@ -749,12 +749,12 @@ describe('Composer minimize and restore', () => {
       await Promise.resolve()
     })
 
-    // openComposer preserved restoredHoldBatches and rebound them to the restored session's hold key
+    // openComposer preserved restoredHoldBatches and rebound them back to the restored 'new' autosave key
     expect(useAppStore.getState().composer.restoredHoldBatches).toEqual([{ id: 'hold-saved-1', count: 1 }])
     expect(rebindDraftSchedulingHolds).toHaveBeenCalledWith(
       ['hold-saved-1'],
       TEST_ACCOUNT.id,
-      expect.stringMatching(/^new:\d+$/),
+      'new',
       'Times to meet',
       ['partner@example.com']
     )
@@ -814,8 +814,7 @@ describe('Composer minimize and restore', () => {
         restoredHoldBatches: [{ id: 'hold-msg-1', count: 1 }]
       })
     })
-    const session1 = useAppStore.getState().composer.sessionId
-    draftHolds.set(`new:${session1}`, [batch1])
+    draftHolds.set('new', [batch1])
     await act(async () => {
       await Promise.resolve()
     })
@@ -824,6 +823,15 @@ describe('Composer minimize and restore', () => {
     await act(async () => {
       sendBtn1.click()
     })
+
+    // Holds were moved out of 'new' to a unique pending-send key before the second composer opens
+    expect(rebindDraftSchedulingHolds).toHaveBeenCalledWith(
+      ['hold-msg-1'],
+      TEST_ACCOUNT.id,
+      expect.stringMatching(/^pending-send:/),
+      'First meeting',
+      ['first@example.com']
+    )
 
     // Before the undo-send window expires, open a brand-new message #2 on the same account
     await act(async () => {
@@ -835,9 +843,6 @@ describe('Composer minimize and restore', () => {
     await act(async () => {
       await Promise.resolve()
     })
-    const session2 = useAppStore.getState().composer.sessionId
-    expect(session2).not.toBe(session1)
-    expect(listDraftSchedulingHolds).toHaveBeenCalledWith(`new:${session2}`, TEST_ACCOUNT.id)
 
     // Closing the empty second composer must NOT release message #1's holds
     await act(async () => {
@@ -856,6 +861,157 @@ describe('Composer minimize and restore', () => {
         schedulingHoldBatchIds: ['hold-msg-1']
       })
     )
+  })
+
+  it('recovers unsaved new-message holds across app restart regardless of session id and prevents later messages from adopting them', async () => {
+    const draftHolds = new Map<string, Array<{ id: string; slots: Array<{ eventId: string; startAt: number; endAt: number; status: 'held' }> }>>()
+    const batch = {
+      id: 'hold-crash-recover',
+      slots: [{ eventId: 'ev-crash-1', startAt: Date.now() + 3600_000, endAt: Date.now() + 5400_000, status: 'held' as const }]
+    }
+    draftHolds.set('new', [batch])
+
+    let storedAutosave: {
+      draftKey: string
+      accountId: string
+      to: string[]
+      cc: string[]
+      bcc: string[]
+      subject: string
+      bodyHtml: string
+      bodyText: string
+      attachments: never[]
+      updatedAt: number
+    } | null = {
+      draftKey: 'new',
+      accountId: TEST_ACCOUNT.id,
+      to: ['maya@partner.example'],
+      cc: [],
+      bcc: [],
+      subject: 'Crash recovery test',
+      bodyHtml: '<p>Here are times that work</p>',
+      bodyText: 'Here are times that work',
+      attachments: [],
+      updatedAt: Date.now()
+    }
+
+    const listDraftSchedulingHolds = vi.fn(async (key: string) => draftHolds.get(key) ?? [])
+    const rebindDraftSchedulingHolds = vi.fn(async (ids: string[], _acc: string, nextKey: string) => {
+      for (const [k, list] of draftHolds.entries()) {
+        const moved = list.filter((b) => ids.includes(b.id))
+        if (moved.length > 0) {
+          draftHolds.set(k, list.filter((b) => !ids.includes(b.id)))
+          draftHolds.set(nextKey, [...(draftHolds.get(nextKey) ?? []), ...moved])
+        }
+      }
+      return ids.length
+    })
+    const releaseSchedulingHolds = vi.fn(async () => ({ ok: true, releasedCount: 1, failedCount: 0 }))
+    const sendEmail = vi.fn(async () => ({ ok: true }))
+    const getComposerAutosave = vi.fn(async (key: string) => (key === 'new' ? storedAutosave : null))
+    const deleteComposerAutosave = vi.fn(async (key: string) => {
+      if (key === 'new') storedAutosave = null
+      return { ok: true }
+    })
+
+    Object.assign(glassmail, {
+      listDraftSchedulingHolds,
+      rebindDraftSchedulingHolds,
+      releaseSchedulingHolds,
+      sendEmail,
+      getComposerAutosave,
+      deleteComposerAutosave
+    })
+
+    // Simulate app relaunch where sessionId starts back at 1 (different from the session that crashed)
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.setState((s) => ({
+        composer: {
+          ...s.composer,
+          open: true,
+          minimized: false,
+          sessionId: 1,
+          mode: 'new',
+          accountId: TEST_ACCOUNT.id,
+          to: '',
+          cc: '',
+          bcc: '',
+          subject: '',
+          body: '',
+          bodyHtml: undefined,
+          draftThreadId: undefined,
+          draftRemoteId: undefined,
+          replyToThreadId: undefined,
+          replyToMessageId: undefined,
+          restoredHoldBatches: undefined,
+          attachments: []
+        }
+      }))
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Both the autosaved text and the calendar holds pill returned on the recovered message
+    expect(container.textContent).toContain('1 held')
+    expect(listDraftSchedulingHolds).toHaveBeenCalledWith('new', TEST_ACCOUNT.id)
+
+    // Sending the recovered message includes the hold batch and clears the autosave
+    const sendBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      /^Send$/i.test((b.textContent || '').trim())
+    )!
+    await act(async () => {
+      sendBtn.click()
+    })
+    await act(async () => {
+      await useAppStore.getState().flushPendingUndoSends()
+    })
+    expect(sendEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: ['maya@partner.example'],
+        schedulingHoldBatchIds: ['hold-crash-recover']
+      })
+    )
+
+    // A later new message (e.g. sessionId 2 on the same account) must NOT adopt or release the old batch
+    listDraftSchedulingHolds.mockClear()
+    await act(async () => {
+      useAppStore.setState((s) => ({
+        composer: {
+          ...s.composer,
+          open: true,
+          minimized: false,
+          sessionId: 2,
+          mode: 'new',
+          accountId: TEST_ACCOUNT.id,
+          to: '',
+          cc: '',
+          bcc: '',
+          subject: '',
+          body: '',
+          bodyHtml: undefined,
+          draftThreadId: undefined,
+          draftRemoteId: undefined,
+          replyToThreadId: undefined,
+          replyToMessageId: undefined,
+          restoredHoldBatches: undefined,
+          attachments: []
+        }
+      }))
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(container.textContent).not.toContain('1 held')
+    expect(listDraftSchedulingHolds).not.toHaveBeenCalled()
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    expect(releaseSchedulingHolds).not.toHaveBeenCalled()
   })
 
   it('flushes deferred discard hold releases when the window closes before the 6.5s timer fires', async () => {
