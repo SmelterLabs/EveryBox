@@ -783,13 +783,36 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
             >
               {showCustomUrls
                 ? 'Hide custom local server URLs'
-                : 'Using a custom port or remote Ollama / LM Studio server?'}
+                : 'Using a custom port or remote Ollama / LM Studio / llama.cpp server?'}
             </button>
             {showCustomUrls && (
               <div
                 className="mt-2 grid grid-cols-2 gap-3 rounded-xl border p-3.5"
                 style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
               >
+                <div className="col-span-2">
+                  <label className="mb-1 block text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                    Local OpenAI / llama.cpp URL (e.g. http://127.0.0.1:8080)
+                  </label>
+                  <input
+                    value={draft.ai.localOpenAiUrl || ''}
+                    placeholder="http://127.0.0.1:8080"
+                    onChange={(e) => setDraft({ ...draft, ai: { ...draft.ai, localOpenAiUrl: e.target.value } })}
+                    onBlur={() => {
+                      void updateAndSave(draft).then((saved) => {
+                        if (!saved) return
+                        void runLocalAIDetection({
+                          localOpenAiUrl: draft.ai.localOpenAiUrl,
+                          ollamaUrl: draft.ai.ollamaUrl,
+                          lmStudioUrl: draft.ai.lmStudioUrl,
+                          forceRefresh: true
+                        })
+                      })
+                    }}
+                    className="w-full rounded-lg border bg-transparent px-3 py-1.5 text-[12.5px] outline-none"
+                    style={{ borderColor: 'var(--border-strong)' }}
+                  />
+                </div>
                 <div>
                   <label className="mb-1 block text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
                     Ollama URL (default: http://localhost:11434)
@@ -801,6 +824,7 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                       void updateAndSave(draft).then((saved) => {
                         if (!saved) return
                         void runLocalAIDetection({
+                          localOpenAiUrl: draft.ai.localOpenAiUrl,
                           ollamaUrl: draft.ai.ollamaUrl,
                           lmStudioUrl: draft.ai.lmStudioUrl,
                           forceRefresh: true
@@ -822,6 +846,7 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                       void updateAndSave(draft).then((saved) => {
                         if (!saved) return
                         void runLocalAIDetection({
+                          localOpenAiUrl: draft.ai.localOpenAiUrl,
                           ollamaUrl: draft.ai.ollamaUrl,
                           lmStudioUrl: draft.ai.lmStudioUrl,
                           forceRefresh: true
