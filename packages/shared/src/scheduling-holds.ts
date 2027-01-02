@@ -601,30 +601,44 @@ function clauseMentionsSlotDay(
   return null
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const WORD_CHAR_RE = /\w/
+// What may stand right before a timezone code: a clock time ('2', '10:30', '2 p.m.') or 'noon'
+const ENDS_WITH_CLOCK_TIME_RE = /(?:\d\s*(?:[ap]\.?m\.?)?|\bnoon)$/i
+
+/** True when `code` stands in the clause as a whole word, in exactly this case unless `ignoreCase`. */
+function hasWholeWord(clause: string, code: string, ignoreCase = false): boolean {
+  const wanted = ignoreCase ? code.toLowerCase() : code
+  for (let at = 0; at + code.length <= clause.length; at += 1) {
+    const found = clause.slice(at, at + code.length)
+    if ((ignoreCase ? found.toLowerCase() : found) !== wanted) continue
+    if (!WORD_CHAR_RE.test(clause.charAt(at - 1)) && !WORD_CHAR_RE.test(clause.charAt(at + code.length))) return true
+  }
+  return false
+}
+
+/** True when `code`, in any case, directly follows a clock time ('2pm est', '10:30 CT', 'noon IST'). */
+function followsClockTime(clause: string, code: string): boolean {
+  const wanted = code.toLowerCase()
+  for (let at = 0; at + code.length <= clause.length; at += 1) {
+    if (clause.slice(at, at + code.length).toLowerCase() !== wanted) continue
+    if (WORD_CHAR_RE.test(clause.charAt(at + code.length))) continue
+    // A clock time is short, so only the text just before the code is looked at
+    if (ENDS_WITH_CLOCK_TIME_RE.test(clause.slice(0, at).trimEnd().slice(-32))) return true
+  }
+  return false
 }
 
 function clauseMatchesShortTzCode(clause: string, shortCode: string, hasClockTime: boolean): boolean {
-  const esc = escapeRegExp(shortCode)
-  const upperEsc = escapeRegExp(shortCode.toUpperCase())
-  // Adjacent to a clock time ('2pm est', '10:30 CT', 'noon IST') is always unambiguous
-  const adjacentRe = new RegExp(
-    `(?:\\d(?::\\d{2})?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)?|\\bnoon)\\s*${esc}\\b`,
-    'i'
-  )
-  if (adjacentRe.test(clause)) return true
-  if (shortCode.length >= 4) {
-    // Longer codes (e.g. CEST, AEDT, AEST, NZDT) do not collide with prose
-    return new RegExp(`\\b${esc}\\b`, 'i').test(clause)
-  }
-  if (shortCode.length === 3) {
-    // 3-letter codes (EST, IST, CET, BST, CST, MST, PST, JST) require exact uppercase to avoid 'est'/'ist'
-    return new RegExp(`\\b${upperEsc}\\b`).test(clause)
-  }
+  // Adjacent to a clock time is always unambiguous
+  if (followsClockTime(clause, shortCode)) return true
+  // Longer codes (e.g. CEST, AEDT, AEST, NZDT) do not collide with prose
+  if (shortCode.length >= 4) return hasWholeWord(clause, shortCode, true)
+  const upperCode = shortCode.toUpperCase()
+  // 3-letter codes (EST, IST, CET, BST, CST, MST, PST, JST) require exact uppercase to avoid 'est'/'ist'
+  if (shortCode.length === 3) return hasWholeWord(clause, upperCode)
   // 2-letter codes (ET, CT, MT, PT) require uppercase AND either parentheses or a clock time in the clause
-  if (new RegExp(`\\(${upperEsc}\\)`).test(clause)) return true
-  return hasClockTime && new RegExp(`\\b${upperEsc}\\b`).test(clause)
+  if (clause.includes(`(${upperCode})`)) return true
+  return hasClockTime && hasWholeWord(clause, upperCode)
 }
 
 function detectExplicitClauseTimeZone(

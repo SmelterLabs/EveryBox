@@ -515,6 +515,21 @@ describe('Scheduling holds shared engine', () => {
         'Europe/Berlin'
       )?.eventId
     ).toBe('ev-est-14')
+    // The code counts in any case right after a clock time, but lowercase prose such as 'est' does not
+    for (const [bodyText, eventId] of [
+      ['2 p.m. est works.', 'ev-est-14'],
+      ['2pm works, c est bon.', 'ev-cet-14'],
+      [`2pm${' '.repeat(50_000)}EST works.`, 'ev-est-14']
+    ]) {
+      expect(
+        detectMentionedHoldSlots(
+          euBatch,
+          [{ id: 'm-code', fromEmail: 'maya@partner.example', date: createdRange + 20 * MIN, bodyText }],
+          ['alex@northwind.example'],
+          'Europe/Berlin'
+        )?.eventId
+      ).toBe(eventId)
+    }
 
     // 6) DST-split batch (slot 0 in EST Fri Mar 12, slot 1 in EDT Mon Mar 15) recognizes 'EDT' on slot 1
     const createdSplit = Date.UTC(2027, 2, 11, 14, 0)
