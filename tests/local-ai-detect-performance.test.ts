@@ -321,6 +321,39 @@ describe('detectLocalAI caching, parallel probes, and forceRefresh', () => {
     expect(res.localServerModels[0]?.id).toBe('model-8080')
   })
 
+  it('auto-detects local OpenAI-compatible servers on ports 8002-8005 and custom configured URLs', async () => {
+    const fakeBin = makeTempDir('everybox-empty-bin-')
+    vi.stubEnv('PATH', fakeBin)
+    vi.stubEnv('Path', fakeBin)
+    vi.stubEnv('LOCALAPPDATA', makeTempDir('everybox-empty-local-'))
+
+    vi.stubGlobal('fetch', async (url: string) => {
+      const s = String(url)
+      if (s === 'http://127.0.0.1:8003/v1/models') {
+        return new Response(JSON.stringify({ data: [{ id: 'local-gguf-model', owned_by: 'llamacpp' }] }))
+      }
+      if (s === 'http://127.0.0.1:9009/v1/models') {
+        return new Response(JSON.stringify({ data: [{ id: 'custom-port-model', owned_by: 'llamacpp' }] }))
+      }
+      throw new Error('ECONNREFUSED')
+    })
+
+    const detected = await detectLocalAI(baseSettings(), undefined, { forceRefresh: true })
+    expect(detected.localServerRunning).toBe(true)
+    expect(detected.localServerName).toBe('llama.cpp')
+    expect(detected.localServerUrlUsed).toBe('http://127.0.0.1:8003')
+    expect(detected.localServerModels[0]?.id).toBe('local-gguf-model')
+
+    const custom = await detectLocalAI(
+      { ...baseSettings(), localOpenAiUrl: 'http://127.0.0.1:9009' },
+      undefined,
+      { forceRefresh: true }
+    )
+    expect(custom.localServerRunning).toBe(true)
+    expect(custom.localServerUrlUsed).toBe('http://127.0.0.1:9009')
+    expect(custom.localServerModels[0]?.id).toBe('custom-port-model')
+  })
+
   it('uses a shorter 60s TTL on probe failure or when no local runtime is running, and a 5-minute TTL when a local runtime is running', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-06-01T12:00:00Z'))

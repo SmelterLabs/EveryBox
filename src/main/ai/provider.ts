@@ -975,8 +975,12 @@ async function probeOpenAiCompatibleServer(
 
   const defaults = [
     'http://127.0.0.1:8080',
-    'http://127.0.0.1:8001',
     'http://127.0.0.1:8000',
+    'http://127.0.0.1:8001',
+    'http://127.0.0.1:8002',
+    'http://127.0.0.1:8003',
+    'http://127.0.0.1:8004',
+    'http://127.0.0.1:8005',
     'http://127.0.0.1:8081'
   ]
   const candidates: string[] = configuredKey ? [configuredKey] : []

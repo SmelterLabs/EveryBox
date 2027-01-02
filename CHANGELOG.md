@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **MCP visibility controls in Settings › MCP Agents:** Choose which accounts are shared with local AI agents, hide specific folders (with Junk, Trash, and Drafts hidden by default and 1-click restore), and add or remove hidden senders and domains directly from Settings.
 
 ### Fixed
+- **Auto-detect finds local OpenAI / llama.cpp servers on ports 8000–8005 and lets you enter a custom URL:** Local AI auto-detection now probes `127.0.0.1:8002`–`8005` alongside `8080`, `8000`, `8001`, and `8081`, and **Settings › AI Providers** now includes a custom URL field for local OpenAI-compatible servers (`llama.cpp`, `vLLM`).
 - **Archived and deleted mail no longer shows twice on Android:** In password accounts added directly on the phone, a moved email could appear a second time in its conversation after the next sync.
 - **Android no longer answers or forwards a deleted email:** When the newest message of a conversation was in Trash, **Reply All** added its recipients, **Forward** sent that message, and the quick reply box named its sender. All of them, and AI drafts, now use the newest message that was not deleted.
 - **A draft cannot go out twice from Android:** After **Send Draft** on a reply, the draft stayed in the conversation looking unsent, also once it had gone. It now shows **Sending…** with **Undo**, and leaves the conversation when it is out.
