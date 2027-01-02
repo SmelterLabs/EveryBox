@@ -32,6 +32,7 @@ vi.mock('expo-crypto', () => ({
 }))
 
 import {
+  AI_PROVIDER_DEFAULTS,
   MOBILE_AI_CLOUD_CALLS_KEY,
   MOBILE_AI_CLOUD_CALLS_PER_DAY,
   MOBILE_AI_CLOUD_CALLS_PER_MINUTE,
@@ -84,6 +85,10 @@ afterEach(() => {
 })
 
 describe('mobileAi output token caps & native redirect blocking', () => {
+  it('aligns mobile OpenAI default model with desktop (gpt-4.1-mini)', () => {
+    expect(AI_PROVIDER_DEFAULTS.openai.defaultModel).toBe('gpt-4.1-mini')
+  })
+
   it('routes every provider through native postJsonWithHeaders with explicit output token caps and headers', async () => {
     const requests: Array<{
       url: string

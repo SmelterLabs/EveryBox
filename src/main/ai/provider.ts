@@ -13,7 +13,8 @@ import {
   ANTHROPIC_MESSAGES_URL,
   anthropicFailure,
   anthropicText,
-  buildAnthropicRequest
+  buildAnthropicRequest,
+  currentAnthropicModel
 } from '../../../packages/shared/src/anthropic'
 import type { SecretStore } from '../security/secrets'
 import type { AIImageInput } from './images'
@@ -1526,6 +1527,7 @@ export const BACKGROUND_CLOUD_CALLS_KV_KEY = 'ai_background_cloud_calls'
 export const DEFAULT_MAX_OUTPUT_TOKENS = 4096
 export const INTERACTIVE_CLOUD_CALLS_PER_MINUTE = 30
 export const INTERACTIVE_CLOUD_CALLS_PER_DAY = 2000
+export const INTERACTIVE_CLOUD_CALLS_KV_KEY = 'ai_interactive_cloud_calls'
 
 const ONE_MINUTE_MS = 60_000
 const ONE_DAY_MS = 86_400_000
@@ -1535,9 +1537,46 @@ export interface AICallCountKvStore {
   setRawKv(key: string, value: string): void
 }
 
+interface PersistedDailyCallCount {
+  date: string
+  count: number
+}
+
 let backgroundCloudCalls: number[] = []
 let backgroundCloudCallStore: AICallCountKvStore | null = null
-let interactiveCloudCalls: number[] = []
+let interactiveCloudMinuteCalls: number[] = []
+let interactiveCloudDaily: PersistedDailyCallCount = { date: '', count: 0 }
+let interactiveCloudCallStore: AICallCountKvStore | null = null
+
+function utcDayKey(now: number): string {
+  return new Date(now).toISOString().slice(0, 10)
+}
+
+function nextUtcMidnightMs(now: number): number {
+  const d = new Date(now)
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)
+}
+
+function parsePersistedDailyCallCount(raw: string | null): PersistedDailyCallCount {
+  if (!raw) return { date: '', count: 0 }
+  try {
+    const parsed = JSON.parse(raw) as { date?: unknown; count?: unknown } | null
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.date === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(parsed.date) &&
+      typeof parsed.count === 'number' &&
+      Number.isInteger(parsed.count) &&
+      parsed.count >= 0
+    ) {
+      return { date: parsed.date, count: parsed.count }
+    }
+  } catch {
+    // Fall back cleanly on malformed JSON
+  }
+  return { date: '', count: 0 }
+}
 
 function parsePersistedCallTimestamps(raw: string | null): number[] {
   if (!raw) return []
@@ -1563,6 +1602,19 @@ export function setBackgroundCloudCallStore(store: AICallCountKvStore | null): v
     backgroundCloudCalls = parsePersistedCallTimestamps(store.getRawKv(BACKGROUND_CLOUD_CALLS_KV_KEY))
   } catch {
     backgroundCloudCalls = []
+  }
+}
+
+export function setInteractiveCloudCallStore(store: AICallCountKvStore | null): void {
+  interactiveCloudCallStore = store
+  if (!store) {
+    interactiveCloudDaily = { date: '', count: 0 }
+    return
+  }
+  try {
+    interactiveCloudDaily = parsePersistedDailyCallCount(store.getRawKv(INTERACTIVE_CLOUD_CALLS_KV_KEY))
+  } catch {
+    interactiveCloudDaily = { date: '', count: 0 }
   }
 }
 
@@ -1604,27 +1656,42 @@ export function resetBackgroundCloudCalls(): void {
 }
 
 export function countInteractiveCloudCall(now = Date.now()): void {
-  interactiveCloudCalls = interactiveCloudCalls.filter((at) => at > now - ONE_DAY_MS)
-  const recentMinute = interactiveCloudCalls.filter((at) => at > now - ONE_MINUTE_MS)
-  if (recentMinute.length >= INTERACTIVE_CLOUD_CALLS_PER_MINUTE) {
-    const retryAfterMs = Math.max(1_000, recentMinute[0] + ONE_MINUTE_MS - now)
+  interactiveCloudMinuteCalls = interactiveCloudMinuteCalls.filter((at) => at > now - ONE_MINUTE_MS)
+  if (interactiveCloudMinuteCalls.length >= INTERACTIVE_CLOUD_CALLS_PER_MINUTE) {
+    const retryAfterMs = Math.max(1_000, interactiveCloudMinuteCalls[0] + ONE_MINUTE_MS - now)
     throw new InteractiveAILimitError(
       `Too many cloud AI requests right now (limit ${INTERACTIVE_CLOUD_CALLS_PER_MINUTE} per minute). Wait a moment and try again.`,
       retryAfterMs
     )
   }
-  if (interactiveCloudCalls.length >= INTERACTIVE_CLOUD_CALLS_PER_DAY) {
-    const retryAfterMs = Math.max(1_000, interactiveCloudCalls[0] + ONE_DAY_MS - now)
+
+  const today = utcDayKey(now)
+  if (interactiveCloudDaily.date !== today) {
+    interactiveCloudDaily = { date: today, count: 0 }
+  }
+  if (interactiveCloudDaily.count >= INTERACTIVE_CLOUD_CALLS_PER_DAY) {
+    const retryAfterMs = Math.max(1_000, nextUtcMidnightMs(now) - now)
     throw new InteractiveAILimitError(
-      `Daily cloud AI safety limit reached (${INTERACTIVE_CLOUD_CALLS_PER_DAY} requests in 24 hours). Switch to a local AI model or try again later.`,
+      `Daily cloud AI safety limit reached (${INTERACTIVE_CLOUD_CALLS_PER_DAY} requests per day). Switch to a local AI model or try again later.`,
       retryAfterMs
     )
   }
-  interactiveCloudCalls.push(now)
+
+  interactiveCloudMinuteCalls.push(now)
+  interactiveCloudDaily = { date: today, count: interactiveCloudDaily.count + 1 }
+  if (interactiveCloudCallStore) {
+    try {
+      interactiveCloudCallStore.setRawKv(INTERACTIVE_CLOUD_CALLS_KV_KEY, JSON.stringify(interactiveCloudDaily))
+    } catch {
+      // non-fatal: keep in-memory accounting active even if persistence fails
+    }
+  }
 }
 
 export function resetInteractiveCloudCalls(): void {
-  interactiveCloudCalls = []
+  interactiveCloudMinuteCalls = []
+  interactiveCloudDaily = { date: '', count: 0 }
+  interactiveCloudCallStore = null
 }
 
 const CLOUD_OR_REMOTE_PROVIDERS = new Set<string>([
@@ -1760,10 +1827,10 @@ function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-async function fetchWithRetry(
+export async function fetchWithRetry(
   doFetch: () => Promise<Response>,
   opts: {
-    provider: AISettings['provider']
+    provider?: AISettings['provider']
     label: string
     signal?: AbortSignal
     onTransientHttp?: (status: number) => void
@@ -2192,7 +2259,7 @@ async function completeAIInner(
         body: JSON.stringify({
           model,
           temperature: 0.3,
-          max_tokens: req.maxTokens || 4096,
+          max_tokens: req.maxTokens || DEFAULT_MAX_OUTPUT_TOKENS,
           stream: wantStream ? true : undefined,
           response_format: req.jsonMode ? { type: 'json_object' } : undefined,
           messages: [
@@ -2349,7 +2416,7 @@ async function completeAIInner(
         body: JSON.stringify({
           model,
           temperature: 0.3,
-          max_tokens: req.maxTokens || 1200,
+          max_tokens: req.maxTokens || DEFAULT_MAX_OUTPUT_TOKENS,
           stream: wantStream ? true : undefined,
           response_format: withResponseFormat && req.jsonMode ? { type: 'json_object' } : undefined,
           messages: [
@@ -2652,7 +2719,7 @@ async function completeAIInner(
           },
           body: JSON.stringify({
             model,
-            max_tokens: req.maxTokens || 2048,
+            max_tokens: req.maxTokens || DEFAULT_MAX_OUTPUT_TOKENS,
             stream: wantStream ? true : undefined,
             response_format: req.jsonMode ? { type: 'json_object' } : undefined,
             messages: [
@@ -2690,7 +2757,7 @@ async function completeAIInner(
           { type: 'text', text: req.prompt }
         ]
       : req.prompt
-    const model = settings.anthropicModel || ANTHROPIC_DEFAULT_MODEL
+    const model = currentAnthropicModel(settings.anthropicModel || ANTHROPIC_DEFAULT_MODEL)
     const request = buildAnthropicRequest({
       apiKey: key,
       model,

@@ -18,6 +18,7 @@ import {
   BACKGROUND_CLOUD_CALLS_PER_DAY,
   BackgroundAILimitError,
   DEFAULT_MAX_OUTPUT_TOKENS,
+  INTERACTIVE_CLOUD_CALLS_KV_KEY,
   INTERACTIVE_CLOUD_CALLS_PER_DAY,
   INTERACTIVE_CLOUD_CALLS_PER_MINUTE,
   InteractiveAILimitError,
@@ -27,8 +28,10 @@ import {
   invalidateLocalOpenAiProbeCache,
   resetBackgroundCloudCalls,
   resetInteractiveCloudCalls,
-  setBackgroundCloudCallStore
+  setBackgroundCloudCallStore,
+  setInteractiveCloudCallStore
 } from '../src/main/ai/provider'
+import { ANTHROPIC_DEFAULT_MODEL } from '../packages/shared/src/anthropic'
 import { evaluateEmailDecisions } from '../src/main/ai/decisions'
 import {
   COMPANION_AI_RATE_LIMIT_MAX,
@@ -150,18 +153,48 @@ describe('default output token caps when req.maxTokens is omitted', () => {
     await completeAI({ system: 'sys', prompt: 'hi' }, makeAi({ provider: 'gemini' }), secrets)
     await completeAI({ system: 'sys', prompt: 'hi' }, makeAi({ provider: 'openai' }), secrets)
     await completeAI({ system: 'sys', prompt: 'hi' }, makeAi({ provider: 'ollama', ollamaModel: 'llama3.2' }), secrets)
+    await completeAI({ system: 'sys', prompt: 'hi' }, makeAi({ provider: 'grok', grokModel: 'grok-3-mini' }), secrets)
+    await completeAI({ system: 'sys', prompt: 'hi' }, makeAi({ provider: 'lmstudio', lmStudioModel: 'local-model' }), secrets)
 
     const geminiReq = payloads.find((p) => p.url.includes('generativelanguage.googleapis.com'))!
     const openaiReq = payloads.find((p) => p.url.includes('api.openai.com'))!
     const ollamaReq = payloads.find((p) => p.url.includes('/api/chat'))!
+    const grokReq = payloads.find((p) => p.url.includes('api.x.ai'))!
+    const lmStudioReq = payloads.find((p) => p.url.includes(':1234/v1/chat/completions'))!
 
     expect((geminiReq.body.generationConfig as Record<string, unknown>)?.maxOutputTokens).toBe(DEFAULT_MAX_OUTPUT_TOKENS)
     expect(openaiReq.body.max_completion_tokens).toBe(DEFAULT_MAX_OUTPUT_TOKENS)
     expect((ollamaReq.body.options as Record<string, unknown>)?.num_predict).toBe(DEFAULT_MAX_OUTPUT_TOKENS)
+    expect(grokReq.body.max_tokens).toBe(DEFAULT_MAX_OUTPUT_TOKENS)
+    expect(lmStudioReq.body.max_tokens).toBe(DEFAULT_MAX_OUTPUT_TOKENS)
 
     // Cloud fetches also enforce manual redirect handling
     expect(geminiReq.init?.redirect).toBe('manual')
     expect(openaiReq.init?.redirect).toBe('manual')
+    expect(grokReq.init?.redirect).toBe('manual')
+  })
+
+  it('normalizes legacy Anthropic model aliases at request time', async () => {
+    const seenBodies: Record<string, unknown>[] = []
+    vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
+      if (init?.body) seenBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return new Response(
+        JSON.stringify({
+          content: [{ type: 'text', text: 'Normalized answer' }],
+          stop_reason: 'end_turn'
+        })
+      )
+    })
+
+    const res = await completeAI(
+      { system: 'sys', prompt: 'hi' },
+      makeAi({ provider: 'anthropic', anthropicModel: 'claude-sonnet-4-5-20250929' }),
+      secrets
+    )
+
+    expect(seenBodies).toHaveLength(1)
+    expect(seenBodies[0].model).toBe(ANTHROPIC_DEFAULT_MODEL)
+    expect(res.providerLabel).toBe(`Claude (${ANTHROPIC_DEFAULT_MODEL})`)
   })
 
   it('honors an explicit req.maxTokens override on Gemini, OpenAI, and Ollama', async () => {
@@ -229,6 +262,56 @@ describe('interactive cloud AI rate limits and daily safety ceiling', () => {
     expect(() => countInteractiveCloudCall(atCeiling)).toThrow(/Daily cloud AI safety limit/)
   })
 
+  it('persists the date-keyed interactive daily cloud counter across restarts and resets on the next UTC day', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'everybox-interactive-cap-db-'))
+    const db1 = new GlassmailDB(dir)
+    const day1 = Date.UTC(2027, 0, 15, 8, 0, 0)
+    try {
+      setInteractiveCloudCallStore(db1)
+      for (let i = 0; i < INTERACTIVE_CLOUD_CALLS_PER_DAY; i++) {
+        const minuteBucket = Math.floor(i / (INTERACTIVE_CLOUD_CALLS_PER_MINUTE - 1))
+        const ts = day1 + minuteBucket * 65_000 + (i % (INTERACTIVE_CLOUD_CALLS_PER_MINUTE - 1))
+        countInteractiveCloudCall(ts)
+      }
+      const raw = db1.getRawKv(INTERACTIVE_CLOUD_CALLS_KV_KEY)
+      expect(raw).toBe(JSON.stringify({ date: '2027-01-15', count: INTERACTIVE_CLOUD_CALLS_PER_DAY }))
+    } finally {
+      db1.close()
+    }
+
+    // Simulate full app restart: reset in-memory state and reopen SQLite
+    resetInteractiveCloudCalls()
+    const db2 = new GlassmailDB(dir)
+    try {
+      setInteractiveCloudCallStore(db2)
+      const sameDayLater = Date.UTC(2027, 0, 15, 22, 0, 0)
+      expect(() => countInteractiveCloudCall(sameDayLater)).toThrow(InteractiveAILimitError)
+      expect(() => countInteractiveCloudCall(sameDayLater)).toThrow(/Daily cloud AI safety limit/)
+
+      // Next UTC day resets the daily counter cleanly
+      const nextDay = Date.UTC(2027, 0, 16, 0, 1, 0)
+      expect(() => countInteractiveCloudCall(nextDay)).not.toThrow()
+      expect(db2.getRawKv(INTERACTIVE_CLOUD_CALLS_KV_KEY)).toBe(
+        JSON.stringify({ date: '2027-01-16', count: 1 })
+      )
+    } finally {
+      resetInteractiveCloudCalls()
+      db2.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('recovers cleanly from malformed persisted interactive daily counter JSON', () => {
+    const kv = new Map<string, string>([[INTERACTIVE_CLOUD_CALLS_KV_KEY, '{bad-json']])
+    setInteractiveCloudCallStore({
+      getRawKv: (k) => kv.get(k) ?? null,
+      setRawKv: (k, v) => void kv.set(k, v)
+    })
+    const ts = Date.UTC(2027, 0, 15, 10, 0, 0)
+    expect(() => countInteractiveCloudCall(ts)).not.toThrow()
+    expect(kv.get(INTERACTIVE_CLOUD_CALLS_KV_KEY)).toBe(JSON.stringify({ date: '2027-01-15', count: 1 }))
+  })
+
   it('skips interactive cloud rate limits for local servers (local-openai, lmstudio, non-cloud ollama)', async () => {
     vi.stubGlobal('fetch', async (url: string) => {
       if (String(url).endsWith('/v1/models')) {
@@ -274,6 +357,81 @@ describe('decision AI redirect blocking', () => {
       return err instanceof AIProviderError && err.category === 'permanent' && /redirects are blocked/i.test(err.message)
     })
     expect(seenRedirect).toBe('manual')
+  })
+
+  it.each<[string, 'jev' | 'openrouter-jev' | 'gemini-decisions' | 'openai-decisions', Record<string, string>]>([
+    ['TypeSafe Jev', 'jev', { jev: 'jev-key' }],
+    ['OpenRouter Jev', 'openrouter-jev', { openrouter: 'or-key' }],
+    ['Gemini Decisions', 'gemini-decisions', { gemini: 'gem-key' }],
+    ['OpenAI Decisions', 'openai-decisions', { openai: 'oai-key' }]
+  ])('retries transient 429/503 with Retry-After and succeeds for %s', async (_label, provider, apiKeys) => {
+    let attempts = 0
+    vi.stubGlobal('fetch', async () => {
+      attempts++
+      if (attempts === 1) {
+        return new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } })
+      }
+      if (attempts === 2) {
+        return new Response('service unavailable', { status: 503, headers: { 'retry-after': '0' } })
+      }
+      if (provider === 'openai-decisions') {
+        return new Response(
+          JSON.stringify({
+            answers: [
+              { name: 'bundle', type: 'choice', value: 'action' },
+              { name: 'urgency', type: 'score', value: 2 },
+              { name: 'needs_reply', type: 'predicate', value: true, probability: 0.9 },
+              { name: 'auto_draft_worthy', type: 'predicate', value: true, probability: 0.85 },
+              { name: 'has_implicit_event', type: 'predicate', value: false, probability: 0.1 },
+              { name: 'phishing_risk', type: 'score', value: 0 }
+            ]
+          })
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          answers: {
+            bundle: { choice: 'action' },
+            urgency: { score: 2 },
+            needs_reply: { noul: 0.9 },
+            auto_draft_worthy: { noul: 0.85 },
+            has_implicit_event: { noul: 0.1 },
+            phishing_risk: { score: 0 }
+          }
+        })
+      )
+    })
+
+    const res = await evaluateEmailDecisions(
+      { ...sampleEmail, priority: 'interactive' },
+      makeAi({ decision: { enabled: true, provider, autoDraftMinConfidence: 0.8 } }),
+      apiKeys,
+      secrets
+    )
+
+    expect(attempts).toBe(3)
+    expect(res.bundle).toBe('action')
+    expect(res.providerUsed).toBe(provider)
+  })
+
+  it('honors long Retry-After on 429 by failing fast with retryAfterMs on Decision AI calls', async () => {
+    let attempts = 0
+    vi.stubGlobal('fetch', async () => {
+      attempts++
+      return new Response('too many requests', { status: 429, headers: { 'retry-after': '60' } })
+    })
+
+    await expect(
+      evaluateEmailDecisions(
+        { ...sampleEmail, priority: 'interactive' },
+        makeAi({ decision: { enabled: true, provider: 'jev', autoDraftMinConfidence: 0.8 } }),
+        { jev: 'jev-key' },
+        secrets
+      )
+    ).rejects.toSatisfy((err: unknown) => {
+      return err instanceof AIProviderError && err.status === 429 && err.retryAfterMs === 60_000
+    })
+    expect(attempts).toBe(1)
   })
 })
 

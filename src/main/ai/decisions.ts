@@ -6,12 +6,12 @@ import type {
   ThreadAIBundle
 } from '../../shared/types'
 import {
-  AIProviderError,
   completeFastAI,
   countBackgroundCloudCall,
   countInteractiveCloudCall,
   extractJsonBlock,
   fenceUntrusted,
+  fetchWithRetry,
   stripThinkingTags,
   type AIPriority,
   type SecretReader
@@ -352,18 +352,6 @@ function parseSystemOneAnswers(
   }
 }
 
-function rejectDecisionRedirect(res: Response, label: string): void {
-  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
-    throw new AIProviderError(
-      `${label} returned an unexpected redirect (${res.status || 300}); redirects are blocked for security.`,
-      {
-        category: 'permanent',
-        status: res.status || 307
-      }
-    )
-  }
-}
-
 async function callJevLikeDecisionAPI(
   provider: 'jev' | 'openrouter-jev',
   input: EmailDecisionInput,
@@ -384,21 +372,21 @@ async function callJevLikeDecisionAPI(
   }
 
   const label = provider === 'jev' ? 'TypeSafe Jev' : 'OpenRouter Jev'
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    redirect: 'manual',
-    body: JSON.stringify({
-      model,
-      state: formatEmailState(input),
-      questions
-    }),
-    signal: AbortSignal.timeout(15_000)
-  })
-  rejectDecisionRedirect(res, label)
-  if (!res.ok) {
-    throw new Error(`${label} error (${res.status}): ${(await res.text()).slice(0, 240)}`)
-  }
+  const res = await fetchWithRetry(
+    () =>
+      fetch(endpoint, {
+        method: 'POST',
+        headers,
+        redirect: 'manual',
+        body: JSON.stringify({
+          model,
+          state: formatEmailState(input),
+          questions
+        }),
+        signal: AbortSignal.timeout(15_000)
+      }),
+    { label }
+  )
   const data = (await res.json()) as SystemOneResponse
   if (!data.answers || typeof data.answers !== 'object') {
     throw new Error(`${provider} returned no answers object.`)
@@ -418,24 +406,24 @@ async function callGeminiDecisionAPI(
   const model = decision?.model?.trim() || DEFAULT_DECISION_MODELS['gemini-decisions']
   const { questions, ruleKeyMap } = buildSystemOneQuestions(input)
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey
-    },
-    redirect: 'manual',
-    body: JSON.stringify({
-      model,
-      input: formatEmailState(input),
-      questions
-    }),
-    signal: AbortSignal.timeout(15_000)
-  })
-  rejectDecisionRedirect(res, 'Gemini Decisions')
-  if (!res.ok) {
-    throw new Error(`Gemini Decisions error (${res.status}): ${(await res.text()).slice(0, 240)}`)
-  }
+  const res = await fetchWithRetry(
+    () =>
+      fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        redirect: 'manual',
+        body: JSON.stringify({
+          model,
+          input: formatEmailState(input),
+          questions
+        }),
+        signal: AbortSignal.timeout(15_000)
+      }),
+    { label: 'Gemini Decisions' }
+  )
   const data = (await res.json()) as SystemOneResponse
   if (!data.answers || typeof data.answers !== 'object') {
     throw new Error('Gemini Decisions returned no answers object.')
@@ -557,24 +545,24 @@ async function callOpenAIDecisionAPI(
     })
   }
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`
-    },
-    redirect: 'manual',
-    body: JSON.stringify({
-      model,
-      input: formatEmailState(input),
-      questions
-    }),
-    signal: AbortSignal.timeout(15_000)
-  })
-  rejectDecisionRedirect(res, 'OpenAI Decisions')
-  if (!res.ok) {
-    throw new Error(`OpenAI Decisions error (${res.status}): ${(await res.text()).slice(0, 240)}`)
-  }
+  const res = await fetchWithRetry(
+    () =>
+      fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`
+        },
+        redirect: 'manual',
+        body: JSON.stringify({
+          model,
+          input: formatEmailState(input),
+          questions
+        }),
+        signal: AbortSignal.timeout(15_000)
+      }),
+    { label: 'OpenAI Decisions' }
+  )
   const data = (await res.json()) as OpenAIDecisionResponse
   if (!Array.isArray(data.answers)) {
     throw new Error('OpenAI Decisions returned no answers array.')
