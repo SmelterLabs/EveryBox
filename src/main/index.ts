@@ -2760,6 +2760,29 @@ function registerIpc(): void {
       typeof accountId === 'string' && accountId.trim() ? accountId : undefined
     )
   })
+  ipcMain.handle(
+    'calendar:rebind-draft-scheduling-holds',
+    (
+      _,
+      rawBatchIds: unknown,
+      rawAccountId: unknown,
+      rawNextDraftKey: unknown,
+      rawSubject?: unknown,
+      rawRecipients?: unknown
+    ) => {
+      const batchIds = Array.isArray(rawBatchIds)
+        ? rawBatchIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 20)
+        : []
+      const accountId = typeof rawAccountId === 'string' ? rawAccountId.trim() : ''
+      const nextDraftKey = typeof rawNextDraftKey === 'string' ? rawNextDraftKey.trim().slice(0, 200) : ''
+      if (batchIds.length === 0 || !accountId || !nextDraftKey) return 0
+      const subject = typeof rawSubject === 'string' ? rawSubject : undefined
+      const recipients = Array.isArray(rawRecipients)
+        ? rawRecipients.filter((r): r is string => typeof r === 'string' && r.trim().length > 0).slice(0, 100)
+        : undefined
+      return db.rebindDraftSchedulingHolds(batchIds, accountId, nextDraftKey, subject, recipients)
+    }
+  )
   ipcMain.handle('calendar:confirm-scheduling-hold', async (_, rawPayload: unknown) => {
     if (!rawPayload || typeof rawPayload !== 'object') {
       return { ok: false, error: 'Invalid hold confirmation payload.' }

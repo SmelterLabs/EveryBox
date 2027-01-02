@@ -635,7 +635,8 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
           description: 'Tentative hold created while sharing availability in EveryBox.',
           startAt: s.startAt,
           endAt: s.endAt,
-          allDay: false
+          allDay: false,
+          showAs: 'tentative' as const
         }))
       )
       if (res.created.length === 0) {
@@ -675,6 +676,12 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
       const batch = get().schedulingHolds.find((b) => b.id === payload.batchId)
       if (!batch || batch.status !== 'active') {
         return { ok: false, error: 'These calendar holds are no longer active.' }
+      }
+      if (batch.confirmedEventId || batch.slots.some((s) => s.status === 'confirmed')) {
+        return {
+          ok: false,
+          error: 'A meeting from these holds is already booked. Release the remaining unused holds.'
+        }
       }
       const chosen = batch.slots.find((s) => s.eventId === payload.eventId && s.status === 'held')
       if (!chosen) {
@@ -740,14 +747,16 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
             sendUpdates: payload.sendUpdates ?? 'all'
           })
           const mappedBatch = remote.batch ? holdBatchFromDesktop(remote.batch, link.phoneIdByDesktopId) : undefined
+          const stillActiveOnDesktop =
+            remote.batch?.status === 'active' || (remote.failedReleaseCount ?? 0) > 0
           if (remote.schedulingHolds) {
             set({
               schedulingHolds: mergeDesktopSchedulingHolds(
                 get().schedulingHolds,
                 remote.schedulingHolds,
                 link.phoneIdByDesktopId,
-                null,
-                remote.ok ? batch.id : undefined
+                stillActiveOnDesktop ? mappedBatch : null,
+                remote.ok && !stillActiveOnDesktop ? batch.id : undefined
               )
             })
             persist()
@@ -787,7 +796,8 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
         location: existingEvent.location || '',
         description,
         attendees,
-        sendUpdates: payload.sendUpdates ?? 'all'
+        sendUpdates: payload.sendUpdates ?? 'all',
+        showAs: 'busy'
       })
       if (!updated.ok) {
         return { ok: false, error: updated.error || 'Could not confirm the selected hold.' }
@@ -824,9 +834,10 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
           nextSlots.push(slot)
         }
       }
+      // Keep batch active if any unused sibling hold failed to delete so the user can retry release
       const nextBatch: SchedulingHoldBatch = {
         ...batch,
-        status: 'confirmed',
+        status: failedReleaseCount === 0 ? 'confirmed' : 'active',
         confirmedEventId: chosen.eventId,
         slots: nextSlots,
         updatedAt: Date.now()
@@ -920,7 +931,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
       }
       const nextBatch: SchedulingHoldBatch = {
         ...batch,
-        status: failedCount === 0 ? 'released' : 'active',
+        status: failedCount > 0 ? 'active' : batch.confirmedEventId ? 'confirmed' : 'released',
         slots: nextSlots,
         updatedAt: Date.now()
       }
@@ -992,7 +1003,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
       let updated = 0
       set((state) => ({
         schedulingHolds: state.schedulingHolds.map((batch) => {
-          if (!idSet.has(batch.id) || batch.status !== 'active') return batch
+          if (!idSet.has(batch.id) || batch.status !== 'active' || batch.sentAt) return batch
           if (payload.accountId && batch.accountId !== payload.accountId) return batch
           updated += 1
           return {

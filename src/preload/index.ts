@@ -435,6 +435,21 @@ const api = {
     ipcRenderer.invoke('calendar:list-scheduling-holds', threadId),
   listDraftSchedulingHolds: (draftKey: string, accountId?: string): Promise<SchedulingHoldBatch[]> =>
     ipcRenderer.invoke('calendar:list-draft-scheduling-holds', draftKey, accountId),
+  rebindDraftSchedulingHolds: (
+    batchIds: string[],
+    accountId: string,
+    nextDraftKey: string,
+    subject?: string,
+    recipients?: string[]
+  ): Promise<number> =>
+    ipcRenderer.invoke(
+      'calendar:rebind-draft-scheduling-holds',
+      batchIds,
+      accountId,
+      nextDraftKey,
+      subject,
+      recipients
+    ),
   confirmSchedulingHold: (
     payload: ConfirmSchedulingHoldPayload
   ): Promise<ConfirmSchedulingHoldResult> =>

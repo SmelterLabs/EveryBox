@@ -506,6 +506,9 @@ export async function createGoogleCalendarEvent(
     ? { date: formatLocalYmd(Math.max(payload.endAt, payload.startAt + 86_400_000)) }
     : { dateTime: new Date(payload.endAt).toISOString(), timeZone: repeat?.timeZone }
 
+  const googleStatus =
+    payload.showAs === 'tentative' ? 'tentative' : payload.showAs === 'busy' ? 'confirmed' : undefined
+
   const res = await calendar.events.insert({
     calendarId,
     // Default to 'none' unless the caller explicitly requests 'all' guest notifications
@@ -516,6 +519,7 @@ export async function createGoogleCalendarEvent(
       location: payload.location,
       start,
       end,
+      ...(googleStatus ? { status: googleStatus } : {}),
       ...(repeat && { recurrence: [`RRULE:FREQ=${repeat.freq}`] }),
       attendees: (payload.attendees || []).filter(Boolean).map((email) => ({ email }))
     }
@@ -528,6 +532,12 @@ export async function createGoogleCalendarEvent(
     const id = `${account.id}|gcal|${calendarId}|${item.id}`
     const { description, descriptionHtml } = normalizeEventDescription(item.description ?? payload.description ?? '')
     const meetingUrl = extractGoogleMeetingUrl(item, description, descriptionHtml)
+    const storedStatus: CalendarEvent['status'] =
+      item.status === 'cancelled'
+        ? 'cancelled'
+        : item.status === 'tentative' || (!item.status && googleStatus === 'tentative')
+          ? 'tentative'
+          : 'confirmed'
     db.upsertCalendarEvent({
       id,
       accountId: account.id,
@@ -545,7 +555,7 @@ export async function createGoogleCalendarEvent(
       endAt: payload.endAt,
       allDay: payload.allDay,
       attendees: (payload.attendees || []).map((email) => ({ email })),
-      status: 'confirmed',
+      status: storedStatus,
       source: 'google',
       readOnly: false
     })
@@ -573,6 +583,9 @@ export async function updateGoogleCalendarEvent(
 
   const attendees = mergeUpdatedAttendees(existing.attendees, payload.attendees)
 
+  const googleStatus =
+    payload.showAs === 'tentative' ? 'tentative' : payload.showAs === 'busy' ? 'confirmed' : undefined
+
   const res = await calendar.events.patch({
     calendarId,
     eventId: existing.remoteId,
@@ -584,6 +597,7 @@ export async function updateGoogleCalendarEvent(
       location: payload.location ?? '',
       start,
       end,
+      ...(googleStatus ? { status: googleStatus } : {}),
       attendees: attendees.map((a) => ({
         email: a.email,
         ...(a.name ? { displayName: a.name } : {}),
@@ -595,6 +609,13 @@ export async function updateGoogleCalendarEvent(
   const item = res.data
   const { description, descriptionHtml } = normalizeEventDescription(item.description ?? payload.description ?? '')
   const meetingUrl = extractGoogleMeetingUrl(item, description, descriptionHtml)
+  const storedStatus: CalendarEvent['status'] =
+    googleStatus ??
+    (item.status === 'cancelled'
+      ? 'cancelled'
+      : item.status === 'tentative'
+        ? 'tentative'
+        : existing.status)
 
   db.upsertCalendarEvent({
     id: existing.id,
@@ -614,7 +635,7 @@ export async function updateGoogleCalendarEvent(
     allDay: payload.allDay,
     attendees,
     attachments: existing.attachments,
-    status: existing.status,
+    status: storedStatus,
     source: 'google',
     readOnly: existing.readOnly
   })

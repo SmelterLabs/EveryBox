@@ -397,7 +397,7 @@ export class CalendarManager {
         endAt: payload.endAt,
         allDay: payload.allDay,
         attendees: (payload.attendees || []).map((email) => ({ email })),
-        status: 'confirmed',
+        status: payload.showAs === 'tentative' ? 'tentative' : 'confirmed',
         source: 'local',
         readOnly: false
       })
@@ -1209,7 +1209,12 @@ export class CalendarManager {
         allDay: normalizedPayload.allDay,
         attendees,
         attachments: ev.attachments,
-        status: ev.status,
+        status:
+          normalizedPayload.showAs === 'tentative'
+            ? 'tentative'
+            : normalizedPayload.showAs === 'busy'
+              ? 'confirmed'
+              : ev.status,
         source: ev.source,
         readOnly: ev.readOnly
       })
@@ -1369,7 +1374,8 @@ export class CalendarManager {
           startAt: slot.startAt,
           endAt: slot.endAt,
           allDay: false,
-          sendUpdates: 'none'
+          sendUpdates: 'none',
+          showAs: 'tentative'
         })
         if (res.ok && res.id) {
           holdSlots.push({
@@ -1427,6 +1433,12 @@ export class CalendarManager {
     const batch = this.db.getSchedulingHoldBatch(payload.batchId)
     if (!batch || batch.status !== 'active') {
       return { ok: false, error: 'These calendar holds are no longer active.' }
+    }
+    if (batch.confirmedEventId || batch.slots.some((s) => s.status === 'confirmed')) {
+      return {
+        ok: false,
+        error: 'A meeting from these holds is already booked. Release the remaining unused holds.'
+      }
     }
     const chosenSlot = batch.slots.find((s) => s.eventId === payload.eventId && s.status === 'held')
     if (!chosenSlot) {
@@ -1487,7 +1499,8 @@ export class CalendarManager {
       endAt: existingEvent.endAt,
       allDay: false,
       attendees,
-      sendUpdates: payload.sendUpdates ?? 'all'
+      sendUpdates: payload.sendUpdates ?? 'all',
+      showAs: 'busy'
     })
     if (!updateRes.ok) {
       return { ok: false, error: updateRes.error || 'Could not confirm the selected hold.' }
@@ -1524,8 +1537,9 @@ export class CalendarManager {
       }
     }
 
+    // Keep batch active when unused sibling holds failed to delete so the user can retry release from the banner
     const updatedBatch = this.db.updateSchedulingHoldBatch(batch.id, {
-      status: 'confirmed',
+      status: failedReleaseCount === 0 ? 'confirmed' : 'active',
       confirmedEventId: chosenSlot.eventId,
       slots: nextSlots
     })
@@ -1574,8 +1588,10 @@ export class CalendarManager {
       }
     }
 
+    const nextStatus =
+      failedCount > 0 ? 'active' : batch.confirmedEventId ? 'confirmed' : 'released'
     this.db.updateSchedulingHoldBatch(batch.id, {
-      status: failedCount === 0 ? 'released' : 'active',
+      status: nextStatus,
       slots: nextSlots
     })
     return {

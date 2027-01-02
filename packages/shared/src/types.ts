@@ -1313,6 +1313,8 @@ export interface CreateCalendarEventPayload {
   recurrence?: string
   /** The zone whose clock a repeated event follows, such as America/Chicago */
   timeZone?: string
+  /** Optional free/busy status for tentative scheduling holds ('tentative') or confirmed events ('busy') */
+  showAs?: 'tentative' | 'busy'
 }
 
 export interface UpdateCalendarEventPayload {
@@ -1325,6 +1327,8 @@ export interface UpdateCalendarEventPayload {
   allDay: boolean
   attendees?: string[]
   sendUpdates?: 'all' | 'none'
+  /** Optional free/busy status for tentative scheduling holds ('tentative') or confirmed events ('busy') */
+  showAs?: 'tentative' | 'busy'
 }
 
 export interface OutlookCalendarInfo {

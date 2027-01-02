@@ -469,6 +469,7 @@ function toGraphEvent(payload: CreateCalendarEventPayload | UpdateCalendarEventP
     isAllDay: payload.allDay,
     start: at(payload.startAt),
     end: at(payload.allDay ? Math.max(payload.endAt, payload.startAt + DAY_MS) : payload.endAt),
+    ...(payload.showAs ? { showAs: payload.showAs } : {}),
     ...(payload.attendees && {
       attendees: payload.attendees.filter(Boolean).map((address) => ({ emailAddress: { address }, type: 'required' }))
     })
@@ -507,7 +508,11 @@ export async function createMicrosoftEvent(
   const created = await graph.json<GraphEvent>('/me/events', { method: 'POST', body, prefer: IN_UTC })
   // The dates of a series have ids of their own, which the next sync brings
   if (repeat) return { ok: true }
-  const event = toStoredEvent(account, account.name, created)
+  const event = toStoredEvent(
+    account,
+    account.name,
+    payload.showAs && created.showAs === undefined ? { ...created, showAs: payload.showAs } : created
+  )
   db.upsertCalendarEvent(event)
   return { ok: true, id: event.id }
 }
@@ -540,7 +545,13 @@ export async function updateMicrosoftEvent(
   })
   db.runTransaction(() => {
     db.deleteCalendarEvent(existing.id)
-    db.upsertCalendarEvent(toStoredEvent(account, existing.calendarName, updated))
+    db.upsertCalendarEvent(
+      toStoredEvent(
+        account,
+        existing.calendarName,
+        payload.showAs && updated.showAs === undefined ? { ...updated, showAs: payload.showAs } : updated
+      )
+    )
   })
   return { ok: true }
 }

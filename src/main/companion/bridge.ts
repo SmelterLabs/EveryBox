@@ -3352,6 +3352,19 @@ export class CompanionBridge {
         return { status: 400, body: { ok: false, error: 'Invalid attendees list' } }
       }
 
+      if (
+        body.showAs !== undefined &&
+        body.showAs !== null &&
+        body.showAs !== 'tentative' &&
+        body.showAs !== 'busy'
+      ) {
+        return { status: 400, body: { ok: false, error: 'Invalid showAs value' } }
+      }
+      const showAs =
+        body.showAs === 'tentative' || body.showAs === 'busy'
+          ? (body.showAs as 'tentative' | 'busy')
+          : undefined
+
       const payload: CreateCalendarEventPayload = {
         accountId,
         calendarId: typeof body.calendarId === 'string' && body.calendarId.trim() ? body.calendarId.trim() : undefined,
@@ -3363,7 +3376,8 @@ export class CompanionBridge {
         allDay: Boolean(body.allDay),
         attendees: Array.isArray(body.attendees) ? (body.attendees as string[]) : undefined,
         recurrence: typeof body.recurrence === 'string' ? body.recurrence : undefined,
-        timeZone: typeof body.timeZone === 'string' ? body.timeZone : undefined
+        timeZone: typeof body.timeZone === 'string' ? body.timeZone : undefined,
+        ...(showAs !== undefined ? { showAs } : {})
       }
       if (payload.recurrence) {
         const { provider, caldavUrl } = this.db.getAccount(accountId) ?? {}
@@ -3397,7 +3411,7 @@ export class CompanionBridge {
           endAt: payload.endAt,
           allDay: payload.allDay,
           attendees: (payload.attendees || []).map((email) => ({ email })),
-          status: 'confirmed',
+          status: payload.showAs === 'tentative' ? 'tentative' : 'confirmed',
           source: 'local',
           readOnly: false
         })
@@ -3623,6 +3637,18 @@ export class CompanionBridge {
         body.sendUpdates === 'all' || body.sendUpdates === 'none'
           ? (body.sendUpdates as 'all' | 'none')
           : undefined
+      if (
+        body.showAs !== undefined &&
+        body.showAs !== null &&
+        body.showAs !== 'tentative' &&
+        body.showAs !== 'busy'
+      ) {
+        return { status: 400, body: { ok: false, error: 'Invalid showAs value' } }
+      }
+      const showAs =
+        body.showAs === 'tentative' || body.showAs === 'busy'
+          ? (body.showAs as 'tentative' | 'busy')
+          : undefined
       // Guests are left as they are unless explicitly supplied (e.g. confirming a scheduling hold)
       const result = await this.calendarManager!.updateEvent({
         eventId: ev.id,
@@ -3636,7 +3662,8 @@ export class CompanionBridge {
         endAt,
         allDay: Boolean(body.allDay),
         ...(attendees !== undefined ? { attendees } : {}),
-        ...(sendUpdates !== undefined ? { sendUpdates } : {})
+        ...(sendUpdates !== undefined ? { sendUpdates } : {}),
+        ...(showAs !== undefined ? { showAs } : {})
       })
       if (result.ok) {
         this.bumpCalendarRevision()

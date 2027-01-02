@@ -386,6 +386,7 @@ interface MobileAppState {
       allDay: boolean
       location?: string
       description?: string
+      showAs?: 'tentative' | 'busy'
     }>
   ) => Promise<{ created: Array<{ eventId: string; startAt: number; endAt: number }>; failed: number }>
   deleteCalendarEvent: (
@@ -1208,15 +1209,16 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         const owner =
           get().threads.find((t) => t.accountId === opts.accountId) ?? get().threads[0] ?? DEMO_THREADS[0]
         const id = `demo-event-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
-        added.push(
-          demoCalendarItem(owner, id, {
+        added.push({
+          ...demoCalendarItem(owner, id, {
             title: opts.title,
             startAt: opts.startAt,
             endAt: opts.endAt,
             allDay: Boolean(opts.allDay),
             location: opts.location
-          })
-        )
+          }),
+          ...(opts.showAs === 'tentative' ? { status: 'tentative' as const } : {})
+        })
         created.push({ eventId: id, startAt: opts.startAt, endAt: opts.endAt })
       }
       set((state) => ({ calendarEvents: [...state.calendarEvents, ...added] }))
@@ -1236,7 +1238,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           endAt: opts.endAt,
           allDay: opts.allDay,
           location: opts.location,
-          description: opts.description
+          description: opts.description,
+          showAs: opts.showAs
         })
         if (stored) {
           created.push({ eventId: stored.id, startAt: opts.startAt, endAt: opts.endAt })
@@ -1307,6 +1310,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
                   edit.attendees && edit.attendees.length > 0
                     ? edit.attendees.map((email) => ({ name: email, email, status: 'needsAction' as const }))
                     : e.attendees,
+                status:
+                  edit.showAs === 'tentative'
+                    ? 'tentative'
+                    : edit.showAs === 'busy'
+                      ? 'confirmed'
+                      : e.status,
                 source: e.source
               }
             : e

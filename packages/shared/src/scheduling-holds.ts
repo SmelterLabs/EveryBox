@@ -747,6 +747,7 @@ export function detectMentionedHoldSlots(
 
   for (const reply of externalReplies) {
     const freshText = stripQuotedReplyText(reply.bodyText || reply.snippet || '')
+      .replace(/[\u2018\u2019\u02BC]/g, "'")
     if (!freshText) continue
 
     const clauses = splitReplyClauses(freshText)

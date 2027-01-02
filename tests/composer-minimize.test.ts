@@ -682,6 +682,217 @@ describe('Composer minimize and restore', () => {
       })
     )
   })
+
+  it('restores holds on Undo after discarding a saved draft and includes them when sent', async () => {
+    const draftHolds = new Map<string, Array<{ id: string; slots: Array<{ eventId: string; startAt: number; endAt: number; status: 'held' }> }>>()
+    const batch = {
+      id: 'hold-saved-1',
+      slots: [{ eventId: 'ev-1', startAt: Date.now() + 3600_000, endAt: Date.now() + 5400_000, status: 'held' as const }]
+    }
+    draftHolds.set('draft:acc-1|saved-draft-1', [batch])
+
+    const listDraftSchedulingHolds = vi.fn(async (key: string) => draftHolds.get(key) ?? [])
+    const rebindDraftSchedulingHolds = vi.fn(async (ids: string[], _acc: string, nextKey: string) => {
+      for (const [k, list] of draftHolds.entries()) {
+        const moved = list.filter((b) => ids.includes(b.id))
+        if (moved.length > 0) {
+          draftHolds.set(k, list.filter((b) => !ids.includes(b.id)))
+          draftHolds.set(nextKey, [...(draftHolds.get(nextKey) ?? []), ...moved])
+        }
+      }
+      return ids.length
+    })
+    const releaseSchedulingHolds = vi.fn(async () => ({ ok: true, releasedCount: 1, failedCount: 0 }))
+    const deleteThreadsPermanently = vi.fn(async () => ({ ok: true }))
+    const sendEmail = vi.fn(async () => ({ ok: true }))
+    Object.assign(glassmail, {
+      listDraftSchedulingHolds,
+      rebindDraftSchedulingHolds,
+      releaseSchedulingHolds,
+      deleteThreadsPermanently,
+      sendEmail
+    })
+
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        to: 'partner@example.com',
+        subject: 'Times to meet',
+        body: 'How about Tuesday?',
+        bodyHtml: '<p>How about Tuesday?</p>',
+        draftThreadId: 'acc-1|saved-draft-1',
+        draftRemoteId: 'saved-1'
+      })
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    // Click Discard, then Undo
+    const discardBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      /discard/i.test(b.title || b.getAttribute('aria-label') || '')
+    )!
+    await act(async () => {
+      discardBtn.click()
+    })
+    expect(deleteThreadsPermanently).toHaveBeenCalledWith(['acc-1|saved-draft-1'], {
+      preserveSchedulingHolds: true
+    })
+    expect(releaseSchedulingHolds).not.toHaveBeenCalled()
+
+    await act(async () => {
+      await useAppStore.getState().toast!.undo!()
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    // openComposer preserved restoredHoldBatches and rebound them to the restored session's hold key
+    expect(useAppStore.getState().composer.restoredHoldBatches).toEqual([{ id: 'hold-saved-1', count: 1 }])
+    expect(rebindDraftSchedulingHolds).toHaveBeenCalledWith(
+      ['hold-saved-1'],
+      TEST_ACCOUNT.id,
+      expect.stringMatching(/^new:\d+$/),
+      'Times to meet',
+      ['partner@example.com']
+    )
+
+    // Sending includes the restored schedulingHoldBatchIds
+    const sendBtn = Array.from(container.querySelectorAll('button')).find((b) => /^Send$/i.test((b.textContent || '').trim()))!
+    await act(async () => {
+      sendBtn.click()
+    })
+    await act(async () => {
+      await useAppStore.getState().flushPendingUndoSends()
+    })
+    expect(sendEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        schedulingHoldBatchIds: ['hold-saved-1']
+      })
+    )
+    expect(releaseSchedulingHolds).not.toHaveBeenCalled()
+  })
+
+  it('keeps holds isolated between two new messages opened inside the undo-send window', async () => {
+    const draftHolds = new Map<string, Array<{ id: string; slots: Array<{ eventId: string; startAt: number; endAt: number; status: 'held' }> }>>()
+    const batch1 = {
+      id: 'hold-msg-1',
+      slots: [{ eventId: 'ev-msg-1', startAt: Date.now() + 3600_000, endAt: Date.now() + 5400_000, status: 'held' as const }]
+    }
+    const listDraftSchedulingHolds = vi.fn(async (key: string) => draftHolds.get(key) ?? [])
+    const rebindDraftSchedulingHolds = vi.fn(async (ids: string[], _acc: string, nextKey: string) => {
+      for (const [k, list] of draftHolds.entries()) {
+        const moved = list.filter((b) => ids.includes(b.id))
+        if (moved.length > 0) {
+          draftHolds.set(k, list.filter((b) => !ids.includes(b.id)))
+          draftHolds.set(nextKey, [...(draftHolds.get(nextKey) ?? []), ...moved])
+        }
+      }
+      return ids.length
+    })
+    const releaseSchedulingHolds = vi.fn(async () => ({ ok: true, releasedCount: 1, failedCount: 0 }))
+    const sendEmail = vi.fn(async () => ({ ok: true }))
+    Object.assign(glassmail, {
+      listDraftSchedulingHolds,
+      rebindDraftSchedulingHolds,
+      releaseSchedulingHolds,
+      sendEmail
+    })
+
+    // Open message #1 with a hold batch and send it (undoSendSeconds = 5 by default)
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        to: 'first@example.com',
+        subject: 'First meeting',
+        body: 'Offered Tuesday',
+        bodyHtml: '<p>Offered Tuesday</p>',
+        restoredHoldBatches: [{ id: 'hold-msg-1', count: 1 }]
+      })
+    })
+    const session1 = useAppStore.getState().composer.sessionId
+    draftHolds.set(`new:${session1}`, [batch1])
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    const sendBtn1 = Array.from(container.querySelectorAll('button')).find((b) => /^Send$/i.test((b.textContent || '').trim()))!
+    await act(async () => {
+      sendBtn1.click()
+    })
+
+    // Before the undo-send window expires, open a brand-new message #2 on the same account
+    await act(async () => {
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id
+      })
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    const session2 = useAppStore.getState().composer.sessionId
+    expect(session2).not.toBe(session1)
+    expect(listDraftSchedulingHolds).toHaveBeenCalledWith(`new:${session2}`, TEST_ACCOUNT.id)
+
+    // Closing the empty second composer must NOT release message #1's holds
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    expect(releaseSchedulingHolds).not.toHaveBeenCalled()
+
+    // Flushing message #1 sends with its hold batch intact
+    await act(async () => {
+      await useAppStore.getState().flushPendingUndoSends()
+    })
+    expect(sendEmail).toHaveBeenCalledTimes(1)
+    expect(sendEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: ['first@example.com'],
+        schedulingHoldBatchIds: ['hold-msg-1']
+      })
+    )
+  })
+
+  it('flushes deferred discard hold releases when the window closes before the 6.5s timer fires', async () => {
+    const releaseSchedulingHolds = vi.fn(async () => ({ ok: true, releasedCount: 1, failedCount: 0 }))
+    Object.assign(glassmail, { releaseSchedulingHolds })
+
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        to: 'partner@example.com',
+        subject: 'Closing soon',
+        body: 'Draft text',
+        bodyHtml: '<p>Draft text</p>',
+        restoredHoldBatches: [{ id: 'hold-close-flush', count: 1 }]
+      })
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    const discardBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      /discard/i.test(b.title || b.getAttribute('aria-label') || '')
+    )!
+    await act(async () => {
+      discardBtn.click()
+    })
+    expect(releaseSchedulingHolds).not.toHaveBeenCalled()
+
+    // Simulate closing the app immediately within the 6.5s undo window
+    await act(async () => {
+      window.dispatchEvent(new Event('beforeunload'))
+      await Promise.resolve()
+    })
+    expect(releaseSchedulingHolds).toHaveBeenCalledWith('hold-close-flush')
+  })
 })
 
 describe('isSameComposerDraft', () => {

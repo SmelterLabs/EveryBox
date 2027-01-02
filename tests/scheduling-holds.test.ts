@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
@@ -865,5 +865,150 @@ describe('Scheduling holds persistence and CalendarManager lifecycle', () => {
       ['alex@northwind.example']
     )
     expect(match?.eventId).toBe('ev-slot-1')
+  })
+
+  it('rejects declines typed with curly apostrophes (U+2019 / U+2018) instead of suggesting them', () => {
+    // Wed 2027-01-06 10:00 AM UTC & Thu 2027-01-07 2:00 PM UTC
+    const wedStart = Date.UTC(2027, 0, 6, 10, 0)
+    const thuStart = Date.UTC(2027, 0, 7, 14, 0)
+    const batch: SchedulingHoldBatch = {
+      id: 'hold-curly',
+      accountId: 'acc-work',
+      threadId: 'thread-curly',
+      subject: 'Kickoff',
+      recipients: ['maya@partner.example'],
+      title: '[Hold] Kickoff',
+      timeZone: 'UTC',
+      status: 'active',
+      createdAt: Date.UTC(2027, 0, 5, 10, 0),
+      updatedAt: Date.UTC(2027, 0, 5, 10, 0),
+      slots: [
+        { eventId: 'ev-wed', startAt: wedStart, endAt: wedStart + 30 * MIN, status: 'held' },
+        { eventId: 'ev-thu', startAt: thuStart, endAt: thuStart + 30 * MIN, status: 'held' }
+      ]
+    }
+    const declinedReplies = [
+      'I can\u2019t do Wednesday at 10am',
+      'I can\u2018t do Wednesday at 10am',
+      'Wednesday at 10am doesn\u2019t work for me',
+      'Wednesday at 10am won\u2019t work unfortunately',
+      'Sorry, I can\u2019t make any of those times'
+    ]
+    for (const [idx, bodyText] of declinedReplies.entries()) {
+      const match = detectMentionedHoldSlots(
+        batch,
+        [
+          {
+            id: `msg-curly-${idx}`,
+            fromEmail: 'maya@partner.example',
+            date: Date.UTC(2027, 0, 5, 12, 0),
+            bodyText
+          }
+        ],
+        ['alex@northwind.example']
+      )
+      expect(match, `reply "${bodyText}" must not suggest a declined slot`).toBeNull()
+    }
+  })
+
+  it('stores local holds as tentative, flips booked event to confirmed, keeps failed deletes reachable for retry, and ignores already-sent finalize calls', async () => {
+    const base = Date.now() + 2 * 24 * HOUR
+    const created = await mgr.createSchedulingHolds({
+      accountId: 'acc-work',
+      threadId: 'thread-sched-1',
+      draftKey: 'new:1',
+      sentAt: null,
+      subject: 'Design Sync',
+      recipients: ['maya@partner.example'],
+      title: '[Hold] Design Sync',
+      timeZone: 'UTC',
+      slots: [
+        { startAt: base, endAt: base + 30 * MIN },
+        { startAt: base + 2 * HOUR, endAt: base + 2 * HOUR + 30 * MIN },
+        { startAt: base + 4 * HOUR, endAt: base + 4 * HOUR + 30 * MIN }
+      ]
+    })
+    expect(created.ok).toBe(true)
+    const batch = created.batch!
+    expect(batch.slots).toHaveLength(3)
+
+    // Newly created local holds are stored as tentative
+    for (const slot of batch.slots) {
+      expect(db.getCalendarEventById(slot.eventId)?.status).toBe('tentative')
+    }
+
+    // First finalize succeeds; a second finalize on an already-sent batch must be ignored
+    const sentAt1 = Date.now()
+    expect(
+      db.finalizeSchedulingHoldsOnSend({
+        batchIds: [batch.id],
+        accountId: 'acc-work',
+        threadId: 'thread-sched-1',
+        subject: 'Design Sync',
+        recipients: ['maya@partner.example'],
+        sentAt: sentAt1
+      })
+    ).toBe(1)
+    expect(
+      db.finalizeSchedulingHoldsOnSend({
+        batchIds: [batch.id],
+        accountId: 'acc-work',
+        threadId: 'thread-other',
+        subject: 'Wrong Email Subject',
+        recipients: ['stranger@other.example'],
+        sentAt: sentAt1 + 1000
+      })
+    ).toBe(0)
+    const afterSecondFinalize = db.getSchedulingHoldBatch(batch.id)!
+    expect(afterSecondFinalize.threadId).toBe('thread-sched-1')
+    expect(afterSecondFinalize.subject).toBe('Design Sync')
+    expect(afterSecondFinalize.recipients).toEqual(['maya@partner.example'])
+
+    // Simulate one sibling delete failing during booking
+    const realDelete = mgr.deleteEvent.bind(mgr)
+    const failEventId = batch.slots[2].eventId
+    const deleteSpy = vi.spyOn(mgr, 'deleteEvent').mockImplementation(async (eventId, onlyThisDate) => {
+      if (eventId === failEventId) {
+        return { ok: false, error: 'Provider temporarily unavailable' }
+      }
+      return realDelete(eventId, onlyThisDate)
+    })
+
+    const confirmRes = await mgr.confirmSchedulingHold({
+      batchId: batch.id,
+      eventId: batch.slots[0].eventId,
+      title: 'Design Sync',
+      attendees: ['maya@partner.example'],
+      sendUpdates: 'none'
+    })
+    expect(confirmRes.ok).toBe(true)
+    expect(confirmRes.releasedCount).toBe(1)
+    expect(confirmRes.failedReleaseCount).toBe(1)
+
+    // Chosen event is now confirmed (not tentative)
+    expect(db.getCalendarEventById(batch.slots[0].eventId)?.status).toBe('confirmed')
+    // Batch stays active with confirmedEventId recorded so the leftover hold remains reachable in the thread banner
+    expect(confirmRes.batch?.status).toBe('active')
+    expect(confirmRes.batch?.confirmedEventId).toBe(batch.slots[0].eventId)
+    const reachable = db.listSchedulingHoldsForThread('thread-sched-1')
+    expect(reachable).toHaveLength(1)
+    expect(reachable[0].slots.filter((s) => s.status === 'held').map((s) => s.eventId)).toEqual([failEventId])
+
+    // Cannot book a second slot from an already-confirmed cleanup batch
+    const doubleBook = await mgr.confirmSchedulingHold({
+      batchId: batch.id,
+      eventId: failEventId,
+      sendUpdates: 'none'
+    })
+    expect(doubleBook.ok).toBe(false)
+
+    // Retrying release succeeds once provider recovers, transitioning the batch to confirmed
+    deleteSpy.mockRestore()
+    const retryRes = await mgr.releaseSchedulingHolds(batch.id)
+    expect(retryRes.ok).toBe(true)
+    expect(retryRes.releasedCount).toBe(1)
+    expect(db.getCalendarEventById(failEventId)).toBeNull()
+    expect(db.getSchedulingHoldBatch(batch.id)?.status).toBe('confirmed')
+    expect(db.listSchedulingHoldsForThread('thread-sched-1')).toHaveLength(0)
   })
 })

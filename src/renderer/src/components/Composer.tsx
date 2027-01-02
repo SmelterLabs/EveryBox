@@ -592,7 +592,8 @@ const ComposerDialog: React.FC<{
     closeComposer,
     showToast,
     refreshAll,
-    queueSendWithUndo
+    queueSendWithUndo,
+    scheduleDeferredHoldRelease
   } = useAppStore(
     useShallow((s) => ({
       composer: s.composer,
@@ -612,7 +613,8 @@ const ComposerDialog: React.FC<{
       closeComposer: s.closeComposer,
       showToast: s.showToast,
       refreshAll: s.refreshAll,
-      queueSendWithUndo: s.queueSendWithUndo
+      queueSendWithUndo: s.queueSendWithUndo,
+      scheduleDeferredHoldRelease: s.scheduleDeferredHoldRelease
     }))
   )
 
@@ -713,6 +715,14 @@ const ComposerDialog: React.FC<{
     : composer.draftThreadId || composer.draftRemoteId
       ? `draft:${composer.draftThreadId || composer.draftRemoteId}`
       : 'new'
+
+  // Unsaved new messages get a session-scoped hold key so opening another new message during the
+  // undo-send delay never adopts or releases the previous message's calendar holds.
+  const holdDraftKey = composer.replyToThreadId
+    ? `reply:${composer.replyToThreadId}`
+    : composer.draftThreadId || composer.draftRemoteId
+      ? `draft:${composer.draftThreadId || composer.draftRemoteId}`
+      : `new:${composer.sessionId}`
 
   // Everything written into the editor goes through here: the page loads whatever images it shows
   const [hasHeldImages, setHasHeldImages] = useState(false)
@@ -908,8 +918,19 @@ const ComposerDialog: React.FC<{
       setShowAvailability(false)
       const seedRestored = Array.isArray(composer.restoredHoldBatches) ? composer.restoredHoldBatches : []
       setCreatedHoldBatches(seedRestored)
+      if (seedRestored.length > 0 && finalAccountId) {
+        void window.glassmail
+          .rebindDraftSchedulingHolds?.(
+            seedRestored.map((item) => item.id),
+            finalAccountId,
+            holdDraftKey,
+            finalSubject,
+            [...finalTo, ...finalCc]
+          )
+          .catch(() => undefined)
+      }
       void window.glassmail
-        .listDraftSchedulingHolds?.(autosaveKey, finalAccountId)
+        .listDraftSchedulingHolds?.(holdDraftKey, finalAccountId)
         .then((batches) => {
           if (cancelled || !Array.isArray(batches) || batches.length === 0) return
           const restored = batches
@@ -974,6 +995,7 @@ const ComposerDialog: React.FC<{
     composer.quotedMessage,
     composer.restoredQuotedHtml,
     autosaveKey,
+    holdDraftKey,
     clearPendingAutosaveTimer,
     showInEditor
   ])
@@ -1437,21 +1459,15 @@ const ComposerDialog: React.FC<{
     clearAutosave(autosaveKey)
     setCreatedHoldBatches([])
     closeComposer()
-    let holdReleaseTimer: number | null = null
-    const releasePendingHolds = () => {
-      if (holdReleaseTimer !== null) {
-        window.clearTimeout(holdReleaseTimer)
-        holdReleaseTimer = null
-      }
-      if (batchesToRelease.length > 0) {
-        void Promise.allSettled(batchesToRelease.map((b) => window.glassmail.releaseSchedulingHolds(b.id)))
-      }
-    }
+    let cancelPendingHoldRelease: (() => void) | null = null
     if (batchesToRelease.length > 0) {
       if (hadContent) {
-        holdReleaseTimer = window.setTimeout(releasePendingHolds, 6500)
+        cancelPendingHoldRelease = scheduleDeferredHoldRelease(
+          batchesToRelease.map((b) => b.id),
+          6500
+        )
       } else {
-        releasePendingHolds()
+        void Promise.allSettled(batchesToRelease.map((b) => window.glassmail.releaseSchedulingHolds(b.id)))
       }
     }
     const preserveOpts = batchesToRelease.length > 0 && hadContent ? { preserveSchedulingHolds: true } : undefined
@@ -1477,10 +1493,8 @@ const ComposerDialog: React.FC<{
       showToast(
         batchesToRelease.length > 0 ? 'Draft discarded (holds release in 6s)' : 'Draft discarded',
         async () => {
-          if (holdReleaseTimer !== null) {
-            window.clearTimeout(holdReleaseTimer)
-            holdReleaseTimer = null
-          }
+          cancelPendingHoldRelease?.()
+          cancelPendingHoldRelease = null
           // Wait for any in-flight discard IPC to finish clearing old rows, then immediately persist
           // the restored autosave so draft_authorized_attachments re-authorizes any local or
           // forwarded-files paths even if the user sends without making further edits.
@@ -1553,8 +1567,9 @@ const ComposerDialog: React.FC<{
     clearPendingAutosaveTimer()
     const composed = buildComposed()
     const holdBatchIds = createdHoldBatches.map((b) => b.id)
+    const targetAccountId = activeAccount?.id || accountId
     const payload = {
-      accountId: activeAccount?.id || accountId,
+      accountId: targetAccountId,
       to: recipients,
       cc: ccList,
       bcc: bccList,
@@ -1570,6 +1585,19 @@ const ComposerDialog: React.FC<{
     }
     const draftRestore = makeDraftRestore()
     const secs = settings?.undoSendSeconds ?? 5
+    // Rebind active draft holds to a pending-send key immediately so another composer opened
+    // during the undo-send delay (even on the same thread) never adopts or releases them.
+    if (holdBatchIds.length > 0 && targetAccountId) {
+      void window.glassmail
+        .rebindDraftSchedulingHolds?.(
+          holdBatchIds,
+          targetAccountId,
+          `pending-send:${composer.sessionId}:${Date.now()}`,
+          payload.subject,
+          [...recipients, ...ccList]
+        )
+        .catch(() => undefined)
+    }
     closeComposer()
     queueSendWithUndo(payload, draftRestore, secs, autosaveKey)
   }
@@ -1885,7 +1913,7 @@ const ComposerDialog: React.FC<{
         const res = await window.glassmail.createSchedulingHolds({
           accountId: targetAccountId,
           threadId: composer.replyToThreadId || null,
-          draftKey: autosaveKey,
+          draftKey: holdDraftKey,
           sentAt: null,
           subject: subject || '',
           recipients,

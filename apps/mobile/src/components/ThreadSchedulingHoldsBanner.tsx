@@ -90,8 +90,11 @@ export const ThreadSchedulingHoldsBanner: React.FC<ThreadSchedulingHoldsBannerPr
       lastMessageAt: thread.lastMessageAt,
       outboundMessageDates
     })
-    const out: SchedulingHoldBatch[] = []
+    const out: Array<SchedulingHoldBatch & { isCleanupOnly: boolean }> = []
     for (const batch of matched) {
+      const isCleanupOnly = Boolean(
+        batch.confirmedEventId || batch.slots.some((s) => s.status === 'confirmed')
+      )
       const liveSlots = batch.slots.filter((slot) => {
         if (slot.status !== 'held') return false
         const ev = calendarEventMap.get(slot.eventId)
@@ -105,7 +108,7 @@ export const ThreadSchedulingHoldsBanner: React.FC<ThreadSchedulingHoldsBannerPr
         return true
       })
       if (liveSlots.length > 0) {
-        out.push({ ...batch, slots: liveSlots })
+        out.push({ ...batch, slots: liveSlots, isCleanupOnly })
       }
     }
     return out
@@ -136,7 +139,10 @@ export const ThreadSchedulingHoldsBanner: React.FC<ThreadSchedulingHoldsBannerPr
   const batchMatches = useMemo(() => {
     const map = new Map<string, HoldReplyMatch | null>()
     for (const batch of liveBatches) {
-      map.set(batch.id, detectMentionedHoldSlots(batch, messageInputs, ownAccountEmails, localTz))
+      map.set(
+        batch.id,
+        batch.isCleanupOnly ? null : detectMentionedHoldSlots(batch, messageInputs, ownAccountEmails, localTz)
+      )
     }
     return map
   }, [liveBatches, messageInputs, ownAccountEmails, localTz])
@@ -217,7 +223,8 @@ export const ThreadSchedulingHoldsBanner: React.FC<ThreadSchedulingHoldsBannerPr
       {liveBatches.map((batch) => {
         const activeSlots = batch.slots.filter((s) => s.status === 'held')
         if (activeSlots.length === 0) return null
-        const replyMatch = batchMatches.get(batch.id) ?? null
+        const isCleanupOnly = batch.isCleanupOnly
+        const replyMatch = isCleanupOnly ? null : (batchMatches.get(batch.id) ?? null)
         const tz = batch.timeZone || localTz
         const tzLabel = shortTimeZoneName(activeSlots[0].startAt, tz)
         const secondaryTzLabel =
@@ -246,7 +253,9 @@ export const ThreadSchedulingHoldsBanner: React.FC<ThreadSchedulingHoldsBannerPr
               <View style={{ flex: 1 }}>
                 <View style={styles.titleRow}>
                   <Text style={[styles.title, { color: theme.textPrimary }]}>
-                    {activeSlots.length} tentative {activeSlots.length === 1 ? 'hold' : 'holds'}
+                    {isCleanupOnly
+                      ? `${activeSlots.length} leftover ${activeSlots.length === 1 ? 'hold' : 'holds'} to release`
+                      : `${activeSlots.length} tentative ${activeSlots.length === 1 ? 'hold' : 'holds'}`}
                   </Text>
                   <View style={[styles.tzBadge, { backgroundColor: theme.bgMain }]}>
                     <Text style={[styles.tzText, { color: theme.textMuted }]}>
@@ -255,16 +264,18 @@ export const ThreadSchedulingHoldsBanner: React.FC<ThreadSchedulingHoldsBannerPr
                   </View>
                 </View>
                 <Text style={[styles.subtitle, { color: theme.textMuted }]}>
-                  {replyMatch
-                    ? 'Reply mentioned a proposed time — tap to book and release the rest.'
-                    : 'Tap the confirmed time to book and clear unused holds.'}
+                  {isCleanupOnly
+                    ? 'Meeting booked — tap Retry release to remove remaining unused holds.'
+                    : replyMatch
+                      ? 'Reply mentioned a proposed time — tap to book and release the rest.'
+                      : 'Tap the confirmed time to book and clear unused holds.'}
                 </Text>
               </View>
               <Pressable
                 onPress={() => void handleReleaseAll(batch)}
                 disabled={Boolean(busyKey)}
                 accessibilityRole="button"
-                accessibilityLabel="Release all tentative holds"
+                accessibilityLabel={isCleanupOnly ? 'Retry releasing leftover holds' : 'Release all tentative holds'}
                 style={[
                   styles.releaseBtn,
                   {
@@ -279,7 +290,9 @@ export const ThreadSchedulingHoldsBanner: React.FC<ThreadSchedulingHoldsBannerPr
                 ) : (
                   <X size={12} color={theme.textSecondary} />
                 )}
-                <Text style={[styles.releaseText, { color: theme.textSecondary }]}>Release all</Text>
+                <Text style={[styles.releaseText, { color: theme.textSecondary }]}>
+                  {isCleanupOnly ? 'Retry release' : 'Release all'}
+                </Text>
               </Pressable>
             </View>
 
@@ -318,41 +331,43 @@ export const ThreadSchedulingHoldsBanner: React.FC<ThreadSchedulingHoldsBannerPr
                         {dateLabel} · {rangeLabel}
                       </Text>
                     </View>
-                    <Pressable
-                      onPress={() => void handleConfirm(batch, slot.eventId)}
-                      disabled={Boolean(busyKey)}
-                      accessibilityRole="button"
-                      style={[
-                        styles.bookBtn,
-                        isSuggested
-                          ? { backgroundColor: theme.accentBtn }
-                          : {
-                              backgroundColor: theme.bgElevated,
-                              borderColor: theme.borderStrong,
-                              borderWidth: 1
-                            },
-                        { opacity: busyKey ? 0.45 : 1 }
-                      ]}
-                    >
-                      {confirmBusy ? (
-                        <ActivityIndicator
-                          size="small"
-                          color={isSuggested ? theme.onPrimary : theme.textPrimary}
-                        />
-                      ) : isSuggested ? (
-                        <CalendarCheck2 size={12} color={theme.onPrimary} />
-                      ) : (
-                        <Check size={12} color={theme.textPrimary} />
-                      )}
-                      <Text
+                    {!isCleanupOnly && (
+                      <Pressable
+                        onPress={() => void handleConfirm(batch, slot.eventId)}
+                        disabled={Boolean(busyKey)}
+                        accessibilityRole="button"
                         style={[
-                          styles.bookBtnText,
-                          { color: isSuggested ? theme.onPrimary : theme.textPrimary }
+                          styles.bookBtn,
+                          isSuggested
+                            ? { backgroundColor: theme.accentBtn }
+                            : {
+                                backgroundColor: theme.bgElevated,
+                                borderColor: theme.borderStrong,
+                                borderWidth: 1
+                              },
+                          { opacity: busyKey ? 0.45 : 1 }
                         ]}
                       >
-                        {isSuggested && otherCount > 0 ? `Book & clear ${otherCount}` : 'Book'}
-                      </Text>
-                    </Pressable>
+                        {confirmBusy ? (
+                          <ActivityIndicator
+                            size="small"
+                            color={isSuggested ? theme.onPrimary : theme.textPrimary}
+                          />
+                        ) : isSuggested ? (
+                          <CalendarCheck2 size={12} color={theme.onPrimary} />
+                        ) : (
+                          <Check size={12} color={theme.textPrimary} />
+                        )}
+                        <Text
+                          style={[
+                            styles.bookBtnText,
+                            { color: isSuggested ? theme.onPrimary : theme.textPrimary }
+                          ]}
+                        >
+                          {isSuggested && otherCount > 0 ? `Book & clear ${otherCount}` : 'Book'}
+                        </Text>
+                      </Pressable>
+                    )}
                   </View>
                 )
               })}

@@ -1414,6 +1414,7 @@ function buildCalDavVEventIcs(
     attendees?: string[]
     recurrence?: string
     timeZone?: string
+    showAs?: 'tentative' | 'busy'
   },
   // The meeting this is the person's copy of. SCHEDULE-AGENT keeps the server from mailing the organizer itself
   meeting?: { organizerEmail: string; organizerName?: string; own: string; partstat: string; isListed: boolean }
@@ -1460,6 +1461,11 @@ function buildCalDavVEventIcs(
     ...dateLines,
     ...(repeat ? [`RRULE:FREQ=${repeat.freq}`] : []),
     `SUMMARY:${escapeIcsText(payload.title)}`,
+    ...(payload.showAs === 'tentative'
+      ? ['STATUS:TENTATIVE']
+      : payload.showAs === 'busy'
+        ? ['STATUS:CONFIRMED']
+        : []),
     ...(payload.location ? [`LOCATION:${escapeIcsText(payload.location)}`] : []),
     ...(payload.description ? [`DESCRIPTION:${escapeIcsText(payload.description)}`] : []),
     ...attendeeLines,
@@ -1709,7 +1715,7 @@ export async function createCalDavEvent(
     attendees: meeting?.isListed
       ? [{ email: meeting.own, status: normalizeAttendeeStatus(meeting.partstat) }]
       : (payload.attendees || []).map((email) => ({ email })),
-    status: 'confirmed',
+    status: payload.showAs === 'tentative' ? 'tentative' : 'confirmed',
     source: 'caldav',
     readOnly: false,
     caldavObjectUrl,
@@ -1866,6 +1872,7 @@ export function patchCalDavVEventIcs(
     endAt: number
     allDay: boolean
     attendees?: string[]
+    showAs?: 'tentative' | 'busy'
   },
   /** `seriesDate` changes only that date of a series; `own` is the address of the person making the change */
   { seriesDate, own }: { seriesDate?: number; own?: string } = {}
@@ -1919,6 +1926,11 @@ export function patchCalDavVEventIcs(
     vevent.updatePropertyWithValue('description', payload.description)
   } else {
     vevent.removeAllProperties('description')
+  }
+  if (payload.showAs === 'tentative') {
+    vevent.updatePropertyWithValue('status', 'TENTATIVE')
+  } else if (payload.showAs === 'busy') {
+    vevent.updatePropertyWithValue('status', 'CONFIRMED')
   }
 
   // Update ATTENDEE only when explicitly supplied; preserve existing ATTENDEE properties
@@ -2242,7 +2254,8 @@ export async function updateCalDavEvent(
             startAt: payload.startAt,
             endAt: payload.endAt,
             allDay: payload.allDay,
-            attendees: payload.attendees === undefined ? undefined : attendees.map((a) => a.email)
+            attendees: payload.attendees === undefined ? undefined : attendees.map((a) => a.email),
+            showAs: payload.showAs
           }, { seriesDate, own: account.email })
         : buildCalDavVEventIcs(uid, {
             ...payload,
@@ -2301,7 +2314,12 @@ export async function updateCalDavEvent(
     allDay: payload.allDay,
     attendees,
     attachments: existing.attachments,
-    status: existing.status,
+    status:
+      payload.showAs === 'tentative'
+        ? 'tentative'
+        : payload.showAs === 'busy'
+          ? 'confirmed'
+          : existing.status,
     source: 'caldav',
     readOnly: existing.readOnly,
     caldavObjectUrl,

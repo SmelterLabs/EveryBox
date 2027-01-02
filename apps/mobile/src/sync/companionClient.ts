@@ -1219,6 +1219,7 @@ export async function createCompanionCalendarEvent(
     attendees?: string[]
     recurrence?: string
     timeZone?: string
+    showAs?: 'tentative' | 'busy'
   }
 ): Promise<{ ok: boolean; id?: string; error?: string }> {
   if (!account.imapHost || !account.username) {
@@ -1237,7 +1238,8 @@ export async function createCompanionCalendarEvent(
     calendarId: payload.calendarId,
     attendees: payload.attendees,
     recurrence: payload.recurrence,
-    timeZone: payload.timeZone
+    timeZone: payload.timeZone,
+    ...(payload.showAs ? { showAs: payload.showAs } : {})
   }, { once: true })
   return {
     ok: data.ok !== false,
@@ -1279,6 +1281,7 @@ export async function updateCompanionCalendarEvent(
     description?: string
     attendees?: string[]
     sendUpdates?: 'all' | 'none'
+    showAs?: 'tentative' | 'busy'
   }
 ): Promise<void> {
   const { baseUrl } = companionTarget(account)
@@ -1292,7 +1295,8 @@ export async function updateCompanionCalendarEvent(
     location: payload.location ?? '',
     description: payload.description ?? '',
     ...(payload.attendees ? { attendees: payload.attendees } : {}),
-    ...(payload.sendUpdates ? { sendUpdates: payload.sendUpdates } : {})
+    ...(payload.sendUpdates ? { sendUpdates: payload.sendUpdates } : {}),
+    ...(payload.showAs ? { showAs: payload.showAs } : {})
   })
 }
 

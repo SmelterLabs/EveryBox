@@ -3416,44 +3416,38 @@ export function updateCalendarEventFields(
     allDay: boolean
     meetingUrl?: string
     attendees?: Array<{ name?: string; email: string; status?: string }>
+    status?: 'confirmed' | 'tentative' | 'cancelled'
   }
 ): void {
+  const sets = [
+    'title = ?',
+    'description = ?',
+    'location = ?',
+    'start_at = ?',
+    'end_at = ?',
+    'all_day = ?',
+    'meeting_url = ?'
+  ]
+  const params: Array<string | number | null> = [
+    fields.title,
+    fields.description,
+    fields.location,
+    fields.startAt,
+    fields.endAt,
+    fields.allDay ? 1 : 0,
+    fields.meetingUrl ?? null
+  ]
   if (fields.attendees !== undefined) {
-    getMobileDb().runSync(
-      `UPDATE calendar_events SET title = ?, description = ?, location = ?, start_at = ?, end_at = ?,
-         all_day = ?, meeting_url = ?, attendees_json = ?, updated_at = ?
-       WHERE id = ?;`,
-      [
-        fields.title,
-        fields.description,
-        fields.location,
-        fields.startAt,
-        fields.endAt,
-        fields.allDay ? 1 : 0,
-        fields.meetingUrl ?? null,
-        JSON.stringify(fields.attendees),
-        Date.now(),
-        id
-      ]
-    )
-    return
+    sets.push('attendees_json = ?')
+    params.push(JSON.stringify(fields.attendees))
   }
-  getMobileDb().runSync(
-    `UPDATE calendar_events SET title = ?, description = ?, location = ?, start_at = ?, end_at = ?,
-       all_day = ?, meeting_url = ?, updated_at = ?
-     WHERE id = ?;`,
-    [
-      fields.title,
-      fields.description,
-      fields.location,
-      fields.startAt,
-      fields.endAt,
-      fields.allDay ? 1 : 0,
-      fields.meetingUrl ?? null,
-      Date.now(),
-      id
-    ]
-  )
+  if (fields.status !== undefined) {
+    sets.push('status = ?')
+    params.push(fields.status)
+  }
+  sets.push('updated_at = ?')
+  params.push(Date.now(), id)
+  getMobileDb().runSync(`UPDATE calendar_events SET ${sets.join(', ')} WHERE id = ?;`, params)
 }
 
 export function deleteCalendarEventById(id: string): void {

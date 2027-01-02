@@ -9768,7 +9768,7 @@ export class GlassmailDB {
     let updatedCount = 0
     for (const id of ids) {
       const existing = this.getSchedulingHoldBatch(id)
-      if (!existing || existing.status !== 'active') continue
+      if (!existing || existing.status !== 'active' || existing.sentAt) continue
       if (payload.accountId && existing.accountId !== payload.accountId) continue
       const res = this.updateSchedulingHoldBatch(id, {
         threadId: payload.threadId || existing.threadId || null,

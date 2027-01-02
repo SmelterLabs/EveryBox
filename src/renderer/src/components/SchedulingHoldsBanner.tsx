@@ -130,9 +130,12 @@ export const SchedulingHoldsBanner: React.FC<SchedulingHoldsBannerProps> = ({
   const batchMatches = useMemo(() => {
     const map = new Map<string, HoldReplyMatch | null>()
     for (const batch of batches) {
+      const isCleanupOnly = Boolean(
+        batch.confirmedEventId || batch.slots.some((s) => s.status === 'confirmed')
+      )
       map.set(
         batch.id,
-        detectMentionedHoldSlots(batch, messageInputs, ownAccountEmails, localTz)
+        isCleanupOnly ? null : detectMentionedHoldSlots(batch, messageInputs, ownAccountEmails, localTz)
       )
     }
     return map
@@ -242,7 +245,10 @@ export const SchedulingHoldsBanner: React.FC<SchedulingHoldsBannerProps> = ({
       {batches.map((batch) => {
         const activeSlots = batch.slots.filter((s) => s.status === 'held')
         if (activeSlots.length === 0) return null
-        const replyMatch = batchMatches.get(batch.id) ?? null
+        const isCleanupOnly = Boolean(
+          batch.confirmedEventId || batch.slots.some((s) => s.status === 'confirmed')
+        )
+        const replyMatch = isCleanupOnly ? null : (batchMatches.get(batch.id) ?? null)
         const tz = batch.timeZone || localTz
         const tzLabel = shortTimeZoneName(activeSlots[0].startAt, tz, locale)
         const secondaryTzLabel =
@@ -280,7 +286,9 @@ export const SchedulingHoldsBanner: React.FC<SchedulingHoldsBannerProps> = ({
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      {activeSlots.length} tentative {activeSlots.length === 1 ? 'hold' : 'holds'} on your calendar
+                      {isCleanupOnly
+                        ? `${activeSlots.length} leftover tentative ${activeSlots.length === 1 ? 'hold' : 'holds'} to release`
+                        : `${activeSlots.length} tentative ${activeSlots.length === 1 ? 'hold' : 'holds'} on your calendar`}
                     </span>
                     <span
                       className="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
@@ -290,11 +298,13 @@ export const SchedulingHoldsBanner: React.FC<SchedulingHoldsBannerProps> = ({
                     </span>
                   </div>
                   <p className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                    {replyMatch
-                      ? 'Reply mentioned a proposed time — confirm in one click to book and clear the rest.'
-                      : isLocalOnly
-                        ? 'Pick the confirmed slot to book on your local calendar and release unused holds.'
-                        : 'Pick the confirmed slot to send the calendar invite and release unused holds.'}
+                    {isCleanupOnly
+                      ? 'Meeting booked — these unused holds could not be removed automatically. Retry release to clear them.'
+                      : replyMatch
+                        ? 'Reply mentioned a proposed time — confirm in one click to book and clear the rest.'
+                        : isLocalOnly
+                          ? 'Pick the confirmed slot to book on your local calendar and release unused holds.'
+                          : 'Pick the confirmed slot to send the calendar invite and release unused holds.'}
                   </p>
                 </div>
               </div>
@@ -305,10 +315,14 @@ export const SchedulingHoldsBanner: React.FC<SchedulingHoldsBannerProps> = ({
                 onClick={() => void handleReleaseAll(batch)}
                 className="inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-45"
                 style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                title="Delete all tentative holds from this batch"
+                title={
+                  isCleanupOnly
+                    ? 'Retry deleting the leftover tentative holds from this batch'
+                    : 'Delete all tentative holds from this batch'
+                }
               >
                 {releaseBusy ? <Loader2 size={11} className="animate-spin" /> : <X size={11} />}
-                Release all
+                {isCleanupOnly ? 'Retry release' : 'Release all'}
               </button>
             </div>
 
@@ -346,32 +360,34 @@ export const SchedulingHoldsBanner: React.FC<SchedulingHoldsBannerProps> = ({
                         {dateLabel} · {rangeLabel}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      disabled={Boolean(busyKey)}
-                      onClick={() => void handleConfirm(batch, slot.eventId)}
-                      className="inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition hover:brightness-105 disabled:opacity-45"
-                      style={
-                        isSuggested
-                          ? { background: 'var(--accent-btn)', color: '#fff' }
-                          : {
-                              background: 'var(--bg-elevated)',
-                              color: 'var(--text-primary)',
-                              border: '1px solid var(--border-strong)'
-                            }
-                      }
-                    >
-                      {confirmBusy ? (
-                        <Loader2 size={10} className="animate-spin" />
-                      ) : isSuggested ? (
-                        <CalendarCheck2 size={11} />
-                      ) : (
-                        <Check size={10} />
-                      )}
-                      {isSuggested && otherCount > 0
-                        ? `Book & release ${otherCount}`
-                        : 'Book'}
-                    </button>
+                    {!isCleanupOnly && (
+                      <button
+                        type="button"
+                        disabled={Boolean(busyKey)}
+                        onClick={() => void handleConfirm(batch, slot.eventId)}
+                        className="inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition hover:brightness-105 disabled:opacity-45"
+                        style={
+                          isSuggested
+                            ? { background: 'var(--accent-btn)', color: '#fff' }
+                            : {
+                                background: 'var(--bg-elevated)',
+                                color: 'var(--text-primary)',
+                                border: '1px solid var(--border-strong)'
+                              }
+                        }
+                      >
+                        {confirmBusy ? (
+                          <Loader2 size={10} className="animate-spin" />
+                        ) : isSuggested ? (
+                          <CalendarCheck2 size={11} />
+                        ) : (
+                          <Check size={10} />
+                        )}
+                        {isSuggested && otherCount > 0
+                          ? `Book & release ${otherCount}`
+                          : 'Book'}
+                      </button>
+                    )}
                   </div>
                 )
               })}
