@@ -173,8 +173,8 @@ export class ForwardedFiles {
       const info = await lstat(entry).catch(() => null)
       if (!info || nowMs - info.mtimeMs < UNUSED_FILE_MAX_AGE_MS) continue
       const [file] = await readdir(entry).catch(() => [])
-      const rawPath = file ? join(entry, file) : null
-      const path = rawPath ? await realpath(rawPath).catch(() => null) : null // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- a name read from this folder
+      const rawPath = file ? join(entry, file) : null // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- a name read from this folder
+      const path = rawPath ? await realpath(rawPath).catch(() => null) : null
       if (
         (path && this.db.isDraftAttachmentPathAuthorized(path)) ||
         (rawPath && rawPath !== path && this.db.isDraftAttachmentPathAuthorized(rawPath))
