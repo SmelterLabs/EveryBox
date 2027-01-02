@@ -49,6 +49,7 @@ const SettingsModalContent: React.FC = () => {
     closeSettings,
     settings,
     accounts,
+    folders,
     snippets,
     saveSettings,
     setDefaultSendingAccount,
@@ -70,6 +71,7 @@ const SettingsModalContent: React.FC = () => {
       closeSettings: s.closeSettings,
       settings: s.settings,
       accounts: s.accounts,
+      folders: s.folders,
       snippets: s.snippets,
       saveSettings: s.saveSettings,
       setDefaultSendingAccount: s.setDefaultSendingAccount,
@@ -487,6 +489,8 @@ const SettingsModalContent: React.FC = () => {
             {tab === 'mcp' && (
               <McpAgentsTab
                 draft={draft}
+                accounts={accounts}
+                folders={folders}
                 mcpConfigJson={mcpConfigJson}
                 updateAndSave={updateAndSave}
                 showToast={showToast}

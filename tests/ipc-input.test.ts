@@ -161,7 +161,6 @@ describe('newCloudAiProviders', () => {
 describe('widenedMcpVisibility', () => {
   const baseMcp: MCPSettings = {
     enabled: false,
-    allowMutations: false,
     hiddenAccountIds: ['acc-1', 'acc-2'],
     hiddenFolders: ['trash', 'drafts'],
     hiddenSenders: ['@company.com', 'counsel@legal.example']

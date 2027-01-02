@@ -723,7 +723,6 @@ describe('4. Main-process settings:save cloud-AI, Decision-AI, MCP widening & ut
         ...s2,
         mcp: {
           enabled: true,
-          allowMutations: false,
           hiddenAccountIds: [accounts[0].id],
           hiddenFolders: ['trash', 'drafts'],
           hiddenSenders: ['@confidential.example']
@@ -961,7 +960,7 @@ describe('6. PR Review Regression Fixes: Autopilot delete toasts, intranet/IPv6 
         uiTheme: 'everybox',
         ai: { provider: 'ollama', decision: { enabled: true, provider: 'auto' } },
         privacy: { blockRemoteImages: true, stripTrackingPixels: true, trustedImageSenders: [] },
-        mcp: { enabled: false, allowMutations: false, hiddenAccountIds: [], hiddenFolders: [], hiddenSenders: [] }
+        mcp: { enabled: false, hiddenAccountIds: [], hiddenFolders: [], hiddenSenders: [] }
       } as unknown as AppSettings,
       accounts: [
         {
@@ -1300,7 +1299,6 @@ describe('6. PR Review Regression Fixes: Autopilot delete toasts, intranet/IPv6 
       },
       mcp: {
         enabled: false,
-        allowMutations: false,
         hiddenAccountIds: [],
         hiddenFolders: ['junk', 'trash', 'drafts'],
         hiddenSenders: []

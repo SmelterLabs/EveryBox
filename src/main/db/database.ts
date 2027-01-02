@@ -341,7 +341,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   mcp: {
     enabled: false,
-    allowMutations: false,
     hiddenAccountIds: [],
     hiddenFolders: ['junk', 'trash', 'drafts'],
     hiddenSenders: []
@@ -2606,7 +2605,18 @@ export class GlassmailDB {
           ...(parsed.privacy || {}),
           trustedImageSenders: [...parsedTrusted]
         },
-        mcp: { ...DEFAULT_SETTINGS.mcp, ...(parsed.mcp || {}) }
+        mcp: {
+          enabled: typeof parsed.mcp?.enabled === 'boolean' ? parsed.mcp.enabled : DEFAULT_SETTINGS.mcp.enabled,
+          hiddenAccountIds: Array.isArray(parsed.mcp?.hiddenAccountIds)
+            ? parsed.mcp.hiddenAccountIds.filter((s: unknown): s is string => typeof s === 'string')
+            : [...DEFAULT_SETTINGS.mcp.hiddenAccountIds],
+          hiddenFolders: Array.isArray(parsed.mcp?.hiddenFolders)
+            ? parsed.mcp.hiddenFolders.filter((s: unknown): s is string => typeof s === 'string')
+            : [...DEFAULT_SETTINGS.mcp.hiddenFolders],
+          hiddenSenders: Array.isArray(parsed.mcp?.hiddenSenders)
+            ? parsed.mcp.hiddenSenders.filter((s: unknown): s is string => typeof s === 'string')
+            : [...DEFAULT_SETTINGS.mcp.hiddenSenders]
+        }
       }
     } catch {
       return this.cloneDefaultSettings()

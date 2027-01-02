@@ -705,7 +705,6 @@ export interface PrivacySettings {
 
 export interface MCPSettings {
   enabled: boolean
-  allowMutations: boolean
   hiddenAccountIds: string[]
   hiddenFolders: string[]
   hiddenSenders: string[]

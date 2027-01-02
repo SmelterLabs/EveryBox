@@ -749,7 +749,6 @@ describe('Wave 2 integration: topic alignment, virtualized ThreadList interactio
         },
         mcp: {
           enabled: false,
-          allowMutations: false,
           hiddenAccountIds: [],
           hiddenFolders: ['junk', 'trash', 'drafts'],
           hiddenSenders: []

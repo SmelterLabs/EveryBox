@@ -51,7 +51,6 @@ function makeSettings(uiTheme: AppSettings['uiTheme'] = 'everybox'): AppSettings
     },
     mcp: {
       enabled: false,
-      allowMutations: false,
       hiddenAccountIds: [],
       hiddenFolders: [],
       hiddenSenders: []

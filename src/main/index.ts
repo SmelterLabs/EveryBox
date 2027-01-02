@@ -786,6 +786,18 @@ function registerIpc(): void {
     persistable.dateFormat = cleanDateFormat(settings.dateFormat)
     persistable.firstDayOfWeek = cleanFirstDay(settings.firstDayOfWeek)
     persistable.workingHours = cleanWorkingHours(settings.workingHours)
+    persistable.mcp = {
+      enabled: Boolean(settings.mcp.enabled),
+      hiddenAccountIds: Array.isArray(settings.mcp.hiddenAccountIds)
+        ? settings.mcp.hiddenAccountIds.map((s) => String(s).trim()).filter(Boolean)
+        : [],
+      hiddenFolders: Array.isArray(settings.mcp.hiddenFolders)
+        ? settings.mcp.hiddenFolders.map((s) => String(s).trim()).filter(Boolean)
+        : [],
+      hiddenSenders: Array.isArray(settings.mcp.hiddenSenders)
+        ? settings.mcp.hiddenSenders.map((s) => String(s).trim()).filter(Boolean)
+        : []
+    }
     db.saveSettings(persistable)
     companionBridge?.invalidateSyncCache()
     configureRegion(persistable)
