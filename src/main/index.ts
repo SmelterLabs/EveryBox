@@ -1697,7 +1697,17 @@ function registerIpc(): void {
   const forwardedFiles = new ForwardedFiles(db, join(app.getPath('userData'), 'forwarded-files'), (source) =>
     resolveAttachmentToCache(source)
   )
-  syncManager.setOnDraftAttachmentPathsCleared((paths) => forwardedFiles.releaseOrphaned(paths))
+  syncManager.setOnDraftAttachmentPathsCleared(async (paths) => {
+    // Keep still-valid discarded draft attachment paths authorized in memory for this session
+    // (like mail:scheduled-cancel) so clicking Undo on "Draft discarded" can still send or re-save them.
+    for (const candidate of paths) {
+      if (!candidate) continue
+      const resolved = await realpath(candidate).catch(() => null)
+      if (resolved && resolved === candidate) authorizedLocalAttachmentPaths.add(resolved)
+    }
+    // Delay deleting orphaned forwarded-files copies until the Undo window has passed.
+    forwardedFiles.scheduleReleaseOrphaned(paths)
+  })
   void forwardedFiles.sweep().catch(() => undefined)
 
   // A draft is saved without a file that is gone, and says so: refusing it would lose the whole letter.

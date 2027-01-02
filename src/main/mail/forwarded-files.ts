@@ -6,6 +6,7 @@ import type { GlassmailDB } from '../db/database'
 import { sanitizeAttachmentFilename } from '../security/attachments'
 
 const UNUSED_FILE_MAX_AGE_MS = 2 * 24 * 60 * 60_000
+export const DRAFT_DISCARD_RELEASE_DELAY_MS = 15_000
 
 type ForwardOf = NonNullable<ComposerAttachment['forwardOf']>
 
@@ -27,6 +28,7 @@ export interface ForwardedFileSource {
  */
 export class ForwardedFiles {
   private readonly fetching = new Map<string, Promise<string>>()
+  private readonly pendingReleases = new Set<ReturnType<typeof setTimeout>>()
 
   constructor(
     private readonly db: GlassmailDB,
@@ -129,6 +131,30 @@ export class ForwardedFiles {
       seenFolders.add(topDir)
       await rm(join(root, topDir), { recursive: true, force: true }).catch(() => undefined) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- topDir is a single path segment inside realpath(this.dir)
     }
+  }
+
+  /**
+   * Schedules orphaned forwarded-file cleanup after the composer's Undo window passes,
+   * so clicking Undo after discarding a draft can still restore and re-authorize its files.
+   */
+  scheduleReleaseOrphaned(
+    candidatePaths: readonly string[],
+    delayMs: number = DRAFT_DISCARD_RELEASE_DELAY_MS
+  ): void {
+    if (candidatePaths.length === 0) return
+    const snapshot = [...candidatePaths]
+    const timer = setTimeout(() => {
+      this.pendingReleases.delete(timer)
+      void this.releaseOrphaned(snapshot).catch(() => undefined)
+    }, Math.max(0, delayMs))
+    timer.unref?.()
+    this.pendingReleases.add(timer)
+  }
+
+  /** Cancels any pending delayed cleanup timers (for shutdown or tests). */
+  cancelPendingReleases(): void {
+    for (const timer of this.pendingReleases) clearTimeout(timer)
+    this.pendingReleases.clear()
   }
 
   /** Removes files no saved draft or scheduled message holds, once they are two days old. */

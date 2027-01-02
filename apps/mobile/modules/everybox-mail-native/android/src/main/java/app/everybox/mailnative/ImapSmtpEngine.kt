@@ -545,7 +545,20 @@ internal class ImapSmtpEngine {
 
     val plainText = content.text.toString().trim()
     val rawHtmlText = content.html.toString().trim().take(150_000)
-    val htmlText = inlineCidImages(rawHtmlText, content.inlineImages)
+    val inlined = inlineCidImages(rawHtmlText, content.inlineImages)
+    val htmlText = inlined.html
+    for (candidate in content.inlineCandidates) {
+      val wasInlined = candidate.inlinedDataUrl != null && candidate.inlinedDataUrl in inlined.usedDataUrls
+      if (!wasInlined && !candidate.fileName.isNullOrBlank()) {
+        content.attachments.add(
+          mapOf(
+            "filename" to candidate.fileName,
+            "contentType" to candidate.contentType,
+            "size" to candidate.size
+          )
+        )
+      }
+    }
     val fallbackText = if (plainText.isNotEmpty()) {
       plainText
     } else if (rawHtmlText.isNotEmpty()) {
@@ -602,6 +615,19 @@ internal class ImapSmtpEngine {
     return recipients.map { parseAddress(it) }
   }
 
+  private data class InlineImageCandidate(
+    val cid: String,
+    val fileName: String?,
+    val contentType: String,
+    val size: Int,
+    val inlinedDataUrl: String?
+  )
+
+  private data class InlinedHtmlResult(
+    val html: String,
+    val usedDataUrls: Set<String>
+  )
+
   private class ExtractedContent {
     var parts = 0
     var textParts = 0
@@ -610,6 +636,7 @@ internal class ImapSmtpEngine {
     val html = StringBuilder()
     val attachments = mutableListOf<Map<String, Any?>>()
     val inlineImages = mutableMapOf<String, String>()
+    val inlineCandidates = mutableListOf<InlineImageCandidate>()
   }
 
   private fun extractPart(part: Part, out: ExtractedContent, depth: Int) {
@@ -626,16 +653,35 @@ internal class ImapSmtpEngine {
       SAFE_INLINE_IMAGE_MIME.matches(mimeType) &&
       !Part.ATTACHMENT.equals(disposition, ignoreCase = true)
     ) {
+      val displayContentType = try {
+        part.contentType?.substringBefore(";")?.trim() ?: mimeType
+      } catch (_: Throwable) {
+        mimeType
+      }
+      var inlinedDataUrl: String? = null
+      var readSize = 0
       if (out.inlineImages.size < MAX_INLINE_IMAGES && !out.inlineImages.containsKey(normalizedCid)) {
         val remaining = minOf(MAX_INLINE_IMAGE_BYTES, MAX_INLINE_TOTAL_BYTES - out.inlineImageBytes)
         if (remaining > 0 && (part.size <= 0 || part.size <= remaining * 2)) {
           val bytes = readPartBytes(part, remaining)
           if (bytes != null && bytes.isNotEmpty()) {
+            readSize = bytes.size
+            val dataUrl = "data:$mimeType;base64,${encodeBase64(bytes)}"
             out.inlineImageBytes += bytes.size
-            out.inlineImages[normalizedCid] = "data:$mimeType;base64,${encodeBase64(bytes)}"
+            out.inlineImages[normalizedCid] = dataUrl
+            inlinedDataUrl = dataUrl
           }
         }
       }
+      out.inlineCandidates.add(
+        InlineImageCandidate(
+          cid = normalizedCid,
+          fileName = fileName,
+          contentType = displayContentType,
+          size = if (part.size > 0) part.size else readSize,
+          inlinedDataUrl = inlinedDataUrl
+        )
+      )
       return
     }
 
@@ -696,13 +742,13 @@ internal class ImapSmtpEngine {
     }
   }
 
-  private fun inlineCidImages(html: String, inlineImages: Map<String, String>): String {
+  private fun inlineCidImages(html: String, inlineImages: Map<String, String>): InlinedHtmlResult {
     if (html.isEmpty() || inlineImages.isEmpty() || !html.contains("cid:", ignoreCase = true)) {
-      return html
+      return InlinedHtmlResult(html, emptySet())
     }
     var currentLength = html.length
     val shown = mutableSetOf<String>()
-    return CID_REF_RE.replace(html) { match ->
+    val replaced = CID_REF_RE.replace(html) { match ->
       val rawId = match.groupValues[1]
       val decoded = try {
         java.net.URLDecoder.decode(rawId, "UTF-8")
@@ -720,6 +766,7 @@ internal class ImapSmtpEngine {
       currentLength = nextLength
       dataUrl
     }
+    return InlinedHtmlResult(replaced, shown)
   }
 
   private fun readPartBytes(part: Part, maxBytes: Int): ByteArray? {

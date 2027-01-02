@@ -112,6 +112,51 @@ describe('Desktop main-process, sync, and updater fixes', () => {
     expect(existsSync(userPickedFile)).toBe(true)
   })
 
+  it('delays forwarded-file removal across the Undo window and preserves files re-authorized on Undo', async () => {
+    db.upsertAccount({
+      id: 'acc-demo',
+      provider: 'imap',
+      name: 'Demo',
+      email: 'demo@example.com',
+      color: '#3b82f6',
+      signatureHtml: '',
+      isEnabled: true,
+      isDemo: true,
+      syncStatus: 'idle'
+    })
+    const forwardedDir = join(dir, 'forwarded-files')
+    const restoredDir = join(forwardedDir, 'eeee5555ffff6666')
+    const abandonedDir = join(forwardedDir, '1111222233334444')
+    mkdirSync(restoredDir, { recursive: true })
+    mkdirSync(abandonedDir, { recursive: true })
+    const restoredFile = join(restoredDir, 'restored.pdf')
+    const abandonedFile = join(abandonedDir, 'abandoned.pdf')
+    writeFileSync(restoredFile, 'restored-bytes')
+    writeFileSync(abandonedFile, 'abandoned-bytes')
+    const realRestored = realpathSync(restoredFile)
+    const realAbandoned = realpathSync(abandonedFile)
+
+    const forwardedFiles = new ForwardedFiles(db, forwardedDir, async () => ({ ok: false, error: 'unused' }))
+    forwardedFiles.scheduleReleaseOrphaned([realRestored, realAbandoned], 40)
+
+    // Still present immediately so clicking Undo can restore/send right away
+    expect(existsSync(restoredFile)).toBe(true)
+    expect(existsSync(abandonedFile)).toBe(true)
+
+    // User clicks Undo and autosave re-authorizes restoredFile before the grace period ends
+    db.authorizeDraftAttachmentPaths('autosave:restored', 'acc-demo', [realRestored])
+
+    await new Promise((r) => setTimeout(r, 120))
+    expect(existsSync(restoredFile)).toBe(true)
+    expect(existsSync(abandonedDir)).toBe(false)
+    forwardedFiles.cancelPendingReleases()
+
+    // Main process keeps cleared draft attachment paths authorized in session memory and uses delayed release
+    const indexSrc = readFileSync(resolve(__dirname, '../src/main/index.ts'), 'utf8')
+    expect(indexSrc).toContain('authorizedLocalAttachmentPaths.add(resolved)')
+    expect(indexSrc).toContain('forwardedFiles.scheduleReleaseOrphaned(paths)')
+  })
+
   it('safely ignores corrupt Google token JSON so account deletion is never blocked', () => {
     expect(extractGoogleRefreshToken('{"refresh_token":"rt-valid-123"}')).toBe('rt-valid-123')
     expect(extractGoogleRefreshToken('{corrupt-json')).toBeUndefined()
