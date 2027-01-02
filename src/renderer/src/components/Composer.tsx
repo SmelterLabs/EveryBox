@@ -1370,15 +1370,30 @@ const ComposerDialog: React.FC<{
   const handleDiscardDraft = () => {
     clearPendingAutosaveTimer()
     const restoreState = { ...makeDraftRestore(), draftThreadId: undefined, draftRemoteId: undefined }
+    const restoreAutosaveKey = restoreState.replyToThreadId ? `reply:${restoreState.replyToThreadId}` : 'new'
+    const restoreSnapshot: SavedDraftSnapshot = {
+      accountId: restoreState.accountId || activeAccount?.id || accountId,
+      toChips: mergeRecipients(toChips, toInput),
+      ccChips: mergeRecipients(ccChips, ccInput),
+      bccChips: mergeRecipients(bccChips, bccInput),
+      subject,
+      bodyHtml: restoreState.bodyHtml || '',
+      bodyText: restoreState.body || '',
+      attachments,
+      quotedMessage: composer.quotedMessage,
+      restoredQuotedHtml,
+      savedAt: Date.now()
+    }
     const { draftRemoteId, draftThreadId } = composer
     const existingDraftThreadId = composer.replyToThreadId ? undefined : draftThreadId
     const hadContent = computeIsDirty() || Boolean(draftThreadId || draftRemoteId)
     clearAutosave(autosaveKey)
     closeComposer()
+    let discardPromise: Promise<unknown> | null = null
     if (existingDraftThreadId) {
-      void window.glassmail.deleteThreadsPermanently([existingDraftThreadId]).then(() => refreshAll())
+      discardPromise = window.glassmail.deleteThreadsPermanently([existingDraftThreadId]).then(() => refreshAll())
     } else if (draftRemoteId) {
-      void window.glassmail.discardDraft(composer.accountId || accountId, draftRemoteId).then((res) => {
+      discardPromise = window.glassmail.discardDraft(composer.accountId || accountId, draftRemoteId).then((res) => {
         if (!res.ok) showToast(res.error || 'The draft could not be removed.', undefined, 10_000)
         void refreshAll()
       })
@@ -1387,6 +1402,11 @@ const ComposerDialog: React.FC<{
       showToast(
         'Draft discarded',
         async () => {
+          // Wait for any in-flight discard IPC to finish clearing old rows, then immediately persist
+          // the restored autosave so draft_authorized_attachments re-authorizes any local or
+          // forwarded-files paths even if the user sends without making further edits.
+          await discardPromise?.catch(() => undefined)
+          await persistAutosave(restoreAutosaveKey, { ...restoreSnapshot, savedAt: Date.now() })
           openComposer(restoreState)
         },
         6000
