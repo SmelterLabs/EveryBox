@@ -1457,16 +1457,21 @@ const ComposerDialog: React.FC<{
     const preserveOpts = batchesToRelease.length > 0 && hadContent ? { preserveSchedulingHolds: true } : undefined
     let discardPromise: Promise<unknown> | null = null
     if (existingDraftThreadId) {
-      discardPromise = window.glassmail
-        .deleteThreadsPermanently([existingDraftThreadId], preserveOpts)
-        .then(() => refreshAll())
+      discardPromise = (
+        preserveOpts
+          ? window.glassmail.deleteThreadsPermanently([existingDraftThreadId], preserveOpts)
+          : window.glassmail.deleteThreadsPermanently([existingDraftThreadId])
+      ).then(() => refreshAll())
     } else if (draftRemoteId) {
-      discardPromise = window.glassmail
-        .discardDraft(composer.accountId || accountId, draftRemoteId, preserveOpts)
-        .then((res) => {
-          if (!res.ok) showToast(res.error || 'The draft could not be removed.', undefined, 10_000)
-          void refreshAll()
-        })
+      const targetAccountId = composer.accountId || accountId
+      discardPromise = (
+        preserveOpts
+          ? window.glassmail.discardDraft(targetAccountId, draftRemoteId, preserveOpts)
+          : window.glassmail.discardDraft(targetAccountId, draftRemoteId)
+      ).then((res) => {
+        if (!res.ok) showToast(res.error || 'The draft could not be removed.', undefined, 10_000)
+        void refreshAll()
+      })
     }
     if (hadContent) {
       showToast(

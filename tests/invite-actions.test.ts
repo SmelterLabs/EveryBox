@@ -579,7 +579,7 @@ describe('Companion Bridge: invites and event editing', () => {
     const edit = { title: 'X', startAt: START, endAt: END, allDay: false }
     expect((await call(device, '/calendar/update', { ...edit, eventId: 'missing' })).status).toBe(404)
     expect((await call(device, '/calendar/update', { ...edit, eventId: 'ev-feed' })).status).toBe(403)
-    expect((await call(device, '/calendar/update', { ...edit, eventId: 'ev-other' })).status).toBe(400)
+    expect((await call(device, '/calendar/update', { ...edit, eventId: 'ev-other' })).status).toBe(404)
     expect((await call(device, '/calendar/update', { ...edit, eventId: 'ev-edit', title: '  ' })).status).toBe(400)
     expect((await call(device, '/calendar/update', { ...edit, eventId: 'ev-edit', endAt: START })).status).toBe(400)
     expect((await call(device, '/calendar/update', { ...edit, eventId: 'ev-edit', location: 7 })).status).toBe(400)

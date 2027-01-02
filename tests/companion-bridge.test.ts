@@ -1,9 +1,14 @@
 import { pairAsPhone } from './pairing-helper'
+import { mkdtempSync, rmSync } from 'fs'
+import { join } from 'path'
+import { tmpdir } from 'os'
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import type { AddressInfo } from 'net'
 import { randomBytes } from 'crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CompanionBridge, classifyReachableAddresses, isDirectBridgeHost } from '../src/main/companion/bridge'
+import { GlassmailDB } from '../src/main/db/database'
+import { CalendarManager } from '../src/main/calendar/calendar-manager'
 import {
   COMPANION_CLOCK_SLACK_MS,
   hashCompanionMessageId,
@@ -497,5 +502,435 @@ describe('hardening: clock skew, /sync scaling, durable /mutate, per-device revo
       realBridge.stop()
       await new Promise<void>((resolve) => blocker.close(() => resolve()))
     }
+  })
+})
+
+describe('CompanionBridge calendar update validation & scheduling holds sync', () => {
+  let tmpDir: string
+  let realDb: GlassmailDB
+  let realCal: CalendarManager
+  let calBridge: CompanionBridge
+  let calServer: Server
+  let phoneDev: Device
+
+  function postCal(body: unknown, headers: Record<string, string> = {}, path = '/api/companion'): Promise<{ status: number; json: Record<string, unknown> }> {
+    return new Promise((resolve, reject) => {
+      const addr = calServer.address() as AddressInfo
+      const data = JSON.stringify(body)
+      const req = request(
+        {
+          hostname: '127.0.0.1',
+          port: addr.port,
+          path,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data), ...headers }
+        },
+        (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (c) => chunks.push(c))
+          res.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8')
+            resolve({ status: res.statusCode ?? 0, json: raw ? JSON.parse(raw) : {} })
+          })
+        }
+      )
+      req.on('error', reject)
+      req.end(data)
+    })
+  }
+
+  async function callCalWith(dev: Device, path: string, body: Record<string, unknown> = {}) {
+    const envelope = sealCompanionRequest(dev.secret, dev.deviceId, path, body, Date.now(), random)
+    const reply = await postCal(envelope)
+    const opened = openCompanionReply(dev.secret, envelope.n, reply.json)
+    return opened ? { status: opened.status, json: opened.body } : reply
+  }
+
+  async function callCal(path: string, body: Record<string, unknown> = {}) {
+    return callCalWith(phoneDev, path, body)
+  }
+
+  beforeEach(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'everybox-bridge-holds-'))
+    realDb = new GlassmailDB(join(tmpDir, 'bridge.sqlite'))
+    realDb.setRawKv('companion_bridge_enabled', '1')
+    realDb.upsertAccount({
+      id: 'acc-shared',
+      provider: 'imap',
+      name: 'Work',
+      email: 'alex@northwind.example',
+      color: '#3b82f6',
+      isEnabled: true,
+      calendarEnabled: true,
+      syncStatus: 'idle'
+    })
+    realDb.upsertAccount({
+      id: 'acc-private',
+      provider: 'imap',
+      name: 'Private',
+      email: 'priv@northwind.example',
+      color: '#10b981',
+      isEnabled: false,
+      calendarEnabled: true,
+      syncStatus: 'idle'
+    })
+    realDb.upsertMessageAndThread(
+      {
+        id: 'm-shared-1',
+        threadId: 't-shared-1',
+        accountId: 'acc-shared',
+        remoteId: 'r-m-1',
+        subject: 'Roadmap Sync',
+        snippet: 'Let us find a time',
+        bodyText: 'Let us find a time',
+        bodyHtml: '<p>Let us find a time</p>',
+        from: { name: 'Maya', email: 'maya@partner.example' },
+        to: [{ name: 'Alex', email: 'alex@northwind.example' }],
+        cc: [],
+        bcc: [],
+        date: Date.now(),
+        isRead: false,
+        isStarred: false,
+        isDraft: false,
+        isSent: false,
+        hasAttachments: false,
+        category: 'primary',
+        folderRole: 'inbox',
+        folderName: 'Inbox',
+        trackersBlocked: 0,
+        labels: [],
+        attachments: []
+      },
+      'r-t-shared-1'
+    )
+    realDb.upsertMessageAndThread(
+      {
+        id: 'm-priv-1',
+        threadId: 't-priv-1',
+        accountId: 'acc-private',
+        remoteId: 'r-mp-1',
+        subject: 'Secret',
+        snippet: 'Hidden',
+        bodyText: 'Hidden',
+        bodyHtml: '<p>Hidden</p>',
+        from: { name: 'Bob', email: 'bob@partner.example' },
+        to: [{ name: 'Alex', email: 'priv@northwind.example' }],
+        cc: [],
+        bcc: [],
+        date: Date.now(),
+        isRead: false,
+        isStarred: false,
+        isDraft: false,
+        isSent: false,
+        hasAttachments: false,
+        category: 'primary',
+        folderRole: 'inbox',
+        folderName: 'Inbox',
+        trackersBlocked: 0,
+        labels: [],
+        attachments: []
+      },
+      'r-t-priv-1'
+    )
+    const secretValues = new Map<string, string>()
+    const secrets = {
+      get: (k: string) => secretValues.get(k),
+      set: (k: string, v: string) => void secretValues.set(k, v),
+      delete: (k: string) => void secretValues.delete(k)
+    }
+    realCal = new CalendarManager(realDb, secrets as never)
+    const syncMgr = {
+      sendEmail: async (payload: {
+        accountId: string
+        to: string[]
+        cc?: string[]
+        bcc?: string[]
+        subject: string
+        bodyHtml?: string
+        bodyText?: string
+        threadId?: string
+        replyToMessageId?: string
+        scheduleAt?: number
+      }) => {
+        if (payload.scheduleAt) {
+          const scheduledId = `sched-${Date.now()}`
+          realDb.insertScheduledEmail({
+            id: scheduledId,
+            accountId: payload.accountId,
+            to: payload.to,
+            cc: payload.cc || [],
+            bcc: payload.bcc || [],
+            subject: payload.subject,
+            bodyHtml: payload.bodyHtml || '',
+            bodyText: payload.bodyText || '',
+            replyToThreadId: payload.threadId,
+            replyToMessageId: payload.replyToMessageId,
+            attachments: [],
+            sendAt: payload.scheduleAt,
+            status: 'pending'
+          })
+          return { ok: true, scheduledId }
+        }
+        return { ok: true }
+      },
+      isSendingScheduled: () => false,
+      syncThreadMutationToRemote: async () => undefined
+    }
+    calBridge = new CompanionBridge(realDb, secrets as never, syncMgr as never, () => undefined)
+    calBridge.setCalendarManager(realCal)
+    ;(calBridge as unknown as { start(): void }).start = () => undefined
+    calServer = createServer((req, res) => void (calBridge as unknown as Handler).handleRequest(req, res))
+    await new Promise<void>((resolve) => calServer.listen(0, '127.0.0.1', resolve))
+    const pairingSecretStr = new URL(calBridge.generatePairingCode().link).searchParams.get('s') ?? ''
+    const paired = await pairAsPhone(calBridge, callCalWith, pairingSecretStr, {
+      phoneId: 'phone-cal',
+      deviceName: 'Test Phone'
+    })
+    phoneDev = { secret: String(paired.json.deviceKey), deviceId: String(paired.json.deviceId) }
+  })
+
+  afterEach(async () => {
+    await new Promise<void>((resolve) => void calServer.close(() => resolve()))
+    realDb.close()
+    rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  it('validates attendees, sendUpdates, and readOnly on /calendar/update', async () => {
+    const startAt = Date.now() + 3_600_000
+    const endAt = startAt + 1_800_000
+    const created = await realCal.createEvent({
+      accountId: 'acc-shared',
+      title: '[Hold] Roadmap Sync',
+      startAt,
+      endAt,
+      allDay: false,
+      sendUpdates: 'none'
+    })
+    expect(created.ok).toBe(true)
+    const evId = created.id!
+
+    // Reject malformed attendee email
+    const badAttendee = await callCal('/calendar/update', {
+      eventId: evId,
+      title: 'Roadmap Sync',
+      startAt,
+      endAt,
+      attendees: ['not-an-email']
+    })
+    expect(badAttendee.status).toBe(400)
+
+    // Reject >50 attendees
+    const tooMany = await callCal('/calendar/update', {
+      eventId: evId,
+      title: 'Roadmap Sync',
+      startAt,
+      endAt,
+      attendees: Array.from({ length: 51 }, (_, i) => `u${i}@example.com`)
+    })
+    expect(tooMany.status).toBe(400)
+
+    // Reject invalid sendUpdates
+    const badNotify = await callCal('/calendar/update', {
+      eventId: evId,
+      title: 'Roadmap Sync',
+      startAt,
+      endAt,
+      sendUpdates: 'externalOnly'
+    })
+    expect(badNotify.status).toBe(400)
+
+    // Accept valid attendees and sendUpdates
+    const okRes = await callCal('/calendar/update', {
+      eventId: evId,
+      title: 'Roadmap Sync',
+      startAt,
+      endAt,
+      attendees: ['maya@partner.example', 'MAYA@partner.example'],
+      sendUpdates: 'none'
+    })
+    expect(okRes.status).toBe(200)
+    const updatedEv = realDb.getCalendarEventById(evId)!
+    expect(updatedEv.title).toBe('Roadmap Sync')
+    expect(updatedEv.attendees.map((a) => a.email)).toEqual(['maya@partner.example'])
+
+    // Reject editing read-only events
+    realDb.upsertCalendarEvent({ ...updatedEv, readOnly: true })
+    const roRes = await callCal('/calendar/update', {
+      eventId: evId,
+      title: 'Blocked Edit',
+      startAt,
+      endAt
+    })
+    expect(roRes.status).toBe(403)
+
+    // Unshared/private account event returns uniform 404 (same as missing event, no existence oracle)
+    const privEv = await realCal.createEvent({
+      accountId: 'acc-private',
+      title: 'Private Event',
+      startAt,
+      endAt,
+      allDay: false,
+      sendUpdates: 'none'
+    })
+    expect(privEv.ok).toBe(true)
+    const privUpdate = await callCal('/calendar/update', {
+      eventId: privEv.id!,
+      title: 'Tampered',
+      startAt,
+      endAt
+    })
+    expect(privUpdate.status).toBe(404)
+    expect(realDb.getCalendarEventById(privEv.id!)?.title).toBe('Private Event')
+  })
+
+  it('syncs scheduling holds end-to-end across /scheduling-holds/*, /send, and /workflow/state while enforcing account boundaries', async () => {
+    const base = Date.now() + 24 * 3_600_000
+
+    // Reject cross-account / unshared threadId
+    const crossAcc = await callCal('/scheduling-holds/create', {
+      accountId: 'acc-shared',
+      threadId: 't-priv-1',
+      subject: 'Roadmap Sync',
+      recipients: ['maya@partner.example'],
+      title: '[Hold] Roadmap Sync',
+      timeZone: 'UTC',
+      slots: [{ startAt: base, endAt: base + 1_800_000 }]
+    })
+    expect(crossAcc.status).toBe(404)
+
+    // Create draft holds (2 slots) on shared account
+    const created = await callCal('/scheduling-holds/create', {
+      accountId: 'acc-shared',
+      threadId: 't-shared-1',
+      draftKey: 'mobile-draft-1',
+      sentAt: null,
+      subject: 'Roadmap Sync',
+      recipients: ['maya@partner.example'],
+      title: '[Hold] Roadmap Sync',
+      timeZone: 'America/New_York',
+      secondaryTimeZone: 'Europe/London',
+      slots: [
+        { startAt: base, endAt: base + 1_800_000 },
+        { startAt: base + 3_600_000, endAt: base + 5_400_000 }
+      ]
+    })
+    expect(created.status).toBe(200)
+    expect(created.json.ok).toBe(true)
+    expect(created.json.created).toBe(2)
+    const batch = created.json.batch as { id: string; slots: Array<{ eventId: string }> }
+
+    // Unsent draft holds must NOT appear in /workflow/state
+    const wfBefore = await callCal('/workflow/state')
+    expect(wfBefore.status).toBe(200)
+    expect(wfBefore.json.schedulingHolds).toEqual([])
+
+    // Sending the email via /send finalizes the draft holds
+    const sendRes = await callCal('/send', {
+      accountId: 'acc-shared',
+      to: ['maya@partner.example'],
+      subject: 'Roadmap Sync',
+      bodyText: 'Here are two times that work.',
+      threadId: 't-shared-1',
+      schedulingHoldBatchIds: [batch.id]
+    })
+    expect(sendRes.status).toBe(200)
+
+    const wfAfterSend = await callCal('/workflow/state')
+    expect(wfAfterSend.status).toBe(200)
+    expect((wfAfterSend.json.schedulingHolds as Array<{ id: string }>).map((b) => b.id)).toEqual([batch.id])
+
+    // Reject invalid attendee or >50 attendees on confirm
+    const badConfirm = await callCal('/scheduling-holds/confirm', {
+      batchId: batch.id,
+      eventId: batch.slots[0].eventId,
+      attendees: ['invalid-email']
+    })
+    expect(badConfirm.status).toBe(400)
+    const tooManyConfirm = await callCal('/scheduling-holds/confirm', {
+      batchId: batch.id,
+      eventId: batch.slots[0].eventId,
+      attendees: Array.from({ length: 51 }, (_, i) => `u${i}@example.com`)
+    })
+    expect(tooManyConfirm.status).toBe(400)
+
+    // Confirm slot 0 with case-variant duplicate attendee -> dedupes, releases slot 1, and clears /workflow/state
+    const confirmed = await callCal('/scheduling-holds/confirm', {
+      batchId: batch.id,
+      eventId: batch.slots[0].eventId,
+      title: 'Roadmap Sync',
+      attendees: ['maya@partner.example', 'MAYA@partner.example'],
+      sendUpdates: 'none'
+    })
+    expect(confirmed.status).toBe(200)
+    expect(confirmed.json.ok).toBe(true)
+    expect(confirmed.json.releasedCount).toBe(1)
+    const confirmedEv = realDb.getCalendarEventById(batch.slots[0].eventId)
+    expect(confirmedEv?.title).toBe('Roadmap Sync')
+    expect(confirmedEv?.attendees.map((a) => a.email)).toEqual(['maya@partner.example'])
+    expect(realDb.getCalendarEventById(batch.slots[1].eventId)).toBeNull()
+    expect(confirmed.json.schedulingHolds).toEqual([])
+
+    // Cross-account isolation: unshared/private account hold batches return uniform 404 on confirm and release
+    const privBatchRes = await realCal.createSchedulingHolds({
+      accountId: 'acc-private',
+      threadId: 't-priv-1',
+      subject: 'Private Sync',
+      recipients: ['bob@partner.example'],
+      title: '[Hold] Private Sync',
+      timeZone: 'UTC',
+      slots: [{ startAt: base + 10_800_000, endAt: base + 12_600_000 }]
+    })
+    expect(privBatchRes.ok).toBe(true)
+    const privBatch = privBatchRes.batch!
+    const privConfirm = await callCal('/scheduling-holds/confirm', {
+      batchId: privBatch.id,
+      eventId: privBatch.slots[0].eventId,
+      sendUpdates: 'none'
+    })
+    expect(privConfirm.status).toBe(404)
+    const privRelease = await callCal('/scheduling-holds/release', { batchId: privBatch.id })
+    expect(privRelease.status).toBe(404)
+    expect(realDb.getCalendarEventById(privBatch.slots[0].eventId)).not.toBeNull()
+
+    // Dead /scheduling-holds/finalize-send surface is removed
+    const deadFinalize = await callCal('/scheduling-holds/finalize-send', { batchIds: [batch.id] })
+    expect(deadFinalize.status).toBe(404)
+
+    // Scheduled send rebinds holds to scheduled:<id> instead of finalizing early; cancelling releases them
+    const schedHoldRes = await callCal('/scheduling-holds/create', {
+      accountId: 'acc-shared',
+      threadId: 't-shared-1',
+      draftKey: 'mobile-sched-draft',
+      sentAt: null,
+      subject: 'Later Sync',
+      recipients: ['maya@partner.example'],
+      title: '[Hold] Later Sync',
+      timeZone: 'UTC',
+      slots: [{ startAt: base + 14_400_000, endAt: base + 16_200_000 }]
+    })
+    expect(schedHoldRes.status).toBe(200)
+    const schedBatch = schedHoldRes.json.batch as { id: string; slots: Array<{ eventId: string }> }
+    const schedSend = await callCal('/send', {
+      accountId: 'acc-shared',
+      to: ['maya@partner.example'],
+      subject: 'Later Sync',
+      bodyText: 'Sending tomorrow.',
+      threadId: 't-shared-1',
+      scheduleAt: Date.now() + 3_600_000,
+      schedulingHoldBatchIds: [schedBatch.id]
+    })
+    expect(schedSend.status).toBe(200)
+    const scheduledId = String(schedSend.json.scheduledId)
+    expect(scheduledId).toMatch(/^sched-/)
+    // Still hidden from /workflow/state while scheduled, and rebound to scheduled:<id>
+    const wfWhileSched = await callCal('/workflow/state')
+    expect(wfWhileSched.json.schedulingHolds).toEqual([])
+    expect(realDb.listSchedulingHoldsByDraftKey(`scheduled:${scheduledId}`, 'acc-shared').map((b) => b.id)).toEqual([
+      schedBatch.id
+    ])
+    // Cancelling the scheduled email releases its tentative calendar holds
+    const cancelRes = await callCal('/scheduled/cancel', { id: scheduledId })
+    expect(cancelRes.status).toBe(200)
+    expect(realDb.getCalendarEventById(schedBatch.slots[0].eventId)).toBeNull()
   })
 })

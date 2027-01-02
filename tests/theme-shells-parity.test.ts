@@ -34,6 +34,7 @@ vi.mock('../src/renderer/src/components/DemoModeBanner', () => ({
 import { useAppStore } from '../src/renderer/src/store/useAppStore'
 import { OutlookClassicShell } from '../src/renderer/src/components/themes/OutlookClassicShell'
 import { GmailShell } from '../src/renderer/src/components/themes/GmailShell'
+import { PopoutThreadWindow } from '../src/renderer/src/components/PopoutThreadWindow'
 
 const CUSTOM_ICON_DATA_URL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' as const
 
@@ -588,5 +589,112 @@ describe('OutlookClassicShell and GmailShell parity', () => {
       expect(dom.window.localStorage.getItem('everybox:zoom:reader')).toBe('1.05')
       expect(container.textContent).toContain('105%')
     }
+  })
+
+  it('renders SchedulingHoldsBanner with parity across GmailShell, OutlookClassicShell, and PopoutThreadWindow', async () => {
+    const acc = makeAccount()
+    const threadSummary = makeThreadSummary({ id: 'thread-holds-1', subject: 'Project Sync' })
+    const threadDetail = makeThreadDetail({ id: 'thread-holds-1', subject: 'Project Sync' })
+    const now = Date.now()
+    const holdBatch = {
+      id: 'hold-shell-1',
+      accountId: acc.id,
+      threadId: threadDetail.id,
+      subject: 'Project Sync',
+      recipients: ['jordan@example.com'],
+      title: '[Hold] Project Sync',
+      timeZone: 'UTC',
+      status: 'active' as const,
+      slots: [
+        { eventId: 'ev-hold-1', startAt: now + 3_600_000, endAt: now + 5_400_000, status: 'held' as const },
+        { eventId: 'ev-hold-2', startAt: now + 7_200_000, endAt: now + 9_000_000, status: 'held' as const }
+      ],
+      createdAt: now - 60_000,
+      updatedAt: now - 60_000
+    }
+
+    const listSchedulingHolds = vi.fn(async () => [holdBatch])
+    const confirmSchedulingHold = vi.fn(async () => ({
+      ok: true,
+      confirmedEventId: 'ev-hold-1',
+      releasedCount: 1
+    }))
+    let dataUpdatedListener: ((payload?: { topics?: string[] }) => void) | null = null
+
+    const glassmail = (dom.window as unknown as { glassmail: Record<string, unknown> }).glassmail
+    glassmail.listSchedulingHolds = listSchedulingHolds
+    glassmail.confirmSchedulingHold = confirmSchedulingHold
+    glassmail.releaseSchedulingHolds = vi.fn(async () => ({ ok: true, releasedCount: 2, failedCount: 0 }))
+    glassmail.getSettings = vi.fn(async () => makeAppSettings('gmail'))
+    glassmail.listAccounts = vi.fn(async () => [acc])
+    glassmail.listFolders = vi.fn(async () => [])
+    glassmail.listSnippets = vi.fn(async () => [])
+    glassmail.listPreDrafts = vi.fn(async () => [])
+    glassmail.listVoiceProfiles = vi.fn(async () => [])
+    glassmail.getThreadState = vi.fn(async () => ({ fingerprint: 'fp-1' }))
+    glassmail.getThread = vi.fn(async () => threadDetail)
+    glassmail.setThreadRead = vi.fn(async () => ({ ok: true }))
+    glassmail.listCalendarEvents = vi.fn(async () => [])
+    glassmail.onDataUpdated = vi.fn((cb: (payload?: { topics?: string[] }) => void) => {
+      dataUpdatedListener = cb
+      return () => {
+        if (dataUpdatedListener === cb) dataUpdatedListener = null
+      }
+    })
+
+    for (const theme of ['gmail', 'outlook-classic'] as const) {
+      if (theme === 'gmail') {
+        dom.window.localStorage.setItem('everybox:gmail:splitPane', '1')
+      }
+      await act(async () => {
+        useAppStore.setState({
+          settings: makeAppSettings(theme),
+          accounts: [acc],
+          activeView: 'mail',
+          activeMailbox: 'inbox',
+          threads: [threadSummary],
+          selectedThreadId: threadDetail.id,
+          selectedThread: threadDetail,
+          sidebarVisible: true
+        })
+        root.render(
+          theme === 'outlook-classic'
+            ? React.createElement(OutlookClassicShell, { searchInputRef: { current: null } })
+            : React.createElement(GmailShell, { searchInputRef: { current: null } })
+        )
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      const banner = container.querySelector('[data-testid="scheduling-holds-banner"]')
+      expect(banner).not.toBeNull()
+      expect(banner!.textContent).toContain('2 tentative holds')
+      expect(banner!.textContent).toContain('Book')
+    }
+
+    // PopoutThreadWindow mounts ThreadReader (with SchedulingHoldsBanner) and propagates calendar updates to it
+    listSchedulingHolds.mockClear()
+    await act(async () => {
+      useAppStore.setState(initialStoreState, true)
+      root.render(React.createElement(PopoutThreadWindow, { threadId: threadDetail.id }))
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const popoutBanner = container.querySelector('[data-testid="scheduling-holds-banner"]')
+    expect(popoutBanner).not.toBeNull()
+    expect(popoutBanner!.textContent).toContain('2 tentative holds')
+    const callsBeforeUpdate = listSchedulingHolds.mock.calls.length
+    expect(callsBeforeUpdate).toBeGreaterThanOrEqual(1)
+    expect(dataUpdatedListener).not.toBeNull()
+
+    await act(async () => {
+      dataUpdatedListener!({ topics: ['calendar'] })
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listSchedulingHolds.mock.calls.length).toBeGreaterThan(callsBeforeUpdate)
   })
 })

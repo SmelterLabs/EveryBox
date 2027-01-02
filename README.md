@@ -97,7 +97,7 @@ Enable it in **Settings › MCP Agents** (which toggles access, lets you manage 
 }
 ```
 
-**Exposed read-only tools:** `get_context`, `search_mail`, `overview`, `read_thread`, `list_waiting`, and `upcoming_calendar`.
+**Exposed read-only tools:** `get_context`, `search_mail`, `overview`, `read_thread`, `list_waiting`, `upcoming_calendar`, `get_meeting_prep`, and `find_free_slots`.
 
 ---
 
@@ -152,11 +152,11 @@ EveryBox pairs a blazing-fast **Fast Sorter (Decision AI)** tier for post-ingest
 #### 3. Built-In MCP Prompt-Injection Firewall for AI Agents
 Put a local security boundary between untrusted email/calendar data and AI agents like **Claude Desktop**, **Cursor**, or custom MCP workflows. Runs strictly read-only against local SQLite with **zero send or delete tools**, wraps every untrusted surface (bodies, subjects, senders, attachments, and calendar titles/locations) in per-call randomized `<email_content_…>` tags, enforces fail-closed account, folder, and sender/domain/subdomain redaction across every query and count, keeps raw OAuth/IMAP credentials off your agents, and gates visibility changes behind a native OS confirmation dialog.
 
-#### 4. Combined Multi-Account Calendar & Full Meeting Invite Lifecycle
-See **Google Calendar**, **Outlook calendars**, **CalDAV**, read-only **ICS feeds**, built-in **local SQLite calendars for IMAP accounts**, and **1-click Classic Outlook COM/MAPI imports** on one unified Day / Week / Month grid with optional cross-account duplicate merging (`Merged` vs. `Raw`). Answer meeting invites directly inside any thread with **real Accept / Maybe / Decline RSVPs across all accounts (including Classic Outlook)**, inline cross-account conflict warnings, **Propose New Time**, **Forward Invite**, cancelled-meeting removal, AI-detected implicit calendar events from plain emails, and text-selection-to-event date parsing.
+#### 4. Combined Multi-Account Calendar, Meeting Prep & Share Availability
+See **Google Calendar**, **Outlook calendars**, **CalDAV**, read-only **ICS feeds**, built-in **local SQLite calendars for IMAP accounts**, and **1-click Classic Outlook COM/MAPI imports** on one unified Day / Week / Month grid with optional cross-account duplicate merging (`Merged` vs. `Raw`). Open any event (or Today Brief **Prep** pill) for an instant local **Meeting Prep** dossier of attendee threads, shared files, and prior meetings (no AI needed), press `Ctrl+Shift+T` while composing to **Share Availability** across all accounts with dual timezones and optional tentative **Scheduling Holds** (with reply-slot detection and 1-click **Book** + auto-release across all desktop shells and pop-out windows), and answer invites directly with **real Accept / Maybe / Decline RSVPs**, conflict warnings, **Propose New Time**, **Forward Invite**, cancelled-meeting removal, and AI-detected implicit events.
 
 #### 5. Encrypted Android Phone & Tablet Companion (Desktop Parity, No Cloud Relay)
-Bring your desktop workspace to Android without surrendering your mail to a third-party sync cloud. Pair phones and tablets via a single-use QR code over EveryBox's **XChaCha20-Poly1305 encrypted LAN/VPN Companion Bridge** — or sync accounts directly on-device with an encrypted **SQLCipher** store, IMAP IDLE, WorkManager, and opt-in Instant Mail notifications. One adaptive Android build scales seamlessly across phones and tablets (1-, 2-, and 3-pane layouts with a draggable splitter) and brings custom folders & cross-account moves, Agenda / 3-Day / Week / Month calendars, meeting invites & RSVPs, chunked attachments, Send Later, Snippets, Snooze, follow-up reminders, Workspaces, Triage, Subscriptions, Inbox Assistant, and Autopilot rules right to your pocket.
+Bring your desktop workspace to Android without surrendering your mail to a third-party sync cloud. Pair phones and tablets via a single-use QR code over EveryBox's **XChaCha20-Poly1305 encrypted LAN/VPN Companion Bridge** — or sync accounts directly on-device with an encrypted **SQLCipher** store, IMAP IDLE, WorkManager, and opt-in Instant Mail notifications. One adaptive Android build scales seamlessly across phones and tablets (1-, 2-, and 3-pane layouts with a draggable splitter) and brings custom folders & cross-account moves, Agenda / 3-Day / Week / Month calendars, local **Meeting Prep** dossiers, **Share Availability** & **Scheduling Holds**, meeting invites & RSVPs, chunked attachments, Send Later, Snippets, Snooze, follow-up reminders, Workspaces, Triage, Subscriptions, Inbox Assistant, and Autopilot rules right to your pocket.
 
 #### 6. Plain-English Autopilot Rules & Local Habit Learning
 Stop filing the same receipts, notifications, and newsletters by hand. Describe automations in plain English, test them safely with **Review & Preview Matches** before turning them on, and roll back any compound rule run from the undo log. EveryBox's local **Habit Learning** engine quietly spots your repetitive archiving and filing patterns and proposes 1-click Autopilot rules — protected by a **Human Safety Lock** so it never auto-archives real people you reply to, VIPs, or security/action threads. Smart 6-point gating also pre-drafts replies only when an email truly expects a human response.
@@ -246,6 +246,7 @@ Or double-click `launch-everybox.bat` after building to launch the production El
 | `J` / `K` | Navigate threads up / down |
 | `Ctrl+Click` / `Shift+Click` | Multi-select or range-select threads (plus `Shift+Arrow` and `Ctrl+A` across all desktop shells) |
 | `Ctrl+Shift+S` | Insert Snippet while composing |
+| `Ctrl+Shift+T` | Share availability while composing |
 | `Shift+Delete` | Permanently delete selected thread(s); in Gmail accounts, move them to Trash |
 
 *(Every shortcut is customizable in **Settings › Shortcut Keys** to match your Gmail or Outlook muscle memory.)*

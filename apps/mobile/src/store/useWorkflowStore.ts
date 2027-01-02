@@ -162,12 +162,12 @@ function holdBatchFromDesktop(
 
 function mergeDesktopSchedulingHolds(
   existing: SchedulingHoldBatch[],
-  desktopBatches: SchedulingHoldBatch[],
+  desktopBatches: SchedulingHoldBatch[] | undefined,
   phoneIdByDesktopId: Map<string, string>,
   extraDesktopBatch?: SchedulingHoldBatch | null,
   removedDesktopBatchId?: string
 ): SchedulingHoldBatch[] {
-  const mappedFromDesktop = desktopBatches
+  const mappedFromDesktop = (Array.isArray(desktopBatches) ? desktopBatches : [])
     .map((b) => holdBatchFromDesktop(b, phoneIdByDesktopId))
     .filter((b): b is SchedulingHoldBatch => b !== null)
   const byId = new Map<string, SchedulingHoldBatch>()
@@ -250,8 +250,6 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
   const persist = (): void => {
     if (isDemo()) return
     const s = get()
-    // Never overwrite persisted SQLite workflow data before real state has been hydrated
-    if (s.loadedFor !== 'real') return
     try {
       setKvSetting(SNOOZE_KV, JSON.stringify(s.snoozed))
       setKvSetting(REMINDERS_KV, JSON.stringify(s.reminders))
