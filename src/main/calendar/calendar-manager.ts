@@ -35,6 +35,8 @@ import {
 import {
   buildItipCounterIcs,
   buildItipReplyIcs,
+  CALDAV_SERIES_DELETE_ONLY_CODE,
+  CALDAV_SERIES_DELETE_ONLY_ERROR,
   inviteDateOf,
   createCalDavEvent,
   deleteCalDavEvent,
@@ -1228,10 +1230,29 @@ export class CalendarManager {
   }
 
   /** `onlyThisDate` leaves the other dates of a CalDAV series; Google and Microsoft always delete one date. */
-  async deleteEvent(eventId: string, onlyThisDate = false): Promise<{ ok: boolean; error?: string }> {
+  async deleteEvent(
+    eventId: string,
+    onlyThisDate = false
+  ): Promise<{ ok: boolean; error?: string; code?: string }> {
     const ev = this.db.getCalendarEventById(eventId)
     if (!ev) return { ok: false, error: 'Event not found.' }
     if (ev.readOnly) return { ok: false, error: 'Read-only events cannot be deleted.' }
+
+    // Never silently delete an entire recurring CalDAV series when the caller asked for only one date.
+    if (
+      onlyThisDate &&
+      ev.source === 'caldav' &&
+      seriesDateOf(ev) === undefined &&
+      ev.caldavObjectUrl &&
+      typeof this.db.countCalendarEventsByCalDavObjectUrl === 'function' &&
+      this.db.countCalendarEventsByCalDavObjectUrl(ev.accountId, ev.caldavObjectUrl) > 1
+    ) {
+      return {
+        ok: false,
+        code: CALDAV_SERIES_DELETE_ONLY_CODE,
+        error: CALDAV_SERIES_DELETE_ONLY_ERROR
+      }
+    }
 
     const account = this.db.getAccount(ev.accountId)
     if (account && !account.isDemo) {
@@ -1264,9 +1285,14 @@ export class CalendarManager {
             await this.syncWhenFree()
             return { ok: true }
           }
-          await deleteCalDavEvent(account, this.secrets, ev)
+          await deleteCalDavEvent(account, this.secrets, ev, onlyThisDate ? { refuseIfSeries: true } : undefined)
         } catch (err) {
-          return { ok: false, error: err instanceof Error ? err.message : String(err) }
+          const code = (err as { code?: string })?.code
+          return {
+            ok: false,
+            ...(code ? { code } : {}),
+            error: err instanceof Error ? err.message : String(err)
+          }
         }
       }
     }

@@ -742,7 +742,8 @@ export async function createRemoteOrLocalEvent(opts: {
 
 export async function deleteRemoteOrLocalEvent(
   account: StoredAccount | undefined,
-  event: CalendarEvent
+  event: CalendarEvent,
+  opts?: { allowSeriesDelete?: boolean }
 ): Promise<void> {
   const isLocalOnly = event.source === 'local' || event.id.startsWith('local|')
   if (!event.readOnly && event.source !== 'ics' && !isLocalOnly && account) {
@@ -753,7 +754,7 @@ export async function deleteRemoteOrLocalEvent(
         : event.remoteId || event.id
       try {
         const { deleteCompanionCalendarEvent } = await import('./companionClient')
-        await deleteCompanionCalendarEvent(account, desktopEventId)
+        await deleteCompanionCalendarEvent(account, desktopEventId, opts)
       } catch (err) {
         if ((err as { status?: number })?.status !== 404) {
           throw err

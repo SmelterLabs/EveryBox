@@ -69,10 +69,10 @@ const saveSenderChanges = (changes: TrustedSenderChanges): void =>
 /** Tells the desktop what was chosen here since it last answered; each choice is forgotten once it is told. */
 async function sendImageChoices(account: StoredAccount): Promise<void> {
   if (getKvSetting(BLOCK_CHANGED_KV) === '1') {
-    const block = getKvSetting(BLOCK_REMOTE_IMAGES_KV) === '1'
+    const block = getKvSetting(BLOCK_REMOTE_IMAGES_KV) !== '0'
     await companionImageSettings(account, { blockRemoteImages: block })
     // Unless it was changed again meanwhile
-    if ((getKvSetting(BLOCK_REMOTE_IMAGES_KV) === '1') === block) setKvSetting(BLOCK_CHANGED_KV, '0')
+    if ((getKvSetting(BLOCK_REMOTE_IMAGES_KV) !== '0') === block) setKvSetting(BLOCK_CHANGED_KV, '0')
   }
   for (const [sender, change] of Object.entries(senderChanges())) {
     await companionTrustedSenders(account, change === 'add' ? { add: sender } : { remove: sender })
@@ -84,7 +84,7 @@ async function sendImageChoices(account: StoredAccount): Promise<void> {
 interface ExtrasState {
   /** Which mode the lists below were loaded for; null before the first load */
   loadedFor: 'demo' | 'real' | null
-  /** Whether remote images in emails are hidden until requested. Defaults to false (images load). */
+  /** Whether remote images in emails are hidden until requested. Defaults to true (images blocked until requested). */
   blockRemoteImages: boolean
   trustedImageSenders: string[]
   snippets: Snippet[]
@@ -108,7 +108,7 @@ function tellLater(): void {
 
 export const useExtrasStore = create<ExtrasState>((set, get) => ({
   loadedFor: null,
-  blockRemoteImages: false,
+  blockRemoteImages: true,
   trustedImageSenders: [],
   snippets: [],
   sharedWithDesktop: false,
@@ -119,7 +119,7 @@ export const useExtrasStore = create<ExtrasState>((set, get) => ({
     if (mode === 'demo') {
       set({
         loadedFor: mode,
-        blockRemoteImages: false,
+        blockRemoteImages: true,
         trustedImageSenders: [],
         snippets: DEMO_SNIPPETS,
         sharedWithDesktop: false
@@ -136,7 +136,7 @@ export const useExtrasStore = create<ExtrasState>((set, get) => ({
       }
       set({
         loadedFor: mode,
-        blockRemoteImages: getKvSetting(BLOCK_REMOTE_IMAGES_KV) === '1',
+        blockRemoteImages: getKvSetting(BLOCK_REMOTE_IMAGES_KV) !== '0',
         trustedImageSenders: trusted,
         snippets: parseSnippets(readList(SNIPPETS_KV)),
         sharedWithDesktop: Boolean(desktopAccount())

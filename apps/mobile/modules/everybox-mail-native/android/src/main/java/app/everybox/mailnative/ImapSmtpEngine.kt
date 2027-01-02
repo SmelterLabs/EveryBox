@@ -50,6 +50,12 @@ internal class ImapSmtpEngine {
     // A sender decides how many parts a message has. Every text part costs one request to the server
     private const val MAX_PARTS = 1_000
     private const val MAX_TEXT_PARTS = 50
+    private const val MAX_INLINE_IMAGES = 20
+    private const val MAX_INLINE_IMAGE_BYTES = 1_000_000
+    private const val MAX_INLINE_TOTAL_BYTES = 2_000_000
+    private const val MAX_INLINED_HTML_CHARS = 2_000_000
+    private val SAFE_INLINE_IMAGE_MIME = Regex("^image/(png|jpeg|jpg|gif|webp|bmp|avif)$", RegexOption.IGNORE_CASE)
+    private val CID_REF_RE = Regex("cid:([^\"'\\s)<>]+)", RegexOption.IGNORE_CASE)
     // Written by a server that received the message from somewhere else, never on a copy the owner saved
     private val DELIVERY_HEADERS = listOf("Delivered-To", "Return-Path", "Authentication-Results")
   }
@@ -538,11 +544,12 @@ internal class ImapSmtpEngine {
     extractPart(msg, content, 0)
 
     val plainText = content.text.toString().trim()
-    val htmlText = content.html.toString().trim()
+    val rawHtmlText = content.html.toString().trim().take(150_000)
+    val htmlText = inlineCidImages(rawHtmlText, content.inlineImages)
     val fallbackText = if (plainText.isNotEmpty()) {
       plainText
-    } else if (htmlText.isNotEmpty()) {
-      stripHtmlToText(htmlText)
+    } else if (rawHtmlText.isNotEmpty()) {
+      stripHtmlToText(rawHtmlText)
     } else {
       ""
     }
@@ -576,7 +583,7 @@ internal class ImapSmtpEngine {
       "subject" to subject,
       "snippet" to snippet,
       "bodyText" to fallbackText.take(50_000),
-      "bodyHtml" to htmlText.take(150_000),
+      "bodyHtml" to htmlText,
       "sentAt" to sentAt,
       "isRead" to isRead,
       "isStarred" to isStarred,
@@ -598,15 +605,39 @@ internal class ImapSmtpEngine {
   private class ExtractedContent {
     var parts = 0
     var textParts = 0
+    var inlineImageBytes = 0
     val text = StringBuilder()
     val html = StringBuilder()
     val attachments = mutableListOf<Map<String, Any?>>()
+    val inlineImages = mutableMapOf<String, String>()
   }
 
   private fun extractPart(part: Part, out: ExtractedContent, depth: Int) {
     if (depth > 8 || ++out.parts > MAX_PARTS) return
     val disposition = try { part.disposition } catch (_: Throwable) { null }
     val fileName = try { part.fileName?.let { decodeHeader(it) } } catch (_: Throwable) { null }
+    val contentIdRaw = try { part.getHeader("Content-ID")?.firstOrNull() } catch (_: Throwable) { null }
+    val normalizedCid = contentIdRaw?.trim()?.removePrefix("<")?.removeSuffix(">")?.trim()?.lowercase()
+    val mimeType = try { part.contentType?.substringBefore(";")?.trim()?.lowercase() } catch (_: Throwable) { null }
+
+    if (
+      !normalizedCid.isNullOrEmpty() &&
+      !mimeType.isNullOrEmpty() &&
+      SAFE_INLINE_IMAGE_MIME.matches(mimeType) &&
+      !Part.ATTACHMENT.equals(disposition, ignoreCase = true)
+    ) {
+      if (out.inlineImages.size < MAX_INLINE_IMAGES && !out.inlineImages.containsKey(normalizedCid)) {
+        val remaining = minOf(MAX_INLINE_IMAGE_BYTES, MAX_INLINE_TOTAL_BYTES - out.inlineImageBytes)
+        if (remaining > 0 && (part.size <= 0 || part.size <= remaining * 2)) {
+          val bytes = readPartBytes(part, remaining)
+          if (bytes != null && bytes.isNotEmpty()) {
+            out.inlineImageBytes += bytes.size
+            out.inlineImages[normalizedCid] = "data:$mimeType;base64,${encodeBase64(bytes)}"
+          }
+        }
+      }
+      return
+    }
 
     if (Part.ATTACHMENT.equals(disposition, ignoreCase = true) || (!fileName.isNullOrBlank() && !part.isMimeType("text/*"))) {
       out.attachments.add(
@@ -663,6 +694,74 @@ internal class ImapSmtpEngine {
     } catch (_: Throwable) {
       value
     }
+  }
+
+  private fun inlineCidImages(html: String, inlineImages: Map<String, String>): String {
+    if (html.isEmpty() || inlineImages.isEmpty() || !html.contains("cid:", ignoreCase = true)) {
+      return html
+    }
+    var currentLength = html.length
+    val shown = mutableSetOf<String>()
+    return CID_REF_RE.replace(html) { match ->
+      val rawId = match.groupValues[1]
+      val decoded = try {
+        java.net.URLDecoder.decode(rawId, "UTF-8")
+      } catch (_: Throwable) {
+        rawId
+      }
+      val norm = decoded.trim().removePrefix("<").removeSuffix(">").trim().lowercase()
+      val dataUrl = inlineImages[norm] ?: return@replace match.value
+      val nextLength = currentLength + dataUrl.length - match.value.length
+      if (nextLength > MAX_INLINED_HTML_CHARS && (shown.contains(dataUrl) || html.contains(dataUrl))) {
+        return@replace match.value
+      }
+      if (nextLength > MAX_INLINED_HTML_CHARS) return@replace match.value
+      shown.add(dataUrl)
+      currentLength = nextLength
+      dataUrl
+    }
+  }
+
+  private fun readPartBytes(part: Part, maxBytes: Int): ByteArray? {
+    if (maxBytes <= 0) return null
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    var total = 0
+    return try {
+      part.inputStream.use { stream ->
+        while (true) {
+          val read = stream.read(buf)
+          if (read <= 0) break
+          total += read
+          if (total > maxBytes) return null
+          out.write(buf, 0, read)
+        }
+      }
+      out.toByteArray()
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun encodeBase64(bytes: ByteArray): String {
+    if (bytes.isEmpty()) return ""
+    val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    val out = StringBuilder(((bytes.size + 2) / 3) * 4)
+    var i = 0
+    while (i < bytes.size) {
+      val b0 = bytes[i].toInt() and 0xFF
+      val has1 = i + 1 < bytes.size
+      val has2 = i + 2 < bytes.size
+      val b1 = if (has1) bytes[i + 1].toInt() and 0xFF else 0
+      val b2 = if (has2) bytes[i + 2].toInt() and 0xFF else 0
+      val triple = (b0 shl 16) or (b1 shl 8) or b2
+      out.append(alphabet[(triple ushr 18) and 0x3F])
+      out.append(alphabet[(triple ushr 12) and 0x3F])
+      out.append(if (has1) alphabet[(triple ushr 6) and 0x3F] else '=')
+      out.append(if (has2) alphabet[triple and 0x3F] else '=')
+      i += 3
+    }
+    return out.toString()
   }
 }
 

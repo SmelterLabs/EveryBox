@@ -299,17 +299,43 @@ export default function CombinedCalendarScreen() {
   }
 
   const confirmDelete = (ev: MobileCalendarItem): void => {
-    Alert.alert('Delete this event?', `"${ev.title}" will be removed from the ${ev.calendarName} calendar.`, [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Delete',
-        style: 'destructive',
-        onPress: () => {
-          void deleteCalendarEvent(ev.id)
-          setSelectedEvent(null)
+    const looksRecurring =
+      Boolean(ev.remoteId) &&
+      calendarEvents.filter((e) => e.accountId === ev.accountId && e.remoteId === ev.remoteId).length > 1
+    Alert.alert(
+      looksRecurring ? 'Delete this occurrence?' : 'Delete this event?',
+      looksRecurring
+        ? `Only this date of "${ev.title}" will be removed from the ${ev.calendarName} calendar.`
+        : `"${ev.title}" will be removed from the ${ev.calendarName} calendar.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => {
+            setSelectedEvent(null)
+            void deleteCalendarEvent(ev.id).then((outcome) => {
+              if (outcome === 'series_confirm_required') {
+                Alert.alert(
+                  'Delete entire series?',
+                  `"${ev.title}" repeats and cannot be removed one date at a time. Deleting it will remove all dates in the series from the ${ev.calendarName} calendar.`,
+                  [
+                    { text: 'Cancel', style: 'cancel' },
+                    {
+                      text: 'Delete series',
+                      style: 'destructive',
+                      onPress: () => {
+                        void deleteCalendarEvent(ev.id, { allowSeriesDelete: true })
+                      }
+                    }
+                  ]
+                )
+              }
+            })
+          }
         }
-      }
-    ])
+      ]
+    )
   }
 
   const addFound = async (threadId: string): Promise<void> => {

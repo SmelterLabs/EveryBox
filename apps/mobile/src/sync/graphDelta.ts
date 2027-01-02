@@ -1,4 +1,11 @@
-import { headerLines, judgeSender } from '@everybox/shared'
+import {
+  MAX_INLINE_IMAGES_PER_MESSAGE,
+  MAX_INLINE_IMAGE_BYTES,
+  headerLines,
+  isSafeInlineImageMime,
+  judgeSender,
+  normalizeContentId
+} from '@everybox/shared'
 import { getValidOAuthAccessToken, invalidateOAuthAccessToken } from './oauthClients'
 import { mayHaveBeenSent } from '../data/composeLogic'
 import { confirmSend, cutHtmlBody, cutTextBody, type GmailNormalizedMessage } from './gmailRest'
@@ -668,4 +675,53 @@ export async function sendMicrosoftMessage(
       })
     })
   )
+}
+
+const MAX_INLINE_BASE64_CHARS = Math.ceil(MAX_INLINE_IMAGE_BYTES / 3) * 4 + 4
+
+interface GraphInlineAttachment {
+  id?: string
+  contentId?: string
+  contentType?: string
+  size?: number
+  isInline?: boolean
+  contentBytes?: string
+}
+
+/**
+ * Fetches safe raster inline `cid:` image attachments for a direct Microsoft Graph message,
+ * returning normalized Content-ID -> `data:image/...;base64,...` entries.
+ */
+export async function fetchMicrosoftInlineImages(
+  accountId: string,
+  remoteMessageId: string,
+  referencedCids: ReadonlySet<string>
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>()
+  if (!remoteMessageId.trim() || referencedCids.size === 0) return out
+  const encodedMsgId = encodeURIComponent(remoteMessageId)
+  const list = await graphFetch<{ value?: GraphInlineAttachment[] }>(
+    accountId,
+    `/messages/${encodedMsgId}/attachments?$select=id,contentType,size,isInline,microsoft.graph.fileAttachment/contentId`
+  )
+  for (const att of list.value || []) {
+    if (out.size >= MAX_INLINE_IMAGES_PER_MESSAGE) break
+    if (!att.id || !att.contentId) continue
+    const normCid = normalizeContentId(att.contentId)
+    if (!normCid || !referencedCids.has(normCid) || out.has(normCid)) continue
+    const mime = (att.contentType || '').trim().split(';')[0].trim().toLowerCase()
+    if (!isSafeInlineImageMime(mime)) continue
+    if ((att.size ?? 0) > MAX_INLINE_IMAGE_BYTES) continue
+    let base64 = att.contentBytes
+    if (!base64) {
+      const full = await graphFetch<GraphInlineAttachment>(
+        accountId,
+        `/messages/${encodedMsgId}/attachments/${encodeURIComponent(att.id)}`
+      )
+      base64 = full.contentBytes
+    }
+    if (!base64 || base64.length > MAX_INLINE_BASE64_CHARS) continue
+    out.set(normCid, `data:${mime};base64,${base64}`)
+  }
+  return out
 }

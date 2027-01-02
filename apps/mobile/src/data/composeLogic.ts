@@ -591,3 +591,83 @@ export function hasRichHtmlDraft(bodyHtml: string | undefined): boolean {
     /\bstyle\s*=/i.test(raw)
   )
 }
+
+export type ComposeMode = 'new' | 'reply' | 'replyAll' | 'forward'
+
+/**
+ * Builds the initial composer body while preserving quoted reply or forwarded text
+ * whenever Quick Reply or an AI Draft expands into the full composer.
+ */
+export function buildInitialComposeBody(opts: {
+  mode: ComposeMode
+  existingDraftBody?: string | null
+  sourceDraftBody?: string | null
+  offeredBody?: string | null
+  paramBody?: string | null
+  quotedBody?: string
+  forwardedBody?: string
+}): string {
+  if (opts.existingDraftBody !== undefined && opts.existingDraftBody !== null) {
+    return opts.existingDraftBody
+  }
+  if (opts.sourceDraftBody !== undefined && opts.sourceDraftBody !== null) {
+    return opts.sourceDraftBody
+  }
+  const prefill = opts.offeredBody || opts.paramBody || ''
+  if (opts.mode === 'forward') {
+    const forwarded = opts.forwardedBody || ''
+    if (!forwarded) return prefill
+    return prefill.trim() ? `${prefill.trimEnd()}${forwarded}` : forwarded
+  }
+  if (opts.mode === 'reply' || opts.mode === 'replyAll') {
+    const quoted = opts.quotedBody || ''
+    if (!quoted) return prefill
+    return prefill.trim() ? `${prefill.trimEnd()}${quoted}` : quoted
+  }
+  return prefill
+}
+
+/**
+ * Derives outgoing reply headers and Gmail/companion thread linkage for a composer send.
+ * Forwards never carry In-Reply-To, References, or gmailThreadId.
+ */
+export function composeReplyHeaders(opts: {
+  mode: ComposeMode
+  activeAccountId: string
+  existingDraftInReplyTo?: string | null
+  existingDraftReferences?: string | null
+  sourceDraftIsReply?: boolean
+  sourceDraftThread?: { id: string; accountId: string } | null
+  latestSourceExternalMessageId?: string | null
+  replyThread?: { id: string; accountId: string } | null
+  latestReplyMessageId?: string | null
+}): { inReplyTo?: string; references?: string; gmailThreadId?: string } {
+  if (opts.mode === 'forward') {
+    return { inReplyTo: undefined, references: undefined, gmailThreadId: undefined }
+  }
+  const isReply = opts.mode === 'reply' || opts.mode === 'replyAll' || Boolean(opts.sourceDraftIsReply)
+  const inReplyTo = isReply
+    ? opts.existingDraftInReplyTo ||
+      opts.latestSourceExternalMessageId ||
+      opts.latestReplyMessageId ||
+      undefined
+    : undefined
+  const references = isReply
+    ? opts.existingDraftReferences || inReplyTo || undefined
+    : undefined
+
+  let gmailThreadId: string | undefined
+  if (isReply) {
+    const threadForLink =
+      opts.sourceDraftIsReply && opts.sourceDraftThread ? opts.sourceDraftThread : opts.replyThread
+    if (threadForLink && threadForLink.accountId === opts.activeAccountId) {
+      const sep = threadForLink.id.indexOf('::')
+      if (sep >= 0) {
+        const raw = threadForLink.id.slice(sep + 2).trim()
+        if (raw) gmailThreadId = raw
+      }
+    }
+  }
+
+  return { inReplyTo, references, gmailThreadId }
+}

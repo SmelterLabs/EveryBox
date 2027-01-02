@@ -375,7 +375,10 @@ interface MobileAppState {
     description?: string
     recurrence?: string
   }) => Promise<boolean>
-  deleteCalendarEvent: (eventId: string) => Promise<void>
+  deleteCalendarEvent: (
+    eventId: string,
+    opts?: { allowSeriesDelete?: boolean }
+  ) => Promise<'deleted' | 'series_confirm_required' | 'failed'>
   /** Saves an edit to an event; false (with a message shown) when it could not be saved. */
   updateCalendarEvent: (eventId: string, edit: CalendarEventEdit) => Promise<boolean>
   /** Counts changes to invites and found meetings, so an open conversation re-reads them. */
@@ -1180,20 +1183,20 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     }
   },
 
-  deleteCalendarEvent: async (eventId) => {
+  deleteCalendarEvent: async (eventId, opts) => {
     if (get().isDemoMode) {
       set((state) => ({
         calendarEvents: state.calendarEvents.filter((e) => e.id !== eventId)
       }))
       get().showToast('Event deleted', undefined, 2000)
-      return
+      return 'deleted'
     }
     const existing = get().calendarEvents.find((e) => e.id === eventId)
     if (!existing) {
       deleteCalendarEventById(eventId)
       get().reloadFromDb()
       get().showToast('Event deleted', undefined, 2000)
-      return
+      return 'deleted'
     }
     const storedAccounts = listAccounts()
     const account = storedAccounts.find((a) => a.id === existing.accountId)
@@ -1201,13 +1204,18 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       calendarEvents: state.calendarEvents.filter((e) => e.id !== eventId)
     }))
     try {
-      await deleteRemoteOrLocalEvent(account, existing)
+      await deleteRemoteOrLocalEvent(account, existing, opts)
       set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
-      get().showToast('Event deleted', undefined, 2000)
+      get().showToast(opts?.allowSeriesDelete ? 'Series deleted' : 'Event deleted', undefined, 2000)
+      return 'deleted'
     } catch (err) {
       set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
+      if ((err as { code?: string })?.code === 'caldav_series_only') {
+        return 'series_confirm_required'
+      }
       const msg = err instanceof Error ? err.message : String(err)
       get().showToast(`Could not delete event: ${msg}`, undefined, 3800)
+      return 'failed'
     }
   },
 

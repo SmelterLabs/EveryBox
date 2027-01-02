@@ -2404,10 +2404,30 @@ export async function deleteCalDavSeriesDate(account: Account, secrets: SecretSt
   if (!res.ok) throw new Error(`CalDAV delete failed (HTTP ${res.status})`)
 }
 
+export const CALDAV_SERIES_DELETE_ONLY_CODE = 'caldav_series_only'
+export const CALDAV_SERIES_DELETE_ONLY_ERROR =
+  'This repeating event cannot be removed one date at a time. Deleting it removes the entire series.'
+
+/** Returns true when a raw CalDAV .ics object represents a recurring series or multiple VEVENT entries. */
+export function icsContainsRecurringSeries(icsText: string, uid?: string): boolean {
+  try {
+    const ical = getIcal()
+    const comp = new ical.Component(ical.parse(icsText))
+    const vevents = uid ? entriesOf(comp, uid) : comp.getAllSubcomponents('vevent')
+    if (vevents.length > 1) return true
+    return vevents.some(
+      (v) => v.hasProperty('rrule') || v.hasProperty('rdate') || v.hasProperty('recurrence-id')
+    )
+  } catch {
+    return false
+  }
+}
+
 export async function deleteCalDavEvent(
   account: Account,
   secrets: SecretStore,
-  event: CalendarEvent
+  event: CalendarEvent,
+  options?: { refuseIfSeries?: boolean }
 ): Promise<void> {
   if (!event.caldavObjectUrl) {
     throw new Error('Missing CalDAV object URL for this event. Sync calendars and try again.')
@@ -2415,6 +2435,17 @@ export async function deleteCalDavEvent(
   const client = await openCalDavClient(account, secrets)
   if (!client) {
     throw new Error('CalDAV credentials or server URL missing.')
+  }
+  if (options?.refuseIfSeries) {
+    const target = (await client.fetchCalendars()).find((c) => c.url === event.calendarId)
+    const match = target
+      ? await fetchTargetCalDavObject(client, target, event.remoteId, event.caldavObjectUrl)
+      : null
+    if (typeof match?.data === 'string' && icsContainsRecurringSeries(match.data, event.remoteId)) {
+      throw Object.assign(new Error(CALDAV_SERIES_DELETE_ONLY_ERROR), {
+        code: CALDAV_SERIES_DELETE_ONLY_CODE
+      })
+    }
   }
   const res = await client.deleteCalendarObject({
     calendarObject: {

@@ -29,17 +29,27 @@ export const DEFAULT_GOOGLE_ANDROID_CLIENT_ID = (
   process.env.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID || ''
 ).trim()
 
-const GOOGLE_MAIL_AND_CALENDAR_SCOPES = [
+const GOOGLE_CALENDAR_FULL_SCOPE = 'https://www.googleapis.com/auth/calendar'
+const GOOGLE_CALENDAR_NARROW_SCOPES = new Set([
+  'https://www.googleapis.com/auth/calendar.events',
+  'https://www.googleapis.com/auth/calendar.readonly'
+])
+
+export const GOOGLE_MAIL_AND_CALENDAR_SCOPES = [
   'https://www.googleapis.com/auth/gmail.modify',
   'https://www.googleapis.com/auth/gmail.send',
-  'https://www.googleapis.com/auth/calendar'
+  'https://www.googleapis.com/auth/calendar.events',
+  'https://www.googleapis.com/auth/calendar.readonly'
 ]
 
 /** Google lets people leave permissions unticked, and may not tick them by default. */
 export function missingGooglePermissions(granted: string | undefined): boolean {
   if (!granted) return false
   const have = new Set(granted.split(' '))
-  return GOOGLE_MAIL_AND_CALENDAR_SCOPES.some((scope) => !have.has(scope))
+  const hasFullCalendar = have.has(GOOGLE_CALENDAR_FULL_SCOPE)
+  return GOOGLE_MAIL_AND_CALENDAR_SCOPES.some(
+    (scope) => !have.has(scope) && !(hasFullCalendar && GOOGLE_CALENDAR_NARROW_SCOPES.has(scope))
+  )
 }
 
 export function oauthSecretKey(provider: 'gmail' | 'microsoft', accountId: string): string {

@@ -52,7 +52,7 @@ import {
 } from '@everybox/shared'
 import { draftThreadReplyAi, summarizeThreadAi } from '../ai/mobileAi'
 import { listAccounts, loadThreadMessages, updateMessageBodyHtml } from '../db/mobileDatabase'
-import { companionResolveInlineImages } from '../sync/companionClient'
+import { InlineImageFetchTracker, resolveInlineImagesForThread } from '../sync/inlineImages'
 import { useMobileStore } from '../store/useMobileStore'
 import type { MobileThreadItem, VoiceToneKey } from '../data/demoData'
 import { answerRecipients, draftKeepsHtml, draftSendProblem, findDraftMessage, isMessageEmpty, isPlainAddress, messageToAnswer, recipientsIn, sendingDomain } from '../data/composeLogic'
@@ -188,41 +188,30 @@ export function ThreadReaderView({
     inlineRevision
   ])
 
-  // Resolve inline `cid:` images from Desktop on demand when viewing a companion-synced thread
-  const cidRequestedRef = useRef<Set<string>>(new Set())
+  // Resolve inline `cid:` images on demand for both paired desktop and direct accounts.
+  // Keeping in-flight vs completed state in InlineImageFetchTracker ensures tablet thread switches
+  // or re-renders mid-flight never permanently stall subsequent loads.
+  const cidTrackerRef = useRef<InlineImageFetchTracker | null>(null)
+  if (!cidTrackerRef.current) cidTrackerRef.current = new InlineImageFetchTracker()
+  cidTrackerRef.current.setActiveThread(thread?.id ?? null)
   useEffect(() => {
-    if (!thread || isDemoMode || accountProvider !== 'companion') return
-    if (cidRequestedRef.current.has(thread.id)) return
-    const hasUnresolvedCid = dbMessages.some((m) => Boolean(m.bodyHtml && /cid:/i.test(m.bodyHtml)))
-    if (!hasUnresolvedCid) return
-    const account = listAccounts().find((a) => a.id === thread.accountId && a.provider === 'companion')
-    if (!account) return
-    const sep = thread.id.indexOf('::')
-    const desktopThreadId = sep >= 0 ? thread.id.slice(sep + 2) : thread.id
-    if (!desktopThreadId) return
-    cidRequestedRef.current.add(thread.id)
-    let cancelled = false
-    void companionResolveInlineImages(account, desktopThreadId)
-      .then((resolved) => {
-        if (cancelled || resolved.length === 0) return
-        let changed = false
-        for (const item of resolved) {
-          if (!item.bodyHtml) continue
-          const match = dbMessages.find((m) => m.id === `${account.id}|${item.id}` || m.id === item.id)
-          if (match && match.bodyHtml !== item.bodyHtml) {
-            updateMessageBodyHtml(match.id, item.bodyHtml)
-            changed = true
-          }
-        }
-        if (changed) setInlineRevision((n) => n + 1)
-      })
-      .catch(() => {
-        // Allow retry next time this thread is opened if Desktop was momentarily unreachable
-        cidRequestedRef.current.delete(thread.id)
-      })
     return () => {
-      cancelled = true
+      cidTrackerRef.current?.unmount()
     }
+  }, [])
+  useEffect(() => {
+    if (!thread || isDemoMode) return
+    const unresolved = dbMessages.filter((m) => Boolean(m.bodyHtml && /cid:/i.test(m.bodyHtml)))
+    if (unresolved.length === 0) return
+    const account = listAccounts().find((a) => a.id === thread.accountId)
+    if (!account) return
+    cidTrackerRef.current?.request({
+      threadId: thread.id,
+      messageIds: unresolved.map((m) => m.id),
+      fetch: () => resolveInlineImagesForThread(account, thread.id, unresolved),
+      persist: (messageId, bodyHtml) => updateMessageBodyHtml(messageId, bodyHtml),
+      onVisibleUpdate: () => setInlineRevision((n) => n + 1)
+    })
   }, [thread?.id, thread?.accountId, isDemoMode, accountProvider, dbMessages])
 
   const messages = useMemo(() => {

@@ -1,5 +1,12 @@
 import { buildMessageWithAttachments, type MimeAttachment } from './mimeMessage'
-import { headerLines, judgeSender } from '@everybox/shared'
+import {
+  MAX_INLINE_IMAGES_PER_MESSAGE,
+  MAX_INLINE_IMAGE_BYTES,
+  headerLines,
+  isSafeInlineImageMime,
+  judgeSender,
+  normalizeContentId
+} from '@everybox/shared'
 import { getValidOAuthAccessToken, invalidateOAuthAccessToken } from './oauthClients'
 import type { MobileImplicitEvent, MobileInvite } from '../data/demoData'
 
@@ -901,4 +908,37 @@ export async function fetchGmailAttachmentBase64(
   const base64 = await fetchPartBase64(accountId, gmailMessageId, part)
   if (!base64) throw new Error('Gmail did not give this attachment.')
   return base64
+}
+
+const MAX_INLINE_BASE64_CHARS = Math.ceil(MAX_INLINE_IMAGE_BYTES / 3) * 4 + 4
+
+/**
+ * Fetches safe raster inline `cid:` image parts for a direct Gmail message,
+ * returning normalized Content-ID -> `data:image/...;base64,...` entries.
+ */
+export async function fetchGmailInlineImages(
+  accountId: string,
+  gmailMessageId: string,
+  referencedCids: ReadonlySet<string>
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>()
+  if (!gmailMessageId.trim() || referencedCids.size === 0) return out
+  const { data: msg } = await gmailFetch<{ payload?: GmailPart }>(
+    accountId,
+    `/messages/${encodeURIComponent(gmailMessageId)}?format=full`
+  )
+  for (const part of listParts(msg.payload)) {
+    if (out.size >= MAX_INLINE_IMAGES_PER_MESSAGE) break
+    const rawCid = part.headers?.find((h) => h.name?.toLowerCase() === 'content-id')?.value
+    if (!rawCid) continue
+    const normCid = normalizeContentId(rawCid)
+    if (!normCid || !referencedCids.has(normCid) || out.has(normCid)) continue
+    const mime = (part.mimeType || '').trim().split(';')[0].trim().toLowerCase()
+    if (!isSafeInlineImageMime(mime)) continue
+    if ((part.body?.size ?? 0) > MAX_INLINE_IMAGE_BYTES) continue
+    const base64 = await fetchPartBase64(accountId, gmailMessageId, part)
+    if (!base64 || base64.length > MAX_INLINE_BASE64_CHARS) continue
+    out.set(normCid, `data:${mime};base64,${base64}`)
+  }
+  return out
 }

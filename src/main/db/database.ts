@@ -8133,6 +8133,13 @@ export class GlassmailDB {
     )
   }
 
+  countCalendarEventsByCalDavObjectUrl(accountId: string, caldavObjectUrl: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM calendar_events WHERE account_id = ? AND caldav_object_url = ?')
+      .get(accountId, caldavObjectUrl) as { cnt?: number } | undefined
+    return Number(row?.cnt ?? 0)
+  }
+
   deleteCalendarEventsByCalDavObjectUrl(accountId: string, caldavObjectUrl: string): void {
     this.db
       .prepare('DELETE FROM calendar_events WHERE account_id = ? AND caldav_object_url = ?')
