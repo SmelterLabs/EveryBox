@@ -89,7 +89,7 @@ If you used EveryBox before these settings existed, it keeps US English dates in
 - **Display & behavior preferences:** In **Settings › Appearance**, you can also customize **Message List Density** (Compact, Comfortable, Expanded), **Day & Date Separators**, **Smart Intent Bar**, **Account Color Style** (Gradient wash, Accent bar, Symbol, or Dot), **Email Body Width** (Narrow, Comfortable, Wide), **When Switching Accounts** (**Newest Email**, **Last Viewed Email**, or **Inbox Home**), **Undo Send Window (seconds)**, and **Default Sending Account**.
 
 ## Reading & Composing Email
-- **Automatic selection & multi-select:** In the EveryBox look (at `720px` and wider), Outlook Classic, and Gmail split-pane mode, the newest conversation in the list opens automatically and deleting, archiving, snoozing, moving, or marking spam advances to the next conversation. Choose what opens when switching accounts under **Settings › Appearance › When Switching Accounts**. Select multiple conversations with `Ctrl+Click` (`Cmd+Click`), `Shift+Click`, `Shift+↑`/`↓`, or `Ctrl+A` (in the EveryBox look).
+- **Automatic selection & multi-select:** In the EveryBox look (at `720px` and wider), Outlook Classic, and Gmail split-pane mode, the newest conversation in the list opens automatically and deleting, archiving, snoozing, moving, or marking spam advances to the next conversation. Choose what opens when switching accounts under **Settings › Appearance › When Switching Accounts**. Select multiple conversations with `Ctrl+Click` (`Cmd+Click`), `Shift+Click`, `Shift+↑`/`↓`, or `Ctrl+A` (`Cmd+A`).
 - **Clean incoming rendering:** Emails render at crisp native 100% scale inside a sandboxed reader. In dark themes, heavily designed newsletters automatically display on a clean light paper card so colors and logos stay legible, and any message can be switched between light and dark canvas with the per-message toggle button.
 - **Quoted replies and forwards:** In multi-message threads, quoted text is folded behind a `...` button so you can read the latest reply first and expand earlier context on demand. When a conversation has only a single message in the pane (such as a forwarded email or a standalone reply), the quoted or forwarded email starts expanded so you can read it right away, with the `...` button still available to fold it away.
 - **Forwarding:** **Forward** attaches the original's files. They are listed at the bottom of the composer; click **×** on one to leave it out.
@@ -112,7 +112,7 @@ If you used EveryBox before these settings existed, it keeps US English dates in
 - `?` — Open the keyboard shortcut reference modal
 - `Ctrl+K` — Command Palette
 - `Ctrl+1`–`Ctrl+9` — Switch saved Workspaces
-- `J` / `K` — Move down / up in the thread list; `Ctrl+Click`, `Shift+Click`, `Shift+↑`/`↓`, and `Ctrl+A` (in the EveryBox look) select multiple conversations
+- `J` / `K` — Move down / up in the thread list; `Ctrl+Click`, `Shift+Click`, `Shift+↑`/`↓`, and `Ctrl+A` (`Cmd+A`) select multiple conversations
 - **Start triage** (in Today Brief, or **Start Triage Mode** in the Command Palette) — One-by-one full-window Triage (`E` Archive, `H` Snooze, `R` Reply, `J` Next, `Esc` Exit)
 - `Ctrl+Shift+S` — Insert Snippet while composing
 - Customize 18 keyboard shortcuts (including reply, archive, delete, snooze, and send) under **Settings › Shortcut Keys**. Single-key shortcuts pause automatically while you are typing in a text field, composer, or dialog.

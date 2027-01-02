@@ -37,6 +37,7 @@ import {
 import { useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
 import { useInstantRowHover } from '../hooks/useInstantRowHover'
+import { useSelectAllVisibleThreads } from '../hooks/useSelectAllVisibleThreads'
 import { dateGroupsKey, getDateGroupLabel } from '../utils/dateGroups'
 import { GMAIL_TRASH_NOTE, canEmptyFolder, deleteActionFor } from '../utils/gmailDelete'
 import { spamActionFor } from '../utils/spamAction'
@@ -167,11 +168,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     aiUnconfigured,
     accountRowStyle,
     listDensity,
-    settingsOpen,
-    composerActive,
     accounts,
     folders,
-    activeView,
     activeAccountIds,
     activeMailbox,
     activeCategory,
@@ -232,11 +230,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
       firstDaySetting: s.settings?.firstDayOfWeek,
       accountRowStyle: s.settings?.accountRowStyle || 'gradient',
       listDensity: (s.settings?.listDensity || 'expanded') as ListDensity,
-      settingsOpen: s.settingsOpen,
-      composerActive: Boolean(s.composer.open && !s.composer.minimized),
       accounts: s.accounts,
       folders: s.folders,
-      activeView: s.activeView,
       activeAccountIds: s.activeAccountIds,
       activeMailbox: s.activeMailbox,
       activeCategory: s.activeCategory,
@@ -703,30 +698,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   const anySelectedUnstarred = selectedThreadObjs.some((t) => !t.isStarred)
 
   // Ctrl+A / Cmd+A selects all visible emails when not typing or inside the reading pane
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen || composerActive || activeView !== 'mail' || activeMailbox === 'scheduled') return
-      const mod = isMac ? e.metaKey : e.ctrlKey
-      if (!mod || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'a') return
-
-      const target = e.target as HTMLElement | null
-      const inInput =
-        Boolean(target) &&
-        (target!.tagName === 'INPUT' ||
-          target!.tagName === 'TEXTAREA' ||
-          target!.tagName === 'SELECT' ||
-          target!.isContentEditable ||
-          Boolean(target!.closest?.('[contenteditable="true"], [role="textbox"]')))
-      if (inInput) return
-      if (target?.closest('[data-reading-pane="true"]')) return
-
-      if (visibleThreadIds.length === 0) return
-      e.preventDefault()
-      setCheckedThreads(visibleThreadIds)
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [settingsOpen, composerActive, activeView, activeMailbox, visibleThreadIds, setCheckedThreads])
+  useSelectAllVisibleThreads(visibleThreadIds)
 
   const categories: { id: InboxCategory; label: string; count?: number }[] = [
     { id: 'all', label: 'All' },

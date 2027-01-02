@@ -68,6 +68,7 @@ import { buildReplyComposerState, messageToAnswer } from '../../utils/replyHelpe
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHoverDom } from '../../hooks/useInstantRowHover'
 import { usePaneZoom } from '../../hooks/usePaneZoom'
+import { useSelectAllVisibleThreads } from '../../hooks/useSelectAllVisibleThreads'
 import { resolveRowActionTargets } from '../../utils/threadSelection'
 import appIcon from '../../assets/icon.png'
 import type {
@@ -478,8 +479,9 @@ export const GmailShell: React.FC<{
   const deleteActionOf = (ids: string[], row?: (typeof threads)[number]) =>
     deleteActionFor(row && ids.length === 1 ? [row] : threads.filter((x) => ids.includes(x.id)), accounts, activeMailbox)
 
-  const openSpamAction = selectedThread ? spamActionFor([selectedThread]) : undefined
-  const checkedSpamAction = spamActionFor(threads.filter((x) => checkedThreadIds.includes(x.id)), activeMailbox)
+  const effectiveMailbox = !activeFolderName && !hasSearchQuery ? activeMailbox : undefined
+  const openSpamAction = selectedThread ? spamActionFor([selectedThread], effectiveMailbox) : undefined
+  const checkedSpamAction = spamActionFor(threads.filter((x) => checkedThreadIds.includes(x.id)), effectiveMailbox)
 
   const { ref: sidebarZoomRef, zoom: sidebarZoom, zoomBadge: sidebarZoomBadge } = usePaneZoom<HTMLElement>('sidebar')
   const { ref: listZoomRef, zoom: listZoom, zoomBadge: listZoomBadge } = usePaneZoom<HTMLElement>('list')
@@ -521,15 +523,20 @@ export const GmailShell: React.FC<{
 
   const visibleThreadIds = useMemo(() => {
     const ids: string[] = []
-    for (const [, items] of groupedThreads) {
+    for (const [bucket, items] of groupedThreads) {
+      if (bucket && collapsedGroups[bucket]) continue
       for (const t of items) ids.push(t.id)
     }
     return ids
-  }, [groupedThreads])
+  }, [groupedThreads, collapsedGroups])
+
+  const showFullWidthReader = !splitPane && Boolean(selectedThreadId)
 
   useEffect(() => {
     setVisibleThreadIds(visibleThreadIds)
   }, [visibleThreadIds, setVisibleThreadIds])
+
+  useSelectAllVisibleThreads(visibleThreadIds, { disabled: showFullWidthReader })
 
   const hoverLayoutKey = useMemo(() => visibleThreadIds.join(','), [visibleThreadIds])
   const {
@@ -985,8 +992,6 @@ export const GmailShell: React.FC<{
   const readerWidthMode = settings?.readerWidth || 'comfortable'
   const readerBodyScale = readerWidthMode === 'narrow' ? 1 : readerWidthMode === 'wide' ? 1.2 : 1.05
 
-  const showFullWidthReader = !splitPane && Boolean(selectedThreadId)
-
   const renderThreadView = () => {
     if (!selectedThread) {
       return (
@@ -1001,7 +1006,7 @@ export const GmailShell: React.FC<{
       <div
         ref={readerZoomRef}
         data-reading-pane="true"
-        className="relative flex h-full flex-1 flex-col overflow-hidden"
+        className="@container relative flex h-full flex-1 flex-col overflow-hidden"
         style={{ background: g.surfaceBg }}
       >
         {readerZoomBadge}
@@ -1132,8 +1137,8 @@ export const GmailShell: React.FC<{
         <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-6 py-5 select-text">
           <div className="mx-auto w-full max-w-[960px]" style={{ zoom: readerZoom }}>
             {/* Subject Row with Gmail Label Chips */}
-            <div className="flex flex-wrap items-center gap-2.5 pl-12">
-              <h1 className="text-[22px] font-normal leading-snug" style={{ color: g.text }}>
+            <div className="flex flex-wrap items-center gap-2.5 pl-0 @[420px]:pl-12">
+              <h1 className="min-w-0 break-words text-[22px] font-normal leading-snug" style={{ color: g.text }}>
                 {selectedThread.subject || '(no subject)'}
               </h1>
               <span
@@ -1439,8 +1444,8 @@ export const GmailShell: React.FC<{
                     className="scroll-mt-4 border-t pt-5 first:border-t-0 first:pt-0"
                     style={{ borderColor: g.border }}
                   >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-3">
+                    <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1.5 @[420px]:flex-nowrap">
+                      <div className="flex w-full min-w-0 items-start gap-3 @[420px]:w-auto">
                         <div
                           onClick={
                             isMulti && !isLatest
@@ -1455,7 +1460,7 @@ export const GmailShell: React.FC<{
                         >
                           {displayName.charAt(0).toUpperCase()}
                         </div>
-                        <div>
+                        <div className="min-w-0 break-words">
                           <div className="flex flex-wrap items-baseline gap-1.5">
                             <span className="text-[14px] font-semibold" style={{ color: g.text }}>
                               {displayName}
@@ -1507,7 +1512,7 @@ export const GmailShell: React.FC<{
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-1">
+                      <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1">
                         <span className="mr-1 text-[12px]" style={{ color: g.textMuted }}>
                           {new Date(m.date).toLocaleString(regionLocale(), {
                             month: 'short',

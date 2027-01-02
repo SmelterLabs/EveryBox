@@ -853,10 +853,33 @@ export const App: React.FC = () => {
         !e.altKey &&
         (e.key === 'ArrowDown' || e.key === 'ArrowUp')
       ) {
+        const uiTheme = state.settings?.uiTheme || 'everybox'
+        const isGmailFullWidth =
+          uiTheme === 'gmail' &&
+          (() => {
+            try {
+              return localStorage.getItem('everybox:gmail:splitPane') !== '1'
+            } catch {
+              return true
+            }
+          })()
+        const isEveryBoxSinglePane =
+          uiTheme === 'everybox' &&
+          typeof window !== 'undefined' &&
+          window.innerWidth > 0 &&
+          window.innerWidth < 720
+        const singlePaneList = isGmailFullWidth || isEveryBoxSinglePane
+
+        // In single-pane mode when a full-width email is open, the thread list is hidden.
+        if (singlePaneList && selectedThreadId) return
+
         e.preventDefault()
         const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
         if (orderedIds.length === 0) return
-        const curIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+        const anchorId = singlePaneList
+          ? state.lastCheckedThreadId
+          : selectedThreadId ?? state.lastCheckedThreadId
+        const curIdx = anchorId ? orderedIds.indexOf(anchorId) : -1
         const targetId =
           e.key === 'ArrowDown'
             ? curIdx === -1
@@ -867,7 +890,7 @@ export const App: React.FC = () => {
               : orderedIds[Math.max(0, curIdx - 1)]
         if (targetId) {
           state.checkThreadRange(targetId, orderedIds)
-          if (targetId !== selectedThreadId) void state.selectThread(targetId)
+          if (!singlePaneList && targetId !== selectedThreadId) void state.selectThread(targetId)
         }
         return
       }
