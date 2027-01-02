@@ -170,6 +170,27 @@ export function normalizeDataUpdateTopics(payload?: DataUpdatePayload): Set<Data
   return normalized.size > 0 ? normalized : 'all'
 }
 
+type DataUpdateTopicListener = (topics: Set<DataUpdateTopic> | 'all') => void
+const dataUpdateTopicListeners = new Set<DataUpdateTopicListener>()
+
+/** Lightweight topic notification channel for mounted thread widgets (avoids extra IPC listeners or spurious Zustand updates). */
+export function subscribeDataUpdateTopics(listener: DataUpdateTopicListener): () => void {
+  dataUpdateTopicListeners.add(listener)
+  return () => {
+    dataUpdateTopicListeners.delete(listener)
+  }
+}
+
+export function notifyDataUpdateTopics(topics: Set<DataUpdateTopic> | 'all'): void {
+  for (const listener of dataUpdateTopicListeners) {
+    try {
+      listener(topics)
+    } catch {
+      // isolate widget listener errors
+    }
+  }
+}
+
 export interface QuotedMessageContext {
   fromName: string
   fromEmail: string
@@ -203,6 +224,7 @@ export interface ComposerState {
   attachments?: ComposerAttachment[]
   quotedMessage?: QuotedMessageContext
   restoredQuotedHtml?: string
+  restoredHoldBatches?: Array<{ id: string; count: number }>
 }
 
 export interface UndoItem {
@@ -512,6 +534,8 @@ interface AppState {
   ) => void
   cancelDraftSend: (key: string) => void
   flushPendingUndoSends: () => Promise<void>
+  scheduleDeferredHoldRelease: (batchIds: string[], delayMs?: number) => () => void
+  flushPendingHoldReleases: () => Promise<void>
   retryFailedRemoteMutation: (id?: string) => Promise<void>
   dismissFailedRemoteMutation: (id?: string) => Promise<void>
   triggerSync: () => Promise<void>
@@ -1320,6 +1344,18 @@ export function holdAutosave(autosaveKey: string | undefined): () => void {
 
 let beforeUnloadUndoSendHooked = false
 
+interface PendingHoldReleaseJob {
+  id: number
+  batchIds: string[]
+  timerId: number | null
+  settled: boolean
+  flush: () => Promise<void>
+  cancel: () => void
+}
+const pendingHoldReleases = new Map<number, PendingHoldReleaseJob>()
+let nextHoldReleaseJobId = 1
+let beforeUnloadHoldReleaseHooked = false
+
 const LEGACY_COMPOSER_DRAFT_PREFIX = 'everybox:composerDraft:'
 
 export function clearLegacyComposerLocalStorage(): number {
@@ -1738,6 +1774,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           set(patch)
         }
         await Promise.all([get().refreshThreads(), get().refreshTodayEvents()])
+        notifyDataUpdateTopics('all')
       } while (refreshAllPending)
     }
 
@@ -1947,6 +1984,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (followUps.length > 0) {
           await Promise.all(followUps)
         }
+        notifyDataUpdateTopics(batch)
       }
     }
 
@@ -3846,6 +3884,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     if (scheduled) {
+      const holdBatchIds = cancelled.schedulingHoldBatchIds || []
       const message = {
         accountId: scheduled.accountId,
         to: scheduled.to,
@@ -3856,7 +3895,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         bodyText: scheduled.bodyText,
         threadId: scheduled.replyToThreadId,
         replyToMessageId: scheduled.replyToMessageId,
-        attachments: scheduled.attachments
+        attachments: scheduled.attachments,
+        ...(holdBatchIds.length > 0 ? { schedulingHoldBatchIds: holdBatchIds } : {})
       }
       // Still restore into composer even if the draft save fails
       const saved = await window.glassmail.saveDraft(message).catch(() => ({ ok: false as const, draftThreadId: undefined, draftRemoteId: undefined }))
@@ -3876,7 +3916,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           replyToMessageId: scheduled.replyToMessageId,
           attachments: scheduled.attachments,
           draftThreadId: saved.draftThreadId,
-          draftRemoteId: saved.draftRemoteId
+          draftRemoteId: saved.draftRemoteId,
+          ...(!saved.ok && holdBatchIds.length > 0
+            ? { restoredHoldBatches: holdBatchIds.map((hid) => ({ id: hid, count: 1 })) }
+            : {})
         })
       }
 
@@ -4101,7 +4144,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         draftRemoteId: partial?.draftRemoteId,
         attachments: partial?.attachments || [],
         quotedMessage: partial?.quotedMessage,
-        restoredQuotedHtml: partial?.restoredQuotedHtml
+        restoredQuotedHtml: partial?.restoredQuotedHtml,
+        restoredHoldBatches: partial?.restoredHoldBatches
       }
     })
   },
@@ -4384,6 +4428,60 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   flushPendingUndoSends: async () => {
     const jobs = Array.from(pendingUndoSends.values())
+    if (jobs.length === 0) return
+    await Promise.all(jobs.map((job) => job.flush()))
+  },
+
+  scheduleDeferredHoldRelease: (batchIds, delayMs = 6500) => {
+    const ids = Array.from(new Set(batchIds.map((id) => id.trim()).filter(Boolean)))
+    if (ids.length === 0) return () => undefined
+
+    if (!beforeUnloadHoldReleaseHooked && typeof window !== 'undefined') {
+      beforeUnloadHoldReleaseHooked = true
+      window.addEventListener('beforeunload', () => {
+        void useAppStore.getState().flushPendingHoldReleases()
+      })
+    }
+
+    const jobId = nextHoldReleaseJobId++
+    const settle = (): boolean => {
+      if (job.settled) return false
+      job.settled = true
+      if (job.timerId !== null) {
+        window.clearTimeout(job.timerId)
+        job.timerId = null
+      }
+      pendingHoldReleases.delete(jobId)
+      return true
+    }
+
+    const job: PendingHoldReleaseJob = {
+      id: jobId,
+      batchIds: ids,
+      timerId: null,
+      settled: false,
+      flush: async () => {
+        if (!settle()) return
+        await Promise.allSettled(ids.map((id) => window.glassmail.releaseSchedulingHolds?.(id)))
+      },
+      cancel: () => {
+        settle()
+      }
+    }
+
+    pendingHoldReleases.set(jobId, job)
+    if (delayMs <= 0) {
+      void job.flush()
+    } else {
+      job.timerId = window.setTimeout(() => {
+        void job.flush()
+      }, delayMs)
+    }
+    return job.cancel
+  },
+
+  flushPendingHoldReleases: async () => {
+    const jobs = Array.from(pendingHoldReleases.values())
     if (jobs.length === 0) return
     await Promise.all(jobs.map((job) => job.flush()))
   },

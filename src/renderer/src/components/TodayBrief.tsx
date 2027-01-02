@@ -1,5 +1,5 @@
 import { calendarLocale, regionLocale } from '../../../shared/region'
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { Archive, Ban, Calendar, Copy, Inbox, MailOpen, RefreshCw, Sparkles, Video, X } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
@@ -16,7 +16,7 @@ import {
   isAgentCliWithoutBackground,
   isAIUnconfigured
 } from './AISetupCard'
-import type { WaitingOnYouItem } from '../../../shared/types'
+import type { MeetingPrepSummary, WaitingOnYouItem } from '../../../shared/types'
 import { meetingLinkHost, mergeDuplicateEvents, type RichCalendarEvent } from './calendar/eventUtils'
 import { normalizeAnchorHttpHref } from '../utils/linkify'
 
@@ -77,8 +77,46 @@ export const TodayBrief: React.FC = React.memo(function TodayBrief() {
   const [waitingItems, setWaitingItems] = useState<WaitingOnYouItem[]>([])
   const [loadingWaiting, setLoadingWaiting] = useState(true)
   const [aiCheckingWaiting, setAiCheckingWaiting] = useState(false)
+  const [prepSummaries, setPrepSummaries] = useState<Record<string, MeetingPrepSummary>>({})
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const lastWaitingRequestKeyRef = useRef<string | null>(null)
+
+  const activeAccountIdsKey = activeAccountIds.join(',')
+  const inboxUnreadCount = counts.inbox ?? 0
+  const peopleCount = counts.people ?? 0
+
+  const mergedTodayEvents = useMemo(() => {
+    const visibleRawEvents =
+      pendingDeletedCalendarEventIds.length === 0
+        ? todayEvents
+        : todayEvents.filter((ev) => !pendingDeletedCalendarEventIds.includes(ev.id))
+    const accountPriority = new Map(accounts.map((a, idx) => [a.id, idx]))
+    return mergeDuplicateEvents(visibleRawEvents as RichCalendarEvent[], accountPriority)
+  }, [todayEvents, pendingDeletedCalendarEventIds, accounts])
+
+  const displayedTodayEventIds = useMemo(
+    () => mergedTodayEvents.slice(0, 5).map((item) => item.primary.id),
+    [mergedTodayEvents]
+  )
+  const upcomingEventIdsKey = displayedTodayEventIds.join(',')
+  useEffect(() => {
+    if (switchingMailbox) return
+    if (displayedTodayEventIds.length === 0 || typeof window.glassmail?.getMeetingPrepSummaries !== 'function') {
+      setPrepSummaries({})
+      return
+    }
+    let cancelled = false
+    const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
+    void window.glassmail
+      .getMeetingPrepSummaries(displayedTodayEventIds, filterIds)
+      .then((res) => {
+        if (!cancelled && res && typeof res === 'object') setPrepSummaries(res)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [switchingMailbox, upcomingEventIdsKey, activeAccountIdsKey, inboxUnreadCount, peopleCount, threads.length])
 
   const hour = new Date().getHours()
   const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening'
@@ -90,10 +128,8 @@ export const TodayBrief: React.FC = React.memo(function TodayBrief() {
   const canRunWaitingAI =
     !aiUnconfigured && !isAgentCliWithoutBackground(settings?.ai)
 
-  const activeAccountIdsKey = activeAccountIds.join(',')
   const excludedSendersCount = settings?.autopilot?.preDraftExcludedSenders?.length ?? 0
   const dismissedWaitingCount = settings?.autopilot?.waitingDismissedThreadIds?.length ?? 0
-  const inboxUnreadCount = counts.inbox ?? 0
   const waitingRequestKey = `${accounts.length}|${activeAccountIdsKey}|${inboxUnreadCount}|${canRunWaitingAI ? 1 : 0}|${excludedSendersCount}|${dismissedWaitingCount}`
 
   // Tier 1 instant load + Tier 2 cached AI verification (skipped when AI is off, CLI-only,
@@ -316,17 +352,6 @@ export const TodayBrief: React.FC = React.memo(function TodayBrief() {
         )}
 
         {/* Today's Combined Calendar Schedule */}
-        {(() => {
-          const visibleRawEvents =
-            pendingDeletedCalendarEventIds.length === 0
-              ? todayEvents
-              : todayEvents.filter((ev) => !pendingDeletedCalendarEventIds.includes(ev.id))
-          const accountPriority = new Map(accounts.map((a, idx) => [a.id, idx]))
-          const mergedTodayEvents = mergeDuplicateEvents(
-            visibleRawEvents as RichCalendarEvent[],
-            accountPriority
-          )
-          return (
         <div className="mt-8">
           <div className="mb-2.5 flex items-center justify-between">
             <span className="text-[12px] font-medium" style={{ color: 'var(--text-muted)' }}>
@@ -395,27 +420,46 @@ export const TodayBrief: React.FC = React.memo(function TodayBrief() {
                       </div>
                     </div>
                   </div>
-                  {meetingUrl && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void window.glassmail.openExternal(meetingUrl)
-                      }}
-                      title={`Opens ${meetingLinkHost(meetingUrl)}`}
-                      className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
-                      style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
-                    >
-                      <Video size={11} /> Join
-                    </button>
-                  )}
+                  <div className="flex shrink-0 items-center gap-2">
+                    {(() => {
+                      const prep = prepSummaries[ev.id]
+                      if (!prep || prep.threadCount === 0) return null
+                      return (
+                        <span
+                          data-testid="today-meeting-prep-pill"
+                          className="hidden rounded-full px-2 py-0.5 text-[10.5px] font-medium tabular-nums sm:inline-flex"
+                          style={{
+                            background: prep.waitingOnYouCount > 0 ? 'var(--warning-soft)' : 'var(--bg-main)',
+                            color: prep.waitingOnYouCount > 0 ? 'var(--warning)' : 'var(--text-secondary)'
+                          }}
+                          title={`Meeting prep: ${prep.summaryLine}`}
+                        >
+                          {prep.waitingOnYouCount > 0
+                            ? `${prep.waitingOnYouCount} awaiting reply`
+                            : `${prep.threadCount} thread${prep.threadCount === 1 ? '' : 's'}`}
+                        </span>
+                      )
+                    })()}
+                    {meetingUrl && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void window.glassmail.openExternal(meetingUrl)
+                        }}
+                        title={`Opens ${meetingLinkHost(meetingUrl)}`}
+                        className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+                        style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                      >
+                        <Video size={11} /> Join
+                      </button>
+                    )}
+                  </div>
                 </div>
                 )
               })}
             </div>
           )}
         </div>
-          )
-        })()}
 
         {/* Waiting on you */}
         <div className="mt-8">

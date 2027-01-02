@@ -652,11 +652,13 @@ export async function createRemoteOrLocalEvent(opts: {
   location?: string
   description?: string
   recurrence?: string
+  showAs?: 'tentative' | 'busy'
 }): Promise<StoredCalendarEventRow | null> {
   const { account } = opts
   const location = opts.location || ''
   const description = opts.description || ''
   const repeat = canRepeatEvents(account) ? repeatOf(opts) : null
+  const status: StoredCalendarEventRow['status'] = opts.showAs === 'tentative' ? 'tentative' : 'confirmed'
   const row = (id: string, remoteId: string, calendarId: string, source: StoredCalendarEventRow['source']): StoredCalendarEventRow => ({
     id,
     accountId: account?.id ?? 'local',
@@ -671,6 +673,7 @@ export async function createRemoteOrLocalEvent(opts: {
     allDay: opts.allDay,
     meetingUrl: extractMeetingUrl(`${location}\n${description}`),
     attendees: [],
+    status,
     source
   })
 
@@ -678,6 +681,8 @@ export async function createRemoteOrLocalEvent(opts: {
   if (account?.provider === 'gmail') {
     const token = await getValidOAuthAccessToken('gmail', account.id)
     const at = (ms: number) => ({ dateTime: new Date(ms).toISOString(), ...(repeat && { timeZone: repeat.timeZone }) })
+    const googleStatus =
+      opts.showAs === 'tentative' ? 'tentative' : opts.showAs === 'busy' ? 'confirmed' : undefined
     const resp = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -687,6 +692,7 @@ export async function createRemoteOrLocalEvent(opts: {
         description,
         start: opts.allDay ? { date: localDateString(opts.startAt) } : at(opts.startAt),
         end: opts.allDay ? { date: allDayEndDate(opts) } : at(opts.endAt),
+        ...(googleStatus ? { status: googleStatus } : {}),
         ...(repeat && { recurrence: [`RRULE:FREQ=${repeat.freq}`] })
       })
     })
@@ -711,6 +717,7 @@ export async function createRemoteOrLocalEvent(opts: {
         location: { displayName: location },
         start,
         end: opts.allDay ? { dateTime: `${allDayEndDate(opts)}T00:00:00`, timeZone: 'UTC' } : at(opts.endAt),
+        ...(opts.showAs ? { showAs: opts.showAs } : {}),
         ...(repeat && { recurrence: graphRecurrence(repeat.freq, start.dateTime.slice(0, 10)) })
       })
     })
@@ -726,6 +733,7 @@ export async function createRemoteOrLocalEvent(opts: {
       allDay: opts.allDay,
       location: opts.location,
       description: opts.description,
+      ...(opts.showAs ? { showAs: opts.showAs } : {}),
       ...(repeat && { recurrence: opts.recurrence, timeZone: repeat.timeZone })
     })
     if (!answer.ok) throw new Error(answer.error || 'Your computer could not save the event.')
@@ -801,6 +809,9 @@ export interface CalendarEventEdit {
   allDay: boolean
   location: string
   description: string
+  attendees?: string[]
+  sendUpdates?: 'all' | 'none'
+  showAs?: 'tentative' | 'busy'
 }
 
 /** The local calendar date of a moment, as YYYY-MM-DD (all-day events are whole local days). */
@@ -839,22 +850,35 @@ export async function updateRemoteOrLocalEvent(
       const token = await getValidOAuthAccessToken('gmail', account.id)
       const calId = encodeURIComponent(event.calendarId || 'primary')
       const evId = encodeURIComponent(event.remoteId)
-      const resp = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${calId}/events/${evId}`, {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          summary: edit.title,
-          location: edit.location,
-          description: edit.description,
-          // The unused half of each pair is cleared, so a timed event can become all-day and back
-          start: edit.allDay
-            ? { date: localDateString(edit.startAt), dateTime: null }
-            : { dateTime: new Date(edit.startAt).toISOString(), date: null },
-          end: edit.allDay
-            ? { date: allDayEndDate(edit), dateTime: null }
-            : { dateTime: new Date(edit.endAt).toISOString(), date: null }
-        })
-      })
+      const sendUpdatesParam =
+        edit.attendees && edit.attendees.length > 0
+          ? `?sendUpdates=${edit.sendUpdates === 'none' ? 'none' : 'all'}`
+          : ''
+      const googleStatus =
+        edit.showAs === 'tentative' ? 'tentative' : edit.showAs === 'busy' ? 'confirmed' : undefined
+      const resp = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/${calId}/events/${evId}${sendUpdatesParam}`,
+        {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            summary: edit.title,
+            location: edit.location,
+            description: edit.description,
+            ...(googleStatus ? { status: googleStatus } : {}),
+            ...(edit.attendees && edit.attendees.length > 0
+              ? { attendees: edit.attendees.map((email) => ({ email })) }
+              : {}),
+            // The unused half of each pair is cleared, so a timed event can become all-day and back
+            start: edit.allDay
+              ? { date: localDateString(edit.startAt), dateTime: null }
+              : { dateTime: new Date(edit.startAt).toISOString(), date: null },
+            end: edit.allDay
+              ? { date: allDayEndDate(edit), dateTime: null }
+              : { dateTime: new Date(edit.endAt).toISOString(), date: null }
+          })
+        }
+      )
       if (!resp.ok) {
         const body = await resp.text().catch(() => '')
         throw new Error(`Google Calendar update ${resp.status}: ${body.slice(0, 160)}`)
@@ -869,6 +893,15 @@ export async function updateRemoteOrLocalEvent(
           isAllDay: edit.allDay,
           body: { contentType: 'Text', content: edit.description },
           location: { displayName: edit.location },
+          ...(edit.showAs ? { showAs: edit.showAs } : {}),
+          ...(edit.attendees && edit.attendees.length > 0
+            ? {
+                attendees: edit.attendees.map((email) => ({
+                  emailAddress: { address: email },
+                  type: 'required'
+                }))
+              }
+            : {}),
           // An all-day event must start and end at midnight, so its dates are sent as written
           start: edit.allDay
             ? { dateTime: `${localDateString(edit.startAt)}T00:00:00`, timeZone: 'UTC' }
@@ -885,9 +918,40 @@ export async function updateRemoteOrLocalEvent(
     }
   }
 
+  const mergedAttendees =
+    edit.attendees && edit.attendees.length > 0
+      ? (() => {
+          const existingByEmail = new Map(
+            (event.attendees || []).map((a) => [a.email.trim().toLowerCase(), a])
+          )
+          const seen = new Set<string>()
+          const out: Array<{ name?: string; email: string; status?: string }> = []
+          for (const raw of edit.attendees) {
+            const email = raw.trim()
+            if (!email) continue
+            const key = email.toLowerCase()
+            if (seen.has(key)) continue
+            seen.add(key)
+            const prev = existingByEmail.get(key)
+            out.push(prev ? { ...prev, email } : { email, status: 'needsAction' })
+          }
+          return out
+        })()
+      : undefined
+
+  const nextStatus =
+    edit.showAs === 'tentative' ? 'tentative' : edit.showAs === 'busy' ? 'confirmed' : undefined
+
   updateCalendarEventFields(event.id, {
-    ...edit,
-    meetingUrl: extractMeetingUrl(`${edit.location}\n${edit.description}`)
+    title: edit.title,
+    description: edit.description,
+    location: edit.location,
+    startAt: edit.startAt,
+    endAt: edit.endAt,
+    allDay: edit.allDay,
+    meetingUrl: extractMeetingUrl(`${edit.location}\n${edit.description}`),
+    ...(mergedAttendees !== undefined ? { attendees: mergedAttendees } : {}),
+    ...(nextStatus !== undefined ? { status: nextStatus } : {})
   })
 }
 

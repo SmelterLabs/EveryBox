@@ -118,6 +118,7 @@ export interface MobileThreadItem {
     bccAddresses?: Array<{ name?: string; email: string }>
     timeLabel: string
     dateLabel: string
+    sentAt?: number
     snippet: string
     body: string
     bodyHtml?: string

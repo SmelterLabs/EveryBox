@@ -24,8 +24,12 @@ import type {
   CalendarSyncResult,
   ComposerAttachment,
   ComposerAutosave,
+  ConfirmSchedulingHoldPayload,
+  ConfirmSchedulingHoldResult,
   CreateCalendarEventPayload,
   CreateReminderPayload,
+  CreateSchedulingHoldBatchPayload,
+  CreateSchedulingHoldsResult,
   DataUpdatedPayload,
   DecisionAIIpcAPI,
   DecisionAISettings,
@@ -50,7 +54,11 @@ import type {
   MailDiscoveryResult,
   MailMutationResult,
   MailboxId,
+  MeetingPrepDossier,
+  MeetingPrepSummary,
   OutlookCalendarInfo,
+  ReleaseSchedulingHoldsResult,
+  SchedulingHoldBatch,
   OutlookStoreInfo,
   ParsedSearchQuery,
   Reminder,
@@ -258,12 +266,17 @@ const api = {
     ipcRenderer.invoke('mail:snooze', threadIds, untilMs),
   /** Gmail conversations are not deleted; they are named in the answer, with the Gmail drafts it discarded. */
   /** Removes one saved draft, and nothing else of its conversation. */
-  discardDraft: (accountId: string, draftRemoteId: string): Promise<{ ok: boolean; error?: string }> =>
-    ipcRenderer.invoke('mail:discard-draft', accountId, draftRemoteId),
+  discardDraft: (
+    accountId: string,
+    draftRemoteId: string,
+    opts?: { preserveSchedulingHolds?: boolean }
+  ): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('mail:discard-draft', accountId, draftRemoteId, opts),
   deleteThreadsPermanently: (
-    threadIds: string[]
+    threadIds: string[],
+    opts?: { preserveSchedulingHolds?: boolean }
   ): Promise<{ ok: boolean; gmailToTrash?: string[]; gmailInTrash?: string[]; gmailDrafts?: string[] }> =>
-    ipcRenderer.invoke('mail:delete-permanently', threadIds),
+    ipcRenderer.invoke('mail:delete-permanently', threadIds, opts),
   emptyFolder: (role: 'trash' | 'junk', accountIds?: string[]): Promise<{ ok: boolean; gmailLeft?: boolean }> =>
     ipcRenderer.invoke('mail:empty-folder', role, accountIds),
   sendEmail: (payload: SendEmailPayload): Promise<{ ok: boolean; scheduledId?: string; error?: string; maybeSent?: boolean }> =>
@@ -355,7 +368,8 @@ const api = {
     ipcRenderer.invoke('mail:subscriptions', accountIds),
   listScheduledEmails: (accountIds?: string[]): Promise<ScheduledEmail[]> =>
     ipcRenderer.invoke('mail:scheduled-list', accountIds),
-  cancelScheduledEmail: (id: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('mail:scheduled-cancel', id),
+  cancelScheduledEmail: (id: string): Promise<{ ok: boolean; schedulingHoldBatchIds?: string[]; error?: string }> =>
+    ipcRenderer.invoke('mail:scheduled-cancel', id),
   retryScheduledEmail: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('mail:scheduled-retry', id),
   listFailedRemoteMutations: (accountIds?: string[]): Promise<RemoteMutationOutboxItem[]> =>
     ipcRenderer.invoke('mail:outbox-list', accountIds),
@@ -371,6 +385,13 @@ const api = {
   // Combined Calendar
   listCalendarEvents: (startAt: number, endAt: number, accountIds?: string[]): Promise<CalendarEvent[]> =>
     ipcRenderer.invoke('calendar:list', startAt, endAt, accountIds),
+  getMeetingPrep: (eventId: string, accountIds?: string[]): Promise<MeetingPrepDossier | null> =>
+    ipcRenderer.invoke('calendar:meeting-prep', eventId, accountIds),
+  getMeetingPrepSummaries: (
+    eventIds: string[],
+    accountIds?: string[]
+  ): Promise<Record<string, MeetingPrepSummary>> =>
+    ipcRenderer.invoke('calendar:meeting-prep-summaries', eventIds, accountIds),
   findCalendarEventForInvite: (input: {
     accountId: string
     uid?: string
@@ -406,6 +427,35 @@ const api = {
     ipcRenderer.invoke('calendar:add-invite', threadId, messageId),
   markImplicitEventAdded: (threadId: string, eventId: string): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('calendar:mark-implicit-added', threadId, eventId),
+  createSchedulingHolds: (
+    payload: CreateSchedulingHoldBatchPayload
+  ): Promise<CreateSchedulingHoldsResult> =>
+    ipcRenderer.invoke('calendar:create-scheduling-holds', payload),
+  listSchedulingHolds: (threadId: string): Promise<SchedulingHoldBatch[]> =>
+    ipcRenderer.invoke('calendar:list-scheduling-holds', threadId),
+  listDraftSchedulingHolds: (draftKey: string, accountId?: string): Promise<SchedulingHoldBatch[]> =>
+    ipcRenderer.invoke('calendar:list-draft-scheduling-holds', draftKey, accountId),
+  rebindDraftSchedulingHolds: (
+    batchIds: string[],
+    accountId: string,
+    nextDraftKey: string,
+    subject?: string,
+    recipients?: string[]
+  ): Promise<number> =>
+    ipcRenderer.invoke(
+      'calendar:rebind-draft-scheduling-holds',
+      batchIds,
+      accountId,
+      nextDraftKey,
+      subject,
+      recipients
+    ),
+  confirmSchedulingHold: (
+    payload: ConfirmSchedulingHoldPayload
+  ): Promise<ConfirmSchedulingHoldResult> =>
+    ipcRenderer.invoke('calendar:confirm-scheduling-hold', payload),
+  releaseSchedulingHolds: (batchId: string): Promise<ReleaseSchedulingHoldsResult> =>
+    ipcRenderer.invoke('calendar:release-scheduling-holds', batchId),
   removeCancelledInvite: (threadId: string, messageId: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('calendar:remove-cancelled-invite', threadId, messageId),
   confirmCalendarDelete: (eventIds: string[], onlyThisDate?: boolean): Promise<{ ok: boolean; error?: string }> =>

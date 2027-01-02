@@ -225,6 +225,8 @@ export interface SendComposedEmailInput {
   attachments?: OutgoingAttachment[]
   /** Synced server draft being sent (removed from Drafts after send; optionally preserves HTML/attachments) */
   sourceDraft?: SourceDraftRef
+  /** Tentative scheduling hold batches created while drafting this email */
+  schedulingHoldBatchIds?: string[]
 }
 
 function parseRecipientList(input?: string | string[]): string[] | undefined {
@@ -375,12 +377,26 @@ interface MobileAppState {
     description?: string
     recurrence?: string
   }) => Promise<boolean>
+  createCalendarEventBatch: (
+    items: Array<{
+      accountId?: string
+      title: string
+      startAt: number
+      endAt: number
+      allDay: boolean
+      location?: string
+      description?: string
+      showAs?: 'tentative' | 'busy'
+    }>
+  ) => Promise<{ created: Array<{ eventId: string; startAt: number; endAt: number }>; failed: number }>
   deleteCalendarEvent: (
     eventId: string,
     opts?: { allowSeriesDelete?: boolean }
   ) => Promise<'deleted' | 'series_confirm_required' | 'failed'>
+  deleteCalendarEventSilent: (eventId: string) => Promise<boolean>
   /** Saves an edit to an event; false (with a message shown) when it could not be saved. */
   updateCalendarEvent: (eventId: string, edit: CalendarEventEdit) => Promise<boolean>
+  updateCalendarEventSilent: (eventId: string, edit: CalendarEventEdit) => Promise<{ ok: boolean; error?: string }>
   /** Counts changes to invites and found meetings, so an open conversation re-reads them. */
   inviteRevision: number
   respondToInvite: (threadId: string, messageId: string, response: InviteResponse) => Promise<InviteActionResult>
@@ -412,7 +428,7 @@ interface MobileAppState {
   deleteThreadPermanently: (threadId: string) => void
   bulkThreadAction: (threadIds: string[], action: BulkThreadAction) => void
   saveLocalDraft: (draft: Omit<StoredDraft, 'updatedAt'>) => void
-  deleteLocalDraft: (draftId: string) => void
+  deleteLocalDraft: (draftId: string, opts?: { preserveSchedulingHolds?: boolean }) => void
   sendReplyWithUndo: (
     threadId: string,
     /** Whose message is answered, chosen when the reply was begun */
@@ -1142,7 +1158,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     if (get().isDemoMode) {
       // The sample inbox has no stored accounts or calendars; the event lives in memory like the rest of it
       const owner = get().threads.find((t) => t.accountId === opts.accountId) ?? get().threads[0] ?? DEMO_THREADS[0]
-      const id = `demo-event-${Date.now()}`
+      const id = `demo-event-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
       set((state) => ({
         calendarEvents: [
           ...state.calendarEvents,
@@ -1180,6 +1196,140 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     } catch (err) {
       get().showToast(`The event was not saved. ${errorText(err)}`, undefined, 5000)
       return false
+    }
+  },
+
+  createCalendarEventBatch: async (items) => {
+    const created: Array<{ eventId: string; startAt: number; endAt: number }> = []
+    let failed = 0
+    if (items.length === 0) return { created, failed }
+    if (get().isDemoMode) {
+      const added: MobileCalendarItem[] = []
+      for (const opts of items) {
+        const owner =
+          get().threads.find((t) => t.accountId === opts.accountId) ?? get().threads[0] ?? DEMO_THREADS[0]
+        const id = `demo-event-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+        added.push({
+          ...demoCalendarItem(owner, id, {
+            title: opts.title,
+            startAt: opts.startAt,
+            endAt: opts.endAt,
+            allDay: Boolean(opts.allDay),
+            location: opts.location
+          }),
+          ...(opts.showAs === 'tentative' ? { status: 'tentative' as const } : {})
+        })
+        created.push({ eventId: id, startAt: opts.startAt, endAt: opts.endAt })
+      }
+      set((state) => ({ calendarEvents: [...state.calendarEvents, ...added] }))
+      return { created, failed }
+    }
+    const storedAccounts = listAccounts()
+    let needsSync = false
+    for (const opts of items) {
+      const targetAcc = opts.accountId
+        ? storedAccounts.find((a) => a.id === opts.accountId)
+        : storedAccounts[0]
+      try {
+        const stored = await createRemoteOrLocalEvent({
+          account: targetAcc,
+          title: opts.title,
+          startAt: opts.startAt,
+          endAt: opts.endAt,
+          allDay: opts.allDay,
+          location: opts.location,
+          description: opts.description,
+          showAs: opts.showAs
+        })
+        if (stored) {
+          created.push({ eventId: stored.id, startAt: opts.startAt, endAt: opts.endAt })
+        } else {
+          needsSync = true
+          failed += 1
+        }
+      } catch {
+        failed += 1
+      }
+    }
+    if (created.length > 0) get().reloadFromDb()
+    else if (needsSync) void get().triggerCalendarSync()
+    return { created, failed }
+  },
+
+  deleteCalendarEventSilent: async (eventId) => {
+    if (get().isDemoMode) {
+      set((state) => ({
+        calendarEvents: state.calendarEvents.filter((e) => e.id !== eventId)
+      }))
+      return true
+    }
+    const existing = get().calendarEvents.find((e) => e.id === eventId)
+    if (!existing) {
+      deleteCalendarEventById(eventId)
+      set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
+      return true
+    }
+    const storedAccounts = listAccounts()
+    const account = storedAccounts.find((a) => a.id === existing.accountId)
+    try {
+      await deleteRemoteOrLocalEvent(account, existing)
+      set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
+      return true
+    } catch {
+      set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
+      return false
+    }
+  },
+
+  updateCalendarEventSilent: async (eventId, edit) => {
+    const existing = get().calendarEvents.find((e) => e.id === eventId)
+    if (!existing) {
+      return { ok: false, error: 'That calendar hold was already removed from your calendar.' }
+    }
+    if (get().isDemoMode) {
+      set((state) => ({
+        calendarEvents: state.calendarEvents.map((e) =>
+          e.id === eventId
+            ? {
+                ...demoCalendarItem(
+                  {
+                    ...DEMO_THREADS[0],
+                    accountId: e.accountId,
+                    accountColor: e.accountColor,
+                    accountIcon: e.accountIcon ?? 'home',
+                    accountEmail: e.accountEmail,
+                    accountName: e.calendarName
+                  },
+                  e.id,
+                  { ...edit, meetingUrl: e.meetingUrl }
+                ),
+                calendarId: e.calendarId,
+                remoteId: e.remoteId,
+                description: edit.description,
+                attendees:
+                  edit.attendees && edit.attendees.length > 0
+                    ? edit.attendees.map((email) => ({ name: email, email, status: 'needsAction' as const }))
+                    : e.attendees,
+                status:
+                  edit.showAs === 'tentative'
+                    ? 'tentative'
+                    : edit.showAs === 'busy'
+                      ? 'confirmed'
+                      : e.status,
+                source: e.source
+              }
+            : e
+        )
+      }))
+      return { ok: true }
+    }
+    try {
+      const account = listAccounts().find((a) => a.id === existing.accountId)
+      await updateRemoteOrLocalEvent(account, existing, edit)
+      set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: errorText(err) }
     }
   },
 
@@ -2140,6 +2290,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       // Non-fatal if secret already absent
     }
     deleteAccountById(accountId)
+    void import('./useWorkflowStore')
+      .then(({ useWorkflowStore }) => useWorkflowStore.getState().removeAccountData(accountId))
+      .catch(() => undefined)
     get().reloadFromDb()
     get().showToast('Account removed', undefined, 2200)
   },
@@ -2462,7 +2615,19 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     refreshCounts()
   },
 
-  deleteLocalDraft: (draftId) => {
+  deleteLocalDraft: (draftId, opts) => {
+    if (!opts?.preserveSchedulingHolds && draftId) {
+      void import('./useWorkflowStore')
+        .then(({ useWorkflowStore }) => {
+          const wf = useWorkflowStore.getState()
+          const draftHolds = wf.listDraftSchedulingHolds(draftId)
+          if (draftHolds.length > 0) {
+            return Promise.allSettled(draftHolds.map((b) => wf.releaseSchedulingHolds(b.id)))
+          }
+          return undefined
+        })
+        .catch(() => undefined)
+    }
     if (get().isDemoMode) {
       set((state) => ({
         drafts: state.drafts.filter((d) => d.id !== draftId)
@@ -2525,7 +2690,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     // Independent per-send timer so rapid-fire sends never cancel each other
     scheduleBackgroundFlush(sendKey, 4500, () => {
       if (opts?.draftId) {
-        get().deleteLocalDraft(opts.draftId)
+        get().deleteLocalDraft(opts.draftId, { preserveSchedulingHolds: true })
       }
       if (get().isDemoMode) return
       enqueueSendEmail({
@@ -2576,7 +2741,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     sendAfter,
     draftId,
     attachments,
-    sourceDraft
+    sourceDraft,
+    schedulingHoldBatchIds
   }) => {
     const draftKey = sourceDraft?.messageId
     if (draftKey && get().draftSends[draftKey]) {
@@ -2620,16 +2786,31 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     scheduleBackgroundFlush(sendKey, 4500, () => {
       setDraftWaiting(false)
       if (draftId) {
-        get().deleteLocalDraft(draftId)
+        get().deleteLocalDraft(draftId, { preserveSchedulingHolds: true })
       }
       if (get().isDemoMode || recipients.length === 0) {
+        if (schedulingHoldBatchIds && schedulingHoldBatchIds.length > 0 && recipients.length > 0 && !isScheduled) {
+          void import('./useWorkflowStore')
+            .then(({ useWorkflowStore }) =>
+              useWorkflowStore.getState().finalizeSchedulingHoldsOnSend({
+                batchIds: schedulingHoldBatchIds,
+                accountId,
+                threadId: gmailThreadId ? `${accountId}::${gmailThreadId}` : null,
+                subject: subject || '(No subject)',
+                recipients: [...recipients, ...(parseRecipientList(cc) || [])],
+                sentAt: Date.now()
+              })
+            )
+            .catch(() => undefined)
+        }
         discardPickedFiles(files)
         return
       }
-      enqueueSendEmail({
+      const queueId = enqueueSendEmail({
         ...(files.length > 0 ? { attachments: files } : {}),
         ...(heldByDesktop ? { scheduleAt: sendAfter } : {}),
         ...(sourceDraft ? { sourceDraft } : {}),
+        ...(schedulingHoldBatchIds && schedulingHoldBatchIds.length > 0 ? { schedulingHoldBatchIds } : {}),
         accountId,
         to: recipients,
         cc: parseRecipientList(cc),
@@ -2641,6 +2822,25 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         threadId: gmailThreadId ? `${accountId}::${gmailThreadId}` : undefined,
         sendAfter: heldByDesktop ? undefined : sendAfter
       })
+      // Keep holds bound to the queued/scheduled outbox item until syncCoordinator delivers it.
+      // This avoids premature finalization on scheduled sends and prevents companion refreshFromDesktop()
+      // from dropping in-flight desktop-origin holds before /send completes.
+      if (schedulingHoldBatchIds && schedulingHoldBatchIds.length > 0) {
+        const pendingKey = isScheduled ? `scheduled:${queueId}` : `outbox:${queueId}`
+        void import('./useWorkflowStore')
+          .then(({ useWorkflowStore }) =>
+            useWorkflowStore
+              .getState()
+              .rebindDraftSchedulingHolds(
+                schedulingHoldBatchIds,
+                accountId,
+                pendingKey,
+                subject || '(No subject)',
+                [...recipients, ...(parseRecipientList(cc) || [])]
+              )
+          )
+          .catch(() => undefined)
+      }
       set(outbox())
       if (!isScheduled || heldByDesktop) {
         flushQueueWithErrorToast(accountId)
@@ -2658,6 +2858,38 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
             : [removedDraftThread, ...state.threads]
         }))
         refreshCounts()
+      } else {
+        // Preserve the cancelled message and any tentative holds back in Drafts instead of silently deleting them
+        const restoreDraftId = draftId || `draft-undo-${Date.now()}`
+        get().saveLocalDraft({
+          id: restoreDraftId,
+          accountId,
+          threadId: gmailThreadId ? `${accountId}::${gmailThreadId}` : null,
+          mode: inReplyTo ? 'Reply' : null,
+          toText: to,
+          ccText: Array.isArray(cc) ? cc.join(', ') : (cc ?? ''),
+          bccText: Array.isArray(bcc) ? bcc.join(', ') : (bcc ?? ''),
+          subject: subject || '',
+          bodyText: body,
+          inReplyTo: inReplyTo ?? null,
+          referencesHeader: references ?? null
+        })
+        if (schedulingHoldBatchIds && schedulingHoldBatchIds.length > 0) {
+          void import('./useWorkflowStore')
+            .then(({ useWorkflowStore }) =>
+              useWorkflowStore
+                .getState()
+                .rebindDraftSchedulingHolds(
+                  schedulingHoldBatchIds,
+                  accountId,
+                  restoreDraftId,
+                  subject || '',
+                  [...recipients, ...(parseRecipientList(cc) || [])]
+                )
+            )
+            .catch(() => undefined)
+        }
+        get().showToast('Send cancelled — saved to Drafts', undefined, 3200)
       }
     }
     get().showToast(label, undo, 4500)
@@ -2704,6 +2936,21 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       inReplyTo: message.inReplyTo ?? null,
       referencesHeader: message.references ?? null
     })
+    if (message.schedulingHoldBatchIds && message.schedulingHoldBatchIds.length > 0) {
+      void import('./useWorkflowStore')
+        .then(({ useWorkflowStore }) =>
+          useWorkflowStore
+            .getState()
+            .rebindDraftSchedulingHolds(
+              message.schedulingHoldBatchIds!,
+              message.accountId,
+              draftId,
+              message.subject,
+              [...message.to, ...(message.cc || [])]
+            )
+        )
+        .catch(() => undefined)
+    }
     removeFailedSend(id)
     set({ ...outbox() })
     offerCompose({ attachments: message.attachments, keepAttachments: message.sourceDraft?.keepAttachments })
@@ -2717,7 +2964,17 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
 
   deleteFailedSend: (id) => {
     const failed = get().failedSends.find((f) => f.id === id)
-    if (failed && removeFailedSend(id)) discardPickedFiles(failed.message.attachments ?? [])
+    if (failed && removeFailedSend(id)) {
+      discardPickedFiles(failed.message.attachments ?? [])
+      if (!failed.maybeSent && failed.message.schedulingHoldBatchIds && failed.message.schedulingHoldBatchIds.length > 0) {
+        const holdIds = failed.message.schedulingHoldBatchIds
+        void import('./useWorkflowStore')
+          .then(({ useWorkflowStore }) =>
+            Promise.allSettled(holdIds.map((hid) => useWorkflowStore.getState().releaseSchedulingHolds(hid)))
+          )
+          .catch(() => undefined)
+      }
+    }
     set({ ...outbox() })
   },
 

@@ -11,11 +11,18 @@ import {
   sealCompanionRequest
 } from '@everybox/shared/companion'
 import {
+  parseSchedulingHoldBatches,
   parseSenderRules,
   type AssistantHistoryTurn,
   type AssistantResponse,
   type AutopilotRule,
+  type ConfirmSchedulingHoldPayload,
+  type ConfirmSchedulingHoldResult,
+  type CreateSchedulingHoldBatchPayload,
+  type CreateSchedulingHoldsResult,
+  type ReleaseSchedulingHoldsResult,
   type Reminder,
+  type SchedulingHoldBatch,
   type SenderRule,
   type SubscriptionGroup,
   type Workspace
@@ -1182,6 +1189,7 @@ export async function sendCompanionMessage(opts: {
   inReplyTo?: string
   references?: string
   threadId?: string
+  schedulingHoldBatchIds?: string[]
 }): Promise<void> {
   const creds = await loadCredentials(opts.mobileAccountId)
   await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/send', {
@@ -1193,7 +1201,8 @@ export async function sendCompanionMessage(opts: {
     bodyText: opts.bodyText,
     inReplyTo: opts.inReplyTo,
     references: opts.references,
-    threadId: opts.threadId
+    threadId: opts.threadId,
+    ...(opts.schedulingHoldBatchIds?.length ? { schedulingHoldBatchIds: opts.schedulingHoldBatchIds } : {})
   }, { once: true })
 }
 
@@ -1210,6 +1219,7 @@ export async function createCompanionCalendarEvent(
     attendees?: string[]
     recurrence?: string
     timeZone?: string
+    showAs?: 'tentative' | 'busy'
   }
 ): Promise<{ ok: boolean; id?: string; error?: string }> {
   if (!account.imapHost || !account.username) {
@@ -1228,7 +1238,8 @@ export async function createCompanionCalendarEvent(
     calendarId: payload.calendarId,
     attendees: payload.attendees,
     recurrence: payload.recurrence,
-    timeZone: payload.timeZone
+    timeZone: payload.timeZone,
+    ...(payload.showAs ? { showAs: payload.showAs } : {})
   }, { once: true })
   return {
     ok: data.ok !== false,
@@ -1261,7 +1272,17 @@ export async function deleteCompanionCalendarEvent(
 export async function updateCompanionCalendarEvent(
   account: StoredAccount,
   desktopEventId: string,
-  payload: { title: string; startAt: number; endAt: number; allDay: boolean; location?: string; description?: string }
+  payload: {
+    title: string
+    startAt: number
+    endAt: number
+    allDay: boolean
+    location?: string
+    description?: string
+    attendees?: string[]
+    sendUpdates?: 'all' | 'none'
+    showAs?: 'tentative' | 'busy'
+  }
 ): Promise<void> {
   const { baseUrl } = companionTarget(account)
   const creds = await loadCredentials(account.id)
@@ -1272,7 +1293,10 @@ export async function updateCompanionCalendarEvent(
     endAt: payload.endAt,
     allDay: payload.allDay,
     location: payload.location ?? '',
-    description: payload.description ?? ''
+    description: payload.description ?? '',
+    ...(payload.attendees ? { attendees: payload.attendees } : {}),
+    ...(payload.sendUpdates ? { sendUpdates: payload.sendUpdates } : {}),
+    ...(payload.showAs ? { showAs: payload.showAs } : {})
   })
 }
 
@@ -1460,6 +1484,7 @@ export async function sendCompanionMessageWithExtras(
     draftMessageId?: string
     preserveDraftHtml?: boolean
     keepDraftAttachmentIds?: string[]
+    schedulingHoldBatchIds?: string[]
     /** Names this message; the same on every try, so the desktop can tell a repeat from a new message */
     requestId?: string
   }
@@ -1482,7 +1507,8 @@ export async function sendCompanionMessageWithExtras(
     ...(message.draftThreadId ? { draftThreadId: message.draftThreadId } : {}),
     ...(message.draftMessageId ? { draftMessageId: message.draftMessageId } : {}),
     ...(message.preserveDraftHtml ? { preserveDraftHtml: true } : {}),
-    ...(message.keepDraftAttachmentIds ? { keepDraftAttachmentIds: message.keepDraftAttachmentIds } : {})
+    ...(message.keepDraftAttachmentIds ? { keepDraftAttachmentIds: message.keepDraftAttachmentIds } : {}),
+    ...(message.schedulingHoldBatchIds?.length ? { schedulingHoldBatchIds: message.schedulingHoldBatchIds } : {})
     // The desktop answers once the mail server has taken the whole message, attachments included
   }, { once: true, slowAnswerMs: 60_000 })
   return { scheduledId: typeof data.scheduledId === 'string' ? data.scheduledId : undefined }
@@ -1687,17 +1713,95 @@ export function companionDesktopAccountId(account: StoredAccount): string {
   return companionTarget(account).desktopAccountId
 }
 
-/** Which conversations the desktop has snoozed, and its open reminders. */
+/** Which conversations the desktop has snoozed, its open reminders, and active scheduling holds. */
 export async function companionWorkflowState(
   account: StoredAccount
-): Promise<{ snoozed: Array<{ threadId: string; accountId: string; until: number }>; reminders: Reminder[] }> {
+): Promise<{
+  snoozed: Array<{ threadId: string; accountId: string; until: number }>
+  reminders: Reminder[]
+  schedulingHolds: SchedulingHoldBatch[]
+}> {
   const data = await bridgeCall(account, '/workflow/state', {}, { idempotent: true })
   const snoozed = Array.isArray(data.snoozed)
     ? (data.snoozed as Array<Record<string, unknown>>)
         .filter((s) => s && typeof s.threadId === 'string' && typeof s.accountId === 'string' && typeof s.until === 'number')
         .map((s) => ({ threadId: String(s.threadId), accountId: String(s.accountId), until: Number(s.until) }))
     : []
-  return { snoozed, reminders: Array.isArray(data.reminders) ? (data.reminders as Reminder[]) : [] }
+  return {
+    snoozed,
+    reminders: Array.isArray(data.reminders) ? (data.reminders as Reminder[]) : [],
+    schedulingHolds: parseSchedulingHoldBatches(data.schedulingHolds)
+  }
+}
+
+export async function createCompanionSchedulingHolds(
+  account: StoredAccount,
+  payload: CreateSchedulingHoldBatchPayload
+): Promise<CreateSchedulingHoldsResult & { schedulingHolds?: SchedulingHoldBatch[] }> {
+  const { desktopAccountId } = companionTarget(account)
+  const desktopThreadId =
+    payload.threadId && payload.threadId.startsWith(`${account.id}::`)
+      ? payload.threadId.slice(account.id.length + 2)
+      : payload.threadId ?? null
+  const data = await bridgeCall(account, '/scheduling-holds/create', {
+    accountId: desktopAccountId,
+    threadId: desktopThreadId,
+    draftKey: payload.draftKey ?? null,
+    sentAt: payload.sentAt ?? null,
+    subject: payload.subject,
+    recipients: payload.recipients,
+    title: payload.title,
+    timeZone: payload.timeZone,
+    secondaryTimeZone: payload.secondaryTimeZone ?? null,
+    slots: payload.slots
+  })
+  const parsedBatch = parseSchedulingHoldBatches(data.batch ? [data.batch] : [])[0]
+  return {
+    ok: data.ok === true,
+    batch: parsedBatch,
+    created: typeof data.created === 'number' ? data.created : 0,
+    failed: typeof data.failed === 'number' ? data.failed : 0,
+    error: typeof data.error === 'string' ? data.error : undefined,
+    schedulingHolds: Array.isArray(data.schedulingHolds) ? parseSchedulingHoldBatches(data.schedulingHolds) : undefined
+  }
+}
+
+export async function confirmCompanionSchedulingHold(
+  account: StoredAccount,
+  payload: ConfirmSchedulingHoldPayload
+): Promise<ConfirmSchedulingHoldResult & { schedulingHolds?: SchedulingHoldBatch[] }> {
+  const data = await bridgeCall(account, '/scheduling-holds/confirm', {
+    batchId: payload.batchId,
+    eventId: payload.eventId,
+    title: payload.title,
+    attendees: payload.attendees,
+    description: payload.description,
+    sendUpdates: payload.sendUpdates
+  })
+  const parsedBatch = parseSchedulingHoldBatches(data.batch ? [data.batch] : [])[0]
+  return {
+    ok: data.ok === true,
+    confirmedEventId: typeof data.confirmedEventId === 'string' ? data.confirmedEventId : undefined,
+    releasedCount: typeof data.releasedCount === 'number' ? data.releasedCount : undefined,
+    failedReleaseCount: typeof data.failedReleaseCount === 'number' ? data.failedReleaseCount : undefined,
+    batch: parsedBatch,
+    error: typeof data.error === 'string' ? data.error : undefined,
+    schedulingHolds: Array.isArray(data.schedulingHolds) ? parseSchedulingHoldBatches(data.schedulingHolds) : undefined
+  }
+}
+
+export async function releaseCompanionSchedulingHolds(
+  account: StoredAccount,
+  desktopBatchId: string
+): Promise<ReleaseSchedulingHoldsResult & { schedulingHolds?: SchedulingHoldBatch[] }> {
+  const data = await bridgeCall(account, '/scheduling-holds/release', { batchId: desktopBatchId })
+  return {
+    ok: data.ok === true,
+    releasedCount: typeof data.releasedCount === 'number' ? data.releasedCount : 0,
+    failedCount: typeof data.failedCount === 'number' ? data.failedCount : 0,
+    error: typeof data.error === 'string' ? data.error : undefined,
+    schedulingHolds: Array.isArray(data.schedulingHolds) ? parseSchedulingHoldBatches(data.schedulingHolds) : undefined
+  }
 }
 
 /** Snoozes conversations on the desktop until a time, or wakes them when the time is null. */

@@ -18,6 +18,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import {
   ArrowLeft,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronUp,
@@ -31,10 +32,11 @@ import {
   Trash2,
   X
 } from 'lucide-react-native'
-import { getThemeTokens, hexToRgba, keptMessages, stripHiddenCharacters } from '@everybox/shared'
+import { buildHoldTitle, getLocalTimeZone, getThemeTokens, hexToRgba, keptMessages, stripHiddenCharacters, type AvailabilitySlot } from '@everybox/shared'
 import { rewriteDraftAi } from '../src/ai/mobileAi'
 import { getDraft, loadThreadMessages } from '../src/db/mobileDatabase'
 import { useMobileStore } from '../src/store/useMobileStore'
+import { useWorkflowStore } from '../src/store/useWorkflowStore'
 import type { MobileThreadItem } from '../src/data/demoData'
 import { AccountBadge } from '../src/components/AccountBadge'
 import {
@@ -44,6 +46,7 @@ import {
   SnippetPickerSheet,
   useRecipientSuggestions
 } from '../src/components/compose/ComposeExtras'
+import { AvailabilityPickerSheet } from '../src/components/compose/AvailabilityPickerSheet'
 import { SnippetManagerSheet } from '../src/components/SettingsSheets'
 import {
   attachReceivedFile,
@@ -213,8 +216,11 @@ export default function ComposerScreen() {
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const aiConfig = useMobileStore((s) => s.aiConfig)
   const accounts = useMobileStore((s) => s.accounts)
+  const calendarEvents = useMobileStore((s) => s.calendarEvents)
   const drafts = useMobileStore((s) => s.drafts)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
+  const createSchedulingHolds = useWorkflowStore((s) => s.createSchedulingHolds)
+  const releaseSchedulingHolds = useWorkflowStore((s) => s.releaseSchedulingHolds)
   const saveLocalDraft = useMobileStore((s) => s.saveLocalDraft)
   const deleteLocalDraft = useMobileStore((s) => s.deleteLocalDraft)
   const sendComposedEmailWithUndo = useMobileStore((s) => s.sendComposedEmailWithUndo)
@@ -396,15 +402,62 @@ export default function ComposerScreen() {
   const [focusedField, setFocusedField] = useState<'to' | 'cc' | 'bcc' | null>(null)
   const [bodySelection, setBodySelection] = useState<{ start: number; end: number } | undefined>(undefined)
   const [snippetSheetOpen, setSnippetSheetOpen] = useState(false)
+  const [availabilitySheetOpen, setAvailabilitySheetOpen] = useState(false)
+  const [createdHoldBatches, setCreatedHoldBatches] = useState<Array<{ id: string; count: number }>>(() => {
+    const restored = useWorkflowStore.getState().listDraftSchedulingHolds(draftIdRef.current, initialAccId)
+    return restored
+      .map((b) => ({ id: b.id, count: b.slots.filter((s) => s.status === 'held').length }))
+      .filter((b) => b.count > 0)
+  })
+  const [releasingHolds, setReleasingHolds] = useState(false)
   const [snippetManagerOpen, setSnippetManagerOpen] = useState(false)
   const snippets = useExtrasStore((s) => s.snippets)
   const ensureExtrasLoaded = useExtrasStore((s) => s.ensureLoaded)
+  const ensureWorkflowLoaded = useWorkflowStore((s) => s.ensureLoaded)
   useEffect(() => ensureExtrasLoaded(), [ensureExtrasLoaded])
+  useEffect(() => ensureWorkflowLoaded(), [ensureWorkflowLoaded])
   const [draftStatus, setDraftStatus] = useState<'idle' | 'saving' | 'saved'>(
     existingDraft ? 'saved' : 'idle'
   )
 
   const activeAccount = accounts.find((a) => a.id === accountId) || accounts[0]
+  const calendarEnabledAccounts = useMemo(
+    () => accounts.filter((a) => a.isEnabled && a.calendarEnabled !== false),
+    [accounts]
+  )
+  const calendarEnabledEvents = useMemo(() => {
+    const allowed = new Set(calendarEnabledAccounts.map((a) => a.id))
+    return calendarEvents.filter((e) => allowed.has(e.accountId))
+  }, [calendarEvents, calendarEnabledAccounts])
+  const totalCreatedHolds = createdHoldBatches.reduce((sum, b) => sum + b.count, 0)
+  const handleReleaseCreatedHolds = async () => {
+    if (createdHoldBatches.length === 0 || releasingHolds) return
+    setReleasingHolds(true)
+    try {
+      let releasedTotal = 0
+      const remaining: Array<{ id: string; count: number }> = []
+      for (const b of createdHoldBatches) {
+        const res = await releaseSchedulingHolds(b.id)
+        releasedTotal += res.releasedCount
+        if (!res.ok) remaining.push({ id: b.id, count: Math.max(1, res.failedCount) })
+      }
+      setCreatedHoldBatches(remaining)
+      if (remaining.length === 0) {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+        showToast(
+          `Released ${releasedTotal} tentative ${releasedTotal === 1 ? 'hold' : 'holds'}`,
+          undefined,
+          3000
+        )
+      } else {
+        showToast('Some calendar holds could not be released', undefined, 4000)
+      }
+    } catch {
+      showToast('Could not release holds', undefined, 4000)
+    } finally {
+      setReleasingHolds(false)
+    }
+  }
   const modeLabel = sourceDraftMsg ? 'Draft' : replyThread ? formatModeLabel(mode) : 'New Message'
   const filledByLink =
     !existingDraft &&
@@ -573,15 +626,25 @@ export default function ComposerScreen() {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     if (!hasDraftContent || sourceDraftUnmodified) {
       closedOrSentRef.current = true
+      if (!hasDraftContent && createdHoldBatches.length > 0) {
+        const orphanBatches = [...createdHoldBatches]
+        setCreatedHoldBatches([])
+        void Promise.allSettled(orphanBatches.map((b) => releaseSchedulingHolds(b.id)))
+        showToast('Released tentative holds from empty draft', undefined, 2600)
+      }
       discardPickedFiles(attachmentsRef.current)
       router.back()
       return
     }
 
+    const holdSuffix =
+      totalCreatedHolds > 0
+        ? ' Discarding will also release your tentative calendar holds.'
+        : ''
     const draftNote =
-      attachmentsRef.current.length > 0
+      (attachmentsRef.current.length > 0
         ? 'Do you want to keep this message as a draft? Attached files are not kept with a draft.'
-        : 'Do you want to keep this message as a draft?'
+        : 'Do you want to keep this message as a draft?') + holdSuffix
     Alert.alert('Save draft?', draftNote, [
       { text: 'Keep editing', style: 'cancel' },
       {
@@ -589,7 +652,13 @@ export default function ComposerScreen() {
         style: 'destructive',
         onPress: () => {
           closedOrSentRef.current = true
-          deleteLocalDraft(draftIdRef.current)
+          const batchesToRelease = [...createdHoldBatches]
+          setCreatedHoldBatches([])
+          if (batchesToRelease.length > 0) {
+            void Promise.allSettled(batchesToRelease.map((b) => releaseSchedulingHolds(b.id)))
+            showToast('Draft discarded & tentative holds released', undefined, 3000)
+          }
+          deleteLocalDraft(draftIdRef.current, { preserveSchedulingHolds: true })
           discardPickedFiles(attachmentsRef.current)
           router.back()
         }
@@ -610,18 +679,34 @@ export default function ComposerScreen() {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     if (!hasDraftContent) {
       closedOrSentRef.current = true
+      if (createdHoldBatches.length > 0) {
+        const orphanBatches = [...createdHoldBatches]
+        setCreatedHoldBatches([])
+        void Promise.allSettled(orphanBatches.map((b) => releaseSchedulingHolds(b.id)))
+        showToast('Released tentative holds from empty draft', undefined, 2600)
+      }
       discardPickedFiles(attachmentsRef.current)
       router.back()
       return
     }
-    Alert.alert('Discard draft?', 'Your unsent message will be permanently removed.', [
+    const discardMsg =
+      totalCreatedHolds > 0
+        ? 'Your unsent message will be permanently removed and its tentative calendar holds will be released.'
+        : 'Your unsent message will be permanently removed.'
+    Alert.alert('Discard draft?', discardMsg, [
       { text: 'Keep editing', style: 'cancel' },
       {
         text: 'Discard',
         style: 'destructive',
         onPress: () => {
           closedOrSentRef.current = true
-          deleteLocalDraft(draftIdRef.current)
+          const batchesToRelease = [...createdHoldBatches]
+          setCreatedHoldBatches([])
+          if (batchesToRelease.length > 0) {
+            void Promise.allSettled(batchesToRelease.map((b) => releaseSchedulingHolds(b.id)))
+            showToast('Draft discarded & tentative holds released', undefined, 3000)
+          }
+          deleteLocalDraft(draftIdRef.current, { preserveSchedulingHolds: true })
           discardPickedFiles(attachmentsRef.current)
           router.back()
         }
@@ -695,7 +780,7 @@ export default function ComposerScreen() {
 
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     closedOrSentRef.current = true
-    deleteLocalDraft(draftIdRef.current)
+    deleteLocalDraft(draftIdRef.current, { preserveSchedulingHolds: true })
 
     const outgoingReplyHeaders = composeReplyHeaders({
       mode,
@@ -709,6 +794,7 @@ export default function ComposerScreen() {
       latestReplyMessageId: latestReplyMsg?.messageIdHeader
     })
 
+    const holdBatchIds = createdHoldBatches.map((b) => b.id)
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
     sendComposedEmailWithUndo({
       accountId: activeAccount.id,
@@ -724,7 +810,8 @@ export default function ComposerScreen() {
       scheduledLabel: scheduleAt !== null ? formatScheduleLabel(scheduleAt, Date.now()) : undefined,
       draftId: draftIdRef.current,
       attachments,
-      ...(sourceDraft ? { sourceDraft } : {})
+      ...(sourceDraft ? { sourceDraft } : {}),
+      ...(holdBatchIds.length > 0 ? { schedulingHoldBatchIds: holdBatchIds } : {})
     })
     router.back()
   }
@@ -1013,6 +1100,27 @@ export default function ComposerScreen() {
         </View>
       )}
 
+      {totalCreatedHolds > 0 && (
+        <View style={[styles.scheduleBanner, { backgroundColor: theme.accentSoft }]}>
+          <View style={styles.scheduleLeft}>
+            <CalendarClock size={14} color={theme.accentText} />
+            <Text style={[styles.scheduleText, { color: theme.accentText }]}>
+              {totalCreatedHolds} tentative {totalCreatedHolds === 1 ? 'hold' : 'holds'} on calendar
+            </Text>
+          </View>
+          <Pressable
+            onPress={() => void handleReleaseCreatedHolds()}
+            disabled={releasingHolds}
+            accessibilityRole="button"
+            hitSlop={8}
+          >
+            <Text style={[styles.clearLink, { color: theme.accentText, opacity: releasingHolds ? 0.5 : 1 }]}>
+              {releasingHolds ? 'Releasing…' : 'Release'}
+            </Text>
+          </Pressable>
+        </View>
+      )}
+
       {(draftProblem || sourceDraftHasRichHtml) && (
         <Text
           style={[
@@ -1181,6 +1289,16 @@ export default function ComposerScreen() {
           <Pressable
             onPress={() => {
               void Haptics.selectionAsync()
+              setAvailabilitySheetOpen(true)
+            }}
+            accessibilityLabel="Share availability"
+            style={styles.fmtBtn}
+          >
+            <CalendarClock size={18} color={availabilitySheetOpen ? theme.accentText : theme.textSecondary} />
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
               setShowCcBcc((v) => !v)
             }}
             accessibilityLabel="Toggle Cc and Bcc fields"
@@ -1235,6 +1353,73 @@ export default function ComposerScreen() {
         }}
         onManage={() => setSnippetManagerOpen(true)}
       />
+      <AvailabilityPickerSheet
+        visible={availabilitySheetOpen}
+        theme={theme}
+        events={calendarEnabledEvents}
+        ownAccountEmails={calendarEnabledAccounts.map((a) => a.email).filter(Boolean)}
+        focusAccountId={focusAccountId}
+        focusAccountName={accounts.find((a) => a.id === focusAccountId)?.name}
+        activeAccountId={activeAccount?.id}
+        activeAccountName={activeAccount?.name}
+        accountCount={calendarEnabledAccounts.length}
+        subject={subject}
+        recipients={recipientsIn(toInput)}
+        onClose={() => setAvailabilitySheetOpen(false)}
+        onCopy={(_text, holdWasEnabled) =>
+          showToast(
+            holdWasEnabled
+              ? 'Availability copied (no calendar holds created — tap Insert & hold to place holds)'
+              : 'Availability copied to clipboard',
+            undefined,
+            holdWasEnabled ? 4200 : 2200
+          )
+        }
+        onInsert={async (
+          text: string,
+          slots: AvailabilitySlot[],
+          holdOnCalendar: boolean,
+          secondaryTimeZone?: string
+        ) => {
+          const next = insertAtCursor(body, text, bodySelection)
+          setBody(next.text)
+          setBodySelection({ start: next.cursor, end: next.cursor })
+          if (holdOnCalendar && slots.length > 0 && activeAccount) {
+            const recipients = recipientsIn(toInput)
+            const holdTitle = buildHoldTitle(subject, recipients)
+            const res = await createSchedulingHolds({
+              accountId: activeAccount.id,
+              threadId: replyThread?.id ?? null,
+              draftKey: draftIdRef.current,
+              sentAt: null,
+              subject: subject || '',
+              recipients,
+              title: holdTitle,
+              timeZone: getLocalTimeZone(),
+              secondaryTimeZone: secondaryTimeZone || null,
+              slots: slots.map((s) => ({ startAt: s.startAt, endAt: s.endAt }))
+            })
+            if (res.ok && res.batch && res.created > 0) {
+              setCreatedHoldBatches((prev) => [...prev, { id: res.batch!.id, count: res.created }])
+              if (res.failed === 0) {
+                showToast(
+                  `Inserted ${slots.length} ${slots.length === 1 ? 'time' : 'times'} & held ${res.created} on calendar`,
+                  undefined,
+                  3200
+                )
+              } else {
+                showToast(
+                  `Held ${res.created} of ${slots.length} times (${res.failed} could not be saved)`,
+                  undefined,
+                  4200
+                )
+              }
+            } else {
+              showToast(res.error || 'Inserted times, but calendar holds could not be created', undefined, 4000)
+            }
+          }
+        }}
+      />
       <SnippetManagerSheet visible={snippetManagerOpen} theme={theme} onClose={() => setSnippetManagerOpen(false)} />
 
       {/* Send-From Account Switcher Bottom Sheet */}
@@ -1263,6 +1448,17 @@ export default function ComposerScreen() {
                   key={acc.id}
                   onPress={() => {
                     void Haptics.selectionAsync()
+                    if (acc.id !== activeAccount.id && createdHoldBatches.length > 0) {
+                      const stale = [...createdHoldBatches]
+                      const total = stale.reduce((sum, b) => sum + b.count, 0)
+                      setCreatedHoldBatches([])
+                      void Promise.allSettled(stale.map((b) => releaseSchedulingHolds(b.id)))
+                      showToast(
+                        `Released ${total} tentative ${total === 1 ? 'hold' : 'holds'} from previous account`,
+                        undefined,
+                        3500
+                      )
+                    }
                     setAccountId(acc.id)
                     setFromSheetOpen(false)
                   }}

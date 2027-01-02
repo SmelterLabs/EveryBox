@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import {
   normalizeDataUpdateTopics,
+  notifyDataUpdateTopics,
   preserveRefIfEqual,
   useAppStore,
   type DataUpdatePayload,
@@ -146,6 +147,9 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
         !wantVoices &&
         !wantThreadCheck
       ) {
+        if (batch.has('calendar')) {
+          notifyDataUpdateTopics(batch)
+        }
         return
       }
 
@@ -248,6 +252,10 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
           const nextPreDrafts = await window.glassmail.listPreDrafts()
           if (active) applyStorePatchIfChanged({ preDrafts: nextPreDrafts })
         }
+      }
+      if (!active) return
+      if (batch === 'all' || batch.has('calendar') || batch.has('threads') || batch.has('mail')) {
+        notifyDataUpdateTopics(batch)
       }
     }
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto'
 import { isSeries } from './repeat'
 import { regionLocale } from '../../shared/region'
 import type { GlassmailDB } from '../db/database'
@@ -10,17 +11,29 @@ import type {
   CalendarRsvpStatus,
   CalendarSyncError,
   CalendarSyncResult,
+  ConfirmSchedulingHoldPayload,
+  ConfirmSchedulingHoldResult,
   CreateCalendarEventPayload,
+  CreateSchedulingHoldBatchPayload,
   ForwardInvitePayload,
   ImplicitCalendarEvent,
   Message,
   OutlookCalendarInfo,
   ProposeNewTimePayload,
   ProposeNewTimeResult,
+  ReleaseSchedulingHoldsResult,
+  SchedulingHoldBatch,
+  SchedulingHoldSlot,
   SendEmailPayload,
   UpdateCalendarEventPayload
 } from '../../shared/types'
 import { findTimeConflicts } from '../../../packages/shared/src/calendar-conflicts'
+import { getLocalTimeZone, isHoldTitle, isValidTimeZone } from '../../../packages/shared/src/availability'
+import {
+  buildConfirmedHoldTitle,
+  MAX_SCHEDULING_HOLD_SLOTS,
+  type CreateSchedulingHoldsResult
+} from '../../../packages/shared/src/scheduling-holds'
 import { getAuthorizedGoogleClient } from '../mail/gmail-oauth'
 import {
   createGoogleCalendarEvent,
@@ -361,7 +374,7 @@ export class CalendarManager {
       // The organizer's new time moves the copy that is there; a change to one date of a series is no new time for all
       const isOneDate = /^RECURRENCE-ID/im.test(invite?.rawIcs || '')
       const copy = invite?.uid && !isOneDate ? this.db.findOwnCopyOfInvite(account.id, invite.uid, invite.organizerEmail || '') : null
-      const id = copy ?? `${account.id}|local|primary|${Date.now()}`
+      const id = copy ?? `${account.id}|local|primary|${Date.now()}-${randomUUID().slice(0, 8)}`
       const { description, descriptionHtml } = normalizeEventDescription(payload.description || '')
       const meetingUrl = invite?.meetingUrl || extractMeetingUrl(`${payload.location || ''}\n${description}`, descriptionHtml)
       this.db.upsertCalendarEvent({
@@ -384,7 +397,7 @@ export class CalendarManager {
         endAt: payload.endAt,
         allDay: payload.allDay,
         attendees: (payload.attendees || []).map((email) => ({ email })),
-        status: 'confirmed',
+        status: payload.showAs === 'tentative' ? 'tentative' : 'confirmed',
         source: 'local',
         readOnly: false
       })
@@ -1196,7 +1209,12 @@ export class CalendarManager {
         allDay: normalizedPayload.allDay,
         attendees,
         attachments: ev.attachments,
-        status: ev.status,
+        status:
+          normalizedPayload.showAs === 'tentative'
+            ? 'tentative'
+            : normalizedPayload.showAs === 'busy'
+              ? 'confirmed'
+              : ev.status,
         source: ev.source,
         readOnly: ev.readOnly
       })
@@ -1304,6 +1322,284 @@ export class CalendarManager {
       this.db.deleteCalendarEvent(eventId)
     })
     return { ok: true }
+  }
+
+  /**
+   * Creates a batch of tentative no-invite calendar holds and links them to the email thread
+   * so a recipient's reply can confirm one slot and automatically release the unused holds.
+   */
+  async createSchedulingHolds(
+    payload: CreateSchedulingHoldBatchPayload
+  ): Promise<CreateSchedulingHoldsResult> {
+    const account = this.db.getAccount(payload.accountId)
+    if (!account) return { ok: false, created: 0, failed: 0, error: 'Account not found.' }
+    const rawSlots = Array.isArray(payload.slots)
+      ? payload.slots
+          .filter(
+            (s) =>
+              typeof s?.startAt === 'number' &&
+              typeof s?.endAt === 'number' &&
+              Number.isFinite(s.startAt) &&
+              Number.isFinite(s.endAt) &&
+              s.endAt > s.startAt
+          )
+          .slice(0, MAX_SCHEDULING_HOLD_SLOTS)
+      : []
+    if (rawSlots.length === 0) {
+      return { ok: false, created: 0, failed: 0, error: 'No valid time slots provided.' }
+    }
+
+    const title = (payload.title || '').trim() || '[Hold] Proposed meeting'
+    const timeZone = isValidTimeZone(payload.timeZone) ? payload.timeZone!.trim() : getLocalTimeZone()
+    const secondaryTimeZone =
+      payload.secondaryTimeZone &&
+      isValidTimeZone(payload.secondaryTimeZone) &&
+      payload.secondaryTimeZone.trim() !== timeZone
+        ? payload.secondaryTimeZone.trim()
+        : null
+    const draftKey = typeof payload.draftKey === 'string' && payload.draftKey.trim() ? payload.draftKey.trim() : null
+    const sentAt = typeof payload.sentAt === 'number' && Number.isFinite(payload.sentAt) ? payload.sentAt : null
+    const recipients = Array.from(
+      new Set((payload.recipients || []).map((r) => r.trim().toLowerCase()).filter(Boolean))
+    )
+    const holdSlots: SchedulingHoldSlot[] = []
+    let failed = 0
+
+    for (const slot of rawSlots) {
+      try {
+        const res = await this.createEvent({
+          accountId: account.id,
+          title,
+          description: 'Tentative hold created while sharing availability in EveryBox.',
+          startAt: slot.startAt,
+          endAt: slot.endAt,
+          allDay: false,
+          sendUpdates: 'none',
+          showAs: 'tentative'
+        })
+        if (res.ok && res.id) {
+          holdSlots.push({
+            eventId: res.id,
+            startAt: slot.startAt,
+            endAt: slot.endAt,
+            status: 'held'
+          })
+        } else {
+          failed += 1
+        }
+      } catch {
+        failed += 1
+      }
+    }
+
+    if (holdSlots.length === 0) {
+      return {
+        ok: false,
+        created: 0,
+        failed,
+        error: 'Calendar holds could not be created.'
+      }
+    }
+
+    const now = Date.now()
+    const batch: SchedulingHoldBatch = {
+      id: `hold-${randomUUID()}`,
+      accountId: account.id,
+      threadId: payload.threadId || null,
+      draftKey,
+      sentAt,
+      subject: (payload.subject || '').trim(),
+      recipients,
+      title,
+      timeZone,
+      secondaryTimeZone,
+      status: 'active',
+      confirmedEventId: null,
+      slots: holdSlots,
+      createdAt: now,
+      updatedAt: now
+    }
+    this.db.createSchedulingHoldBatch(batch)
+    return { ok: true, batch, created: holdSlots.length, failed }
+  }
+
+  /**
+   * Confirms one tentative hold into a real meeting (stripping `[Hold]` and attaching attendees),
+   * then automatically releases every other unused hold from the same batch.
+   */
+  async confirmSchedulingHold(
+    payload: ConfirmSchedulingHoldPayload
+  ): Promise<ConfirmSchedulingHoldResult> {
+    const batch = this.db.getSchedulingHoldBatch(payload.batchId)
+    if (!batch || batch.status !== 'active') {
+      return { ok: false, error: 'These calendar holds are no longer active.' }
+    }
+    if (batch.confirmedEventId || batch.slots.some((s) => s.status === 'confirmed')) {
+      return {
+        ok: false,
+        error: 'A meeting from these holds is already booked. Release the remaining unused holds.'
+      }
+    }
+    const chosenSlot = batch.slots.find((s) => s.eventId === payload.eventId && s.status === 'held')
+    if (!chosenSlot) {
+      return { ok: false, error: 'That held slot is no longer active.' }
+    }
+    const existingEvent = this.db.getCalendarEventById(chosenSlot.eventId)
+    if (!existingEvent) {
+      return { ok: false, error: 'That calendar hold was already removed from your calendar.' }
+    }
+
+    const confirmedTitle = (payload.title || '').trim() || buildConfirmedHoldTitle(batch, batch.subject)
+    let attendees: string[]
+    if (Array.isArray(payload.attendees)) {
+      if (payload.attendees.length > 50) {
+        return { ok: false, error: 'Too many attendees (maximum 50).' }
+      }
+      const seen = new Set<string>()
+      attendees = []
+      for (const raw of payload.attendees) {
+        if (typeof raw !== 'string') continue
+        const trimmed = raw.trim().slice(0, 320)
+        if (!trimmed) continue
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+          return { ok: false, error: `Invalid attendee email: ${trimmed}` }
+        }
+        const key = trimmed.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        attendees.push(trimmed)
+      }
+    } else {
+      const seen = new Set<string>()
+      attendees = []
+      for (const raw of batch.recipients) {
+        const trimmed = raw.trim().slice(0, 320)
+        if (!trimmed || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) continue
+        const key = trimmed.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        attendees.push(trimmed)
+        if (attendees.length >= 50) break
+      }
+    }
+    const description =
+      payload.description !== undefined
+        ? payload.description
+        : batch.subject
+          ? `Confirmed from email thread: ${batch.subject}`
+          : 'Confirmed in EveryBox.'
+
+    // Atomic safety: only release sibling holds after the chosen slot updates cleanly
+    const updateRes = await this.updateEvent({
+      eventId: existingEvent.id,
+      title: confirmedTitle,
+      description,
+      location: existingEvent.location || undefined,
+      startAt: existingEvent.startAt,
+      endAt: existingEvent.endAt,
+      allDay: false,
+      attendees,
+      sendUpdates: payload.sendUpdates ?? 'all',
+      showAs: 'busy'
+    })
+    if (!updateRes.ok) {
+      return { ok: false, error: updateRes.error || 'Could not confirm the selected hold.' }
+    }
+
+    let releasedCount = 0
+    let failedReleaseCount = 0
+    const nextSlots: SchedulingHoldSlot[] = []
+    for (const slot of batch.slots) {
+      if (slot.eventId === chosenSlot.eventId) {
+        nextSlots.push({ ...slot, status: 'confirmed' })
+        continue
+      }
+      if (slot.status !== 'held') {
+        nextSlots.push(slot)
+        continue
+      }
+      const otherEvent = this.db.getCalendarEventById(slot.eventId)
+      if (!otherEvent || otherEvent.status === 'cancelled') {
+        nextSlots.push({ ...slot, status: 'released' })
+        continue
+      }
+      if (otherEvent.title !== batch.title && !isHoldTitle(otherEvent.title)) {
+        nextSlots.push({ ...slot, status: 'confirmed' })
+        continue
+      }
+      const delRes = await this.deleteEvent(slot.eventId)
+      if (delRes.ok) {
+        releasedCount += 1
+        nextSlots.push({ ...slot, status: 'released' })
+      } else {
+        failedReleaseCount += 1
+        nextSlots.push(slot)
+      }
+    }
+
+    // Keep batch active when unused sibling holds failed to delete so the user can retry release from the banner
+    const updatedBatch = this.db.updateSchedulingHoldBatch(batch.id, {
+      status: failedReleaseCount === 0 ? 'confirmed' : 'active',
+      confirmedEventId: chosenSlot.eventId,
+      slots: nextSlots
+    })
+    return {
+      ok: true,
+      confirmedEventId: chosenSlot.eventId,
+      releasedCount,
+      failedReleaseCount,
+      batch: updatedBatch || undefined
+    }
+  }
+
+  /**
+   * Releases every active tentative hold in a batch, freeing those blocks on the calendar.
+   */
+  async releaseSchedulingHolds(batchId: string): Promise<ReleaseSchedulingHoldsResult> {
+    const batch = this.db.getSchedulingHoldBatch(batchId)
+    if (!batch) {
+      return { ok: false, releasedCount: 0, failedCount: 0, error: 'Hold batch not found.' }
+    }
+
+    let releasedCount = 0
+    let failedCount = 0
+    const nextSlots: SchedulingHoldSlot[] = []
+    for (const slot of batch.slots) {
+      if (slot.status !== 'held') {
+        nextSlots.push(slot)
+        continue
+      }
+      const ev = this.db.getCalendarEventById(slot.eventId)
+      if (!ev || ev.status === 'cancelled') {
+        nextSlots.push({ ...slot, status: 'released' })
+        continue
+      }
+      if (ev.title !== batch.title && !isHoldTitle(ev.title)) {
+        nextSlots.push({ ...slot, status: 'confirmed' })
+        continue
+      }
+      const delRes = await this.deleteEvent(slot.eventId)
+      if (delRes.ok) {
+        releasedCount += 1
+        nextSlots.push({ ...slot, status: 'released' })
+      } else {
+        failedCount += 1
+        nextSlots.push(slot)
+      }
+    }
+
+    const nextStatus =
+      failedCount > 0 ? 'active' : batch.confirmedEventId ? 'confirmed' : 'released'
+    this.db.updateSchedulingHoldBatch(batch.id, {
+      status: nextStatus,
+      slots: nextSlots
+    })
+    return {
+      ok: failedCount === 0,
+      releasedCount,
+      failedCount,
+      ...(failedCount > 0 ? { error: `Could not release ${failedCount} calendar hold(s).` } : {})
+    }
   }
 
   importIcsText(accountId: string, icsText: string, label?: string): { ok: boolean; imported: number; error?: string } {

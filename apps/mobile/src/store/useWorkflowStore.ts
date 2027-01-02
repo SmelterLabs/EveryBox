@@ -3,14 +3,34 @@
 // and the computer agree.
 import { useMemo } from 'react'
 import { create } from 'zustand'
-import type { Reminder, Workspace } from '@everybox/shared'
+import {
+  buildConfirmedHoldTitle,
+  getLocalTimeZone,
+  isHoldTitle,
+  isValidTimeZone,
+  MAX_SCHEDULING_HOLD_SLOTS,
+  parseSchedulingHoldBatches,
+  type ConfirmSchedulingHoldPayload,
+  type ConfirmSchedulingHoldResult,
+  type CreateSchedulingHoldBatchPayload,
+  type CreateSchedulingHoldsResult,
+  type FinalizeSchedulingHoldsOnSendPayload,
+  type ReleaseSchedulingHoldsResult,
+  type Reminder,
+  type SchedulingHoldBatch,
+  type SchedulingHoldSlot,
+  type Workspace
+} from '@everybox/shared'
 import { getKvSetting, listAccounts, setKvSetting, type StoredAccount } from '../db/mobileDatabase'
 import {
   changeCompanionReminder,
   companionDesktopAccountId,
   companionWorkflowState,
   companionWorkspaces,
+  confirmCompanionSchedulingHold,
   createCompanionReminder,
+  createCompanionSchedulingHolds,
+  releaseCompanionSchedulingHolds,
   snoozeCompanionThreads
 } from '../sync/companionClient'
 import { formatScheduleLabel } from '../data/composeLogic'
@@ -32,6 +52,7 @@ const SNOOZE_KV = 'snoozedThreads'
 const REMINDERS_KV = 'followUpReminders'
 const WORKSPACES_KV = 'savedWorkspaces'
 const ACTIVE_WORKSPACE_KV = 'activeWorkspaceId'
+const SCHEDULING_HOLDS_KV = 'schedulingHolds'
 const DESKTOP_PREFIX = 'desktop:'
 
 const HOUR = 3_600_000
@@ -110,6 +131,68 @@ function workspaceFromDesktop(w: Workspace, phoneIdByDesktopId: Map<string, stri
   return { id: `${DESKTOP_PREFIX}${w.id}`, name: w.name, accountIds, color: w.color, origin: 'desktop' }
 }
 
+function companionPhoneEventId(phoneAccountId: string, desktopEventId: string): string {
+  return `comp|${phoneAccountId}|${desktopEventId}`
+}
+
+function desktopEventIdFromPhone(phoneAccountId: string, phoneEventId: string): string {
+  const prefix = `comp|${phoneAccountId}|`
+  return phoneEventId.startsWith(prefix) ? phoneEventId.slice(prefix.length) : phoneEventId
+}
+
+function holdBatchFromDesktop(
+  b: SchedulingHoldBatch,
+  phoneIdByDesktopId: Map<string, string>
+): SchedulingHoldBatch | null {
+  const phoneAccountId = phoneIdByDesktopId.get(b.accountId)
+  if (!phoneAccountId) return null
+  return {
+    ...b,
+    id: `${DESKTOP_PREFIX}${b.id}`,
+    accountId: phoneAccountId,
+    threadId: b.threadId ? phoneThreadId(phoneAccountId, b.threadId) : null,
+    confirmedEventId: b.confirmedEventId ? companionPhoneEventId(phoneAccountId, b.confirmedEventId) : null,
+    slots: b.slots.map((s) => ({
+      ...s,
+      eventId: companionPhoneEventId(phoneAccountId, s.eventId)
+    })),
+    origin: 'desktop'
+  }
+}
+
+function mergeDesktopSchedulingHolds(
+  existing: SchedulingHoldBatch[],
+  desktopBatches: SchedulingHoldBatch[] | undefined,
+  phoneIdByDesktopId: Map<string, string>,
+  extraDesktopBatch?: SchedulingHoldBatch | null,
+  removedDesktopBatchId?: string
+): SchedulingHoldBatch[] {
+  const mappedFromDesktop = (Array.isArray(desktopBatches) ? desktopBatches : [])
+    .map((b) => holdBatchFromDesktop(b, phoneIdByDesktopId))
+    .filter((b): b is SchedulingHoldBatch => b !== null)
+  const byId = new Map<string, SchedulingHoldBatch>()
+  for (const b of existing) {
+    if (b.origin !== 'desktop') {
+      byId.set(b.id, b)
+    } else if (b.draftKey && !b.sentAt && b.status === 'active' && b.id !== removedDesktopBatchId) {
+      // Keep active unsent draft holds created via companion until sent or released
+      byId.set(b.id, b)
+    }
+  }
+  for (const b of mappedFromDesktop) {
+    byId.set(b.id, b)
+  }
+  if (extraDesktopBatch) {
+    byId.set(extraDesktopBatch.id, extraDesktopBatch)
+  }
+  if (removedDesktopBatchId) {
+    byId.delete(removedDesktopBatchId)
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 60)
+}
+
 export type WorkflowPanel = 'workspaces' | 'new-workspace' | 'snoozed'
 
 interface WorkflowState {
@@ -117,6 +200,7 @@ interface WorkflowState {
   snoozed: SnoozeMap
   reminders: MobileReminder[]
   workspaces: MobileWorkspace[]
+  schedulingHolds: SchedulingHoldBatch[]
   activeWorkspaceId: string | null
   /** True when an account syncs through EveryBox Desktop, which then keeps these too */
   sharedWithDesktop: boolean
@@ -142,6 +226,20 @@ interface WorkflowState {
   saveWorkspace: (draft: { id?: string; name: string; accountIds: string[]; color: string }) => Promise<string | null>
   deleteWorkspace: (id: string) => Promise<string | null>
   setActiveWorkspace: (id: string | null) => void
+  createSchedulingHolds: (payload: CreateSchedulingHoldBatchPayload) => Promise<CreateSchedulingHoldsResult>
+  confirmSchedulingHold: (payload: ConfirmSchedulingHoldPayload) => Promise<ConfirmSchedulingHoldResult>
+  releaseSchedulingHolds: (batchId: string) => Promise<ReleaseSchedulingHoldsResult>
+  listDraftSchedulingHolds: (draftKey: string, accountId?: string) => SchedulingHoldBatch[]
+  rebindDraftSchedulingHolds: (
+    batchIds: string[],
+    accountId: string,
+    nextDraftKey: string,
+    subject?: string,
+    recipients?: string[]
+  ) => number
+  finalizeSchedulingHoldsOnSend: (payload: FinalizeSchedulingHoldsOnSendPayload) => number
+  dropPendingDesktopSchedulingHolds: (batchIds: string[]) => void
+  removeAccountData: (accountId: string) => void
 }
 
 export const useWorkflowStore = create<WorkflowState>((set, get) => {
@@ -156,6 +254,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
       setKvSetting(SNOOZE_KV, JSON.stringify(s.snoozed))
       setKvSetting(REMINDERS_KV, JSON.stringify(s.reminders))
       setKvSetting(WORKSPACES_KV, JSON.stringify(s.workspaces))
+      setKvSetting(SCHEDULING_HOLDS_KV, JSON.stringify(s.schedulingHolds))
       setKvSetting(ACTIVE_WORKSPACE_KV, s.activeWorkspaceId ?? '')
     } catch {
       // Kept for this session; the next change tries to store it again
@@ -172,6 +271,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
     snoozed: {},
     reminders: [],
     workspaces: [],
+    schedulingHolds: [],
     activeWorkspaceId: null,
     sharedWithDesktop: false,
     openPanel: null,
@@ -187,6 +287,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
           snoozed: {},
           reminders: demoReminders(now),
           workspaces: demoWorkspaces(),
+          schedulingHolds: [],
           activeWorkspaceId: null,
           sharedWithDesktop: false
         })
@@ -194,12 +295,14 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
       }
       try {
         const workspaces = parseWorkspaces(readJson(WORKSPACES_KV, []))
+        const schedulingHolds = parseSchedulingHoldBatches(readJson(SCHEDULING_HOLDS_KV, []))
         const active = getKvSetting(ACTIVE_WORKSPACE_KV) || null
         set({
           loadedFor: mode,
           snoozed: parseSnoozeMap(readJson(SNOOZE_KV, {}), now),
           reminders: parseReminders(readJson(REMINDERS_KV, [])),
           workspaces,
+          schedulingHolds,
           activeWorkspaceId: active && workspaces.some((w) => w.id === active) ? active : null,
           sharedWithDesktop: Boolean(desktopLink())
         })
@@ -241,11 +344,17 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
             .map((w) => workspaceFromDesktop(w, link.phoneIdByDesktopId))
             .filter((w): w is MobileWorkspace => w !== null)
         ]
+        const schedulingHolds = mergeDesktopSchedulingHolds(
+          get().schedulingHolds,
+          state.schedulingHolds,
+          link.phoneIdByDesktopId
+        )
         const active = get().activeWorkspaceId
         set({
           snoozed,
           reminders,
           workspaces,
+          schedulingHolds,
           activeWorkspaceId: active && workspaces.some((w) => w.id === active) ? active : null
         })
         persist()
@@ -444,6 +553,521 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
       persist()
       // A workspace is a set of accounts, so a single account left in focus would hide the rest of it
       useMobileStore.getState().setFocusAccount('all')
+    },
+
+    createSchedulingHolds: async (payload) => {
+      get().ensureLoaded()
+      const validSlots = payload.slots
+        .filter((s) => Number.isFinite(s.startAt) && Number.isFinite(s.endAt) && s.endAt > s.startAt)
+        .slice(0, MAX_SCHEDULING_HOLD_SLOTS)
+      if (validSlots.length === 0) {
+        return { ok: false, created: 0, failed: 0, error: 'No valid time slots provided.' }
+      }
+      const title = (payload.title || '').trim() || '[Hold] Proposed meeting'
+      const timeZone = isValidTimeZone(payload.timeZone) ? payload.timeZone!.trim() : getLocalTimeZone()
+      const secondaryTimeZone =
+        isValidTimeZone(payload.secondaryTimeZone || undefined) && payload.secondaryTimeZone!.trim() !== timeZone
+          ? payload.secondaryTimeZone!.trim()
+          : null
+      const recipients = Array.from(
+        new Set((payload.recipients || []).map((r) => r.trim().toLowerCase()).filter(Boolean))
+      )
+      const draftKey = typeof payload.draftKey === 'string' && payload.draftKey.trim() ? payload.draftKey.trim() : null
+      const sentAt =
+        typeof payload.sentAt === 'number' && Number.isFinite(payload.sentAt)
+          ? payload.sentAt
+          : draftKey
+            ? null
+            : Date.now()
+
+      // Companion accounts delegate hold creation to EveryBox Desktop so both devices share the batch
+      if (!isDemo()) {
+        const link = desktopLink()
+        const companionAccount = link?.accounts.find((a) => a.id === payload.accountId)
+        if (link && companionAccount) {
+          try {
+            const remote = await createCompanionSchedulingHolds(companionAccount, {
+              ...payload,
+              draftKey,
+              sentAt,
+              recipients,
+              title,
+              timeZone,
+              secondaryTimeZone,
+              slots: validSlots
+            })
+            const mappedBatch = remote.batch ? holdBatchFromDesktop(remote.batch, link.phoneIdByDesktopId) : undefined
+            if (remote.schedulingHolds || mappedBatch) {
+              const nextHolds = mergeDesktopSchedulingHolds(
+                get().schedulingHolds,
+                remote.schedulingHolds || [],
+                link.phoneIdByDesktopId,
+                mappedBatch ?? null
+              )
+              set({ schedulingHolds: nextHolds })
+              persist()
+            }
+            if (remote.created > 0) {
+              void useMobileStore.getState().triggerCalendarSync()
+            }
+            return {
+              ok: remote.ok,
+              batch: mappedBatch ?? undefined,
+              created: remote.created,
+              failed: remote.failed,
+              error: remote.error
+            }
+          } catch (err) {
+            return {
+              ok: false,
+              created: 0,
+              failed: validSlots.length,
+              error: `EveryBox on your computer could not create calendar holds: ${errorText(err)}`
+            }
+          }
+        }
+      }
+
+      const res = await useMobileStore.getState().createCalendarEventBatch(
+        validSlots.map((s) => ({
+          accountId: payload.accountId,
+          title,
+          description: 'Tentative hold created while sharing availability in EveryBox.',
+          startAt: s.startAt,
+          endAt: s.endAt,
+          allDay: false,
+          showAs: 'tentative' as const
+        }))
+      )
+      if (res.created.length === 0) {
+        return { ok: false, created: 0, failed: res.failed, error: 'Calendar holds could not be created.' }
+      }
+      const now = Date.now()
+      const batch: SchedulingHoldBatch = {
+        id: newId('hold'),
+        accountId: payload.accountId,
+        threadId: payload.threadId || null,
+        draftKey,
+        sentAt,
+        subject: (payload.subject || '').trim(),
+        recipients,
+        title,
+        timeZone,
+        secondaryTimeZone,
+        status: 'active',
+        confirmedEventId: null,
+        slots: res.created.map((c) => ({
+          eventId: c.eventId,
+          startAt: c.startAt,
+          endAt: c.endAt,
+          status: 'held' as const
+        })),
+        createdAt: now,
+        updatedAt: now,
+        origin: 'device'
+      }
+      set((state) => ({ schedulingHolds: [batch, ...state.schedulingHolds].slice(0, 60) }))
+      persist()
+      return { ok: true, batch, created: res.created.length, failed: res.failed }
+    },
+
+    confirmSchedulingHold: async (payload) => {
+      get().ensureLoaded()
+      const batch = get().schedulingHolds.find((b) => b.id === payload.batchId)
+      if (!batch || batch.status !== 'active') {
+        return { ok: false, error: 'These calendar holds are no longer active.' }
+      }
+      if (batch.confirmedEventId || batch.slots.some((s) => s.status === 'confirmed')) {
+        return {
+          ok: false,
+          error: 'A meeting from these holds is already booked. Release the remaining unused holds.'
+        }
+      }
+      const chosen = batch.slots.find((s) => s.eventId === payload.eventId && s.status === 'held')
+      if (!chosen) {
+        return { ok: false, error: 'That held slot is no longer active.' }
+      }
+      const confirmedTitle = (payload.title || '').trim() || buildConfirmedHoldTitle(batch, batch.subject)
+      let attendees: string[]
+      if (Array.isArray(payload.attendees)) {
+        if (payload.attendees.length > 50) {
+          return { ok: false, error: 'Too many attendees (maximum 50).' }
+        }
+        const seen = new Set<string>()
+        attendees = []
+        for (const raw of payload.attendees) {
+          if (typeof raw !== 'string') continue
+          const trimmed = raw.trim().slice(0, 320)
+          if (!trimmed) continue
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+            return { ok: false, error: `Invalid attendee email: ${trimmed}` }
+          }
+          const key = trimmed.toLowerCase()
+          if (seen.has(key)) continue
+          seen.add(key)
+          attendees.push(trimmed)
+        }
+      } else {
+        const seen = new Set<string>()
+        attendees = []
+        for (const raw of batch.recipients) {
+          const trimmed = raw.trim().slice(0, 320)
+          if (!trimmed || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) continue
+          const key = trimmed.toLowerCase()
+          if (seen.has(key)) continue
+          seen.add(key)
+          attendees.push(trimmed)
+          if (attendees.length >= 50) break
+        }
+      }
+      const description =
+        payload.description !== undefined
+          ? payload.description
+          : batch.subject
+            ? `Confirmed from email thread: ${batch.subject}`
+            : 'Confirmed in EveryBox.'
+
+      if (batch.origin === 'desktop' || batch.id.startsWith(DESKTOP_PREFIX)) {
+        const link = desktopLink()
+        const channel = link?.accounts.find((a) => a.id === batch.accountId) ?? link?.channel
+        if (!link || !channel) {
+          return { ok: false, error: 'EveryBox on your computer is not connected.' }
+        }
+        try {
+          const desktopBatchId = batch.id.startsWith(DESKTOP_PREFIX)
+            ? batch.id.slice(DESKTOP_PREFIX.length)
+            : batch.id
+          const desktopEventId = desktopEventIdFromPhone(batch.accountId, chosen.eventId)
+          const remote = await confirmCompanionSchedulingHold(channel, {
+            batchId: desktopBatchId,
+            eventId: desktopEventId,
+            title: confirmedTitle,
+            attendees,
+            description,
+            sendUpdates: payload.sendUpdates ?? 'all'
+          })
+          const mappedBatch = remote.batch ? holdBatchFromDesktop(remote.batch, link.phoneIdByDesktopId) : undefined
+          const stillActiveOnDesktop =
+            remote.batch?.status === 'active' || (remote.failedReleaseCount ?? 0) > 0
+          if (remote.schedulingHolds) {
+            set({
+              schedulingHolds: mergeDesktopSchedulingHolds(
+                get().schedulingHolds,
+                remote.schedulingHolds,
+                link.phoneIdByDesktopId,
+                stillActiveOnDesktop ? mappedBatch : null,
+                remote.ok && !stillActiveOnDesktop ? batch.id : undefined
+              )
+            })
+            persist()
+          }
+          if (remote.ok) {
+            void useMobileStore.getState().triggerCalendarSync()
+          }
+          return {
+            ok: remote.ok,
+            confirmedEventId: remote.confirmedEventId
+              ? companionPhoneEventId(batch.accountId, remote.confirmedEventId)
+              : undefined,
+            releasedCount: remote.releasedCount,
+            failedReleaseCount: remote.failedReleaseCount,
+            batch: mappedBatch ?? undefined,
+            error: remote.error
+          }
+        } catch (err) {
+          return {
+            ok: false,
+            error: `EveryBox on your computer could not confirm the hold: ${errorText(err)}`
+          }
+        }
+      }
+
+      const mobile = useMobileStore.getState()
+      const existingEvent = mobile.calendarEvents.find((e) => e.id === chosen.eventId)
+      if (!existingEvent) {
+        return { ok: false, error: 'That calendar hold was already removed from your calendar.' }
+      }
+
+      const updated = await mobile.updateCalendarEventSilent(existingEvent.id, {
+        title: confirmedTitle,
+        startAt: existingEvent.startAt,
+        endAt: existingEvent.endAt,
+        allDay: false,
+        location: existingEvent.location || '',
+        description,
+        attendees,
+        sendUpdates: payload.sendUpdates ?? 'all',
+        showAs: 'busy'
+      })
+      if (!updated.ok) {
+        return { ok: false, error: updated.error || 'Could not confirm the selected hold.' }
+      }
+
+      let releasedCount = 0
+      let failedReleaseCount = 0
+      const nextSlots: SchedulingHoldSlot[] = []
+      for (const slot of batch.slots) {
+        if (slot.eventId === chosen.eventId) {
+          nextSlots.push({ ...slot, status: 'confirmed' })
+          continue
+        }
+        if (slot.status !== 'held') {
+          nextSlots.push(slot)
+          continue
+        }
+        const otherEv = useMobileStore.getState().calendarEvents.find((e) => e.id === slot.eventId)
+        if (!otherEv) {
+          // Already absent from calendar — mark released without inflating releasedCount
+          nextSlots.push({ ...slot, status: 'released' })
+          continue
+        }
+        if (otherEv.title !== batch.title && !isHoldTitle(otherEv.title)) {
+          nextSlots.push({ ...slot, status: 'confirmed' })
+          continue
+        }
+        const ok = await useMobileStore.getState().deleteCalendarEventSilent(slot.eventId)
+        if (ok) {
+          releasedCount += 1
+          nextSlots.push({ ...slot, status: 'released' })
+        } else {
+          failedReleaseCount += 1
+          nextSlots.push(slot)
+        }
+      }
+      // Keep batch active if any unused sibling hold failed to delete so the user can retry release
+      const nextBatch: SchedulingHoldBatch = {
+        ...batch,
+        status: failedReleaseCount === 0 ? 'confirmed' : 'active',
+        confirmedEventId: chosen.eventId,
+        slots: nextSlots,
+        updatedAt: Date.now()
+      }
+      set((state) => ({
+        schedulingHolds: state.schedulingHolds.map((b) => (b.id === batch.id ? nextBatch : b))
+      }))
+      persist()
+      return {
+        ok: true,
+        confirmedEventId: chosen.eventId,
+        releasedCount,
+        failedReleaseCount,
+        batch: nextBatch
+      }
+    },
+
+    releaseSchedulingHolds: async (batchId) => {
+      get().ensureLoaded()
+      const batch = get().schedulingHolds.find((b) => b.id === batchId)
+      if (!batch) {
+        return { ok: false, releasedCount: 0, failedCount: 0, error: 'Hold batch not found.' }
+      }
+      if (batch.origin === 'desktop' || batch.id.startsWith(DESKTOP_PREFIX)) {
+        const link = desktopLink()
+        const channel = link?.accounts.find((a) => a.id === batch.accountId) ?? link?.channel
+        if (!link || !channel) {
+          return { ok: false, releasedCount: 0, failedCount: 0, error: 'EveryBox on your computer is not connected.' }
+        }
+        try {
+          const desktopBatchId = batch.id.startsWith(DESKTOP_PREFIX)
+            ? batch.id.slice(DESKTOP_PREFIX.length)
+            : batch.id
+          const remote = await releaseCompanionSchedulingHolds(channel, desktopBatchId)
+          if (remote.schedulingHolds) {
+            set({
+              schedulingHolds: mergeDesktopSchedulingHolds(
+                get().schedulingHolds,
+                remote.schedulingHolds,
+                link.phoneIdByDesktopId,
+                null,
+                remote.ok ? batch.id : undefined
+              )
+            })
+            persist()
+          }
+          if (remote.releasedCount > 0 || remote.ok) {
+            void useMobileStore.getState().triggerCalendarSync()
+          }
+          return {
+            ok: remote.ok,
+            releasedCount: remote.releasedCount,
+            failedCount: remote.failedCount,
+            error: remote.error
+          }
+        } catch (err) {
+          return {
+            ok: false,
+            releasedCount: 0,
+            failedCount: batch.slots.filter((s) => s.status === 'held').length,
+            error: `EveryBox on your computer could not release the holds: ${errorText(err)}`
+          }
+        }
+      }
+      let releasedCount = 0
+      let failedCount = 0
+      const nextSlots: SchedulingHoldSlot[] = []
+      for (const slot of batch.slots) {
+        if (slot.status !== 'held') {
+          nextSlots.push(slot)
+          continue
+        }
+        const otherEv = useMobileStore.getState().calendarEvents.find((e) => e.id === slot.eventId)
+        if (!otherEv) {
+          // Already absent from calendar — mark released without inflating releasedCount
+          nextSlots.push({ ...slot, status: 'released' })
+          continue
+        }
+        if (otherEv.title !== batch.title && !isHoldTitle(otherEv.title)) {
+          nextSlots.push({ ...slot, status: 'confirmed' })
+          continue
+        }
+        const ok = await useMobileStore.getState().deleteCalendarEventSilent(slot.eventId)
+        if (ok) {
+          releasedCount += 1
+          nextSlots.push({ ...slot, status: 'released' })
+        } else {
+          failedCount += 1
+          nextSlots.push(slot)
+        }
+      }
+      const nextBatch: SchedulingHoldBatch = {
+        ...batch,
+        status: failedCount > 0 ? 'active' : batch.confirmedEventId ? 'confirmed' : 'released',
+        slots: nextSlots,
+        updatedAt: Date.now()
+      }
+      set((state) => ({
+        schedulingHolds: state.schedulingHolds.map((b) => (b.id === batch.id ? nextBatch : b))
+      }))
+      persist()
+      return {
+        ok: failedCount === 0,
+        releasedCount,
+        failedCount,
+        ...(failedCount > 0 ? { error: `Could not release ${failedCount} calendar hold(s).` } : {})
+      }
+    },
+
+    listDraftSchedulingHolds: (draftKey, accountId) => {
+      get().ensureLoaded()
+      const cleanKey = draftKey.trim()
+      if (!cleanKey) return []
+      return get().schedulingHolds.filter(
+        (b) =>
+          b.status === 'active' &&
+          b.draftKey === cleanKey &&
+          !b.sentAt &&
+          (!accountId || b.accountId === accountId)
+      )
+    },
+
+    rebindDraftSchedulingHolds: (batchIds, accountId, nextDraftKey, subject, recipients) => {
+      get().ensureLoaded()
+      const cleanKey = nextDraftKey.trim()
+      if (!cleanKey || !Array.isArray(batchIds) || batchIds.length === 0) return 0
+      const idSet = new Set(batchIds.map((id) => id.trim()).filter(Boolean))
+      if (idSet.size === 0) return 0
+      const nextSubject = typeof subject === 'string' && subject.trim() ? subject.trim() : undefined
+      const nextRecipients = Array.isArray(recipients)
+        ? Array.from(new Set(recipients.map((r) => r.trim().toLowerCase()).filter(Boolean)))
+        : undefined
+      const now = Date.now()
+      let updated = 0
+      set((state) => ({
+        schedulingHolds: state.schedulingHolds.map((batch) => {
+          if (!idSet.has(batch.id) || batch.status !== 'active' || batch.sentAt) return batch
+          if (accountId && batch.accountId !== accountId) return batch
+          updated += 1
+          return {
+            ...batch,
+            draftKey: cleanKey,
+            subject: nextSubject ?? batch.subject,
+            recipients: nextRecipients && nextRecipients.length > 0 ? nextRecipients : batch.recipients,
+            updatedAt: now
+          }
+        })
+      }))
+      if (updated > 0) persist()
+      return updated
+    },
+
+    finalizeSchedulingHoldsOnSend: (payload) => {
+      get().ensureLoaded()
+      if (!Array.isArray(payload.batchIds) || payload.batchIds.length === 0) return 0
+      const idSet = new Set(payload.batchIds.map((id) => id.trim()).filter(Boolean))
+      if (idSet.size === 0) return 0
+      const sentAt = typeof payload.sentAt === 'number' && Number.isFinite(payload.sentAt) ? payload.sentAt : Date.now()
+      const nextSubject = typeof payload.subject === 'string' && payload.subject.trim() ? payload.subject.trim() : undefined
+      const nextRecipients = Array.isArray(payload.recipients)
+        ? Array.from(new Set(payload.recipients.map((r) => r.trim().toLowerCase()).filter(Boolean)))
+        : undefined
+      let updated = 0
+      set((state) => ({
+        schedulingHolds: state.schedulingHolds.map((batch) => {
+          if (!idSet.has(batch.id) || batch.status !== 'active' || batch.sentAt) return batch
+          if (payload.accountId && batch.accountId !== payload.accountId) return batch
+          updated += 1
+          return {
+            ...batch,
+            draftKey: null,
+            sentAt,
+            threadId: batch.threadId || payload.threadId || null,
+            subject: nextSubject ?? batch.subject,
+            recipients: nextRecipients && nextRecipients.length > 0 ? nextRecipients : batch.recipients,
+            updatedAt: sentAt
+          }
+        })
+      }))
+      if (updated > 0) persist()
+      return updated
+    },
+
+    dropPendingDesktopSchedulingHolds: (batchIds) => {
+      get().ensureLoaded()
+      if (!Array.isArray(batchIds) || batchIds.length === 0) return
+      const idSet = new Set(batchIds.map((id) => id.trim()).filter(Boolean))
+      if (idSet.size === 0) return
+      const before = get().schedulingHolds
+      const next = before.filter((b) => !(idSet.has(b.id) && b.origin === 'desktop' && !b.sentAt))
+      if (next.length !== before.length) {
+        set({ schedulingHolds: next })
+        persist()
+      }
+    },
+
+    removeAccountData: (accountId) => {
+      const trimmed = accountId.trim()
+      if (!trimmed) return
+      get().ensureLoaded()
+      // If real storage could not be hydrated yet, do not overwrite persisted KV rows with empty defaults
+      // (deleteAccountById has already pruned the SQLite kv_settings rows directly).
+      if (!isDemo() && get().loadedFor !== 'real') return
+      const prefix = `${trimmed}::`
+      const nextSnoozed: SnoozeMap = {}
+      for (const [key, until] of Object.entries(get().snoozed)) {
+        if (!key.startsWith(prefix)) nextSnoozed[key] = until
+      }
+      const nextReminders = get().reminders.filter((r) => r.accountId !== trimmed)
+      const nextHolds = get().schedulingHolds.filter((b) => b.accountId !== trimmed)
+      const nextWorkspaces: MobileWorkspace[] = []
+      for (const w of get().workspaces) {
+        if (!w.accountIds.includes(trimmed)) {
+          nextWorkspaces.push(w)
+          continue
+        }
+        const kept = w.accountIds.filter((id) => id !== trimmed)
+        if (kept.length > 0) {
+          nextWorkspaces.push({ ...w, accountIds: kept })
+        }
+      }
+      const active = get().activeWorkspaceId
+      set({
+        snoozed: nextSnoozed,
+        reminders: nextReminders,
+        schedulingHolds: nextHolds,
+        workspaces: nextWorkspaces,
+        activeWorkspaceId: active && nextWorkspaces.some((w) => w.id === active) ? active : null
+      })
+      persist()
     }
   }
 })

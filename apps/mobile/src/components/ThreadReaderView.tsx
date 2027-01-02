@@ -62,6 +62,7 @@ import { isGmailAccount, messageFolderPill, spamActionFor } from '../data/folder
 import { AccountBadge } from './AccountBadge'
 import { MessageAvatar, MessagePile, MessagePreview, PileRow } from './ConversationParts'
 import { FoundEventCard, InviteCard } from './InviteCard'
+import { ThreadSchedulingHoldsBanner } from './ThreadSchedulingHoldsBanner'
 import { MessageFolderPill } from './MessageFolderPill'
 import { MoveToFolderSheet } from './MoveToFolderSheet'
 import { ReminderSheet, SnoozeSheet } from './WorkflowSheets'
@@ -1187,6 +1188,9 @@ export function ThreadReaderView({
             </View>
           </Pressable>
         )}
+
+        {/* Thread-linked tentative calendar holds (1-tap Book & auto-release others) */}
+        <ThreadSchedulingHoldsBanner thread={thread} messages={messages} theme={theme} />
 
         {/* A meeting found in the conversation's text */}
         {thread.implicitEvent && !messages.some((m) => m.invite) && (

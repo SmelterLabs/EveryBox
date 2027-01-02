@@ -14,6 +14,8 @@ import {
   X as XIcon
 } from 'lucide-react'
 import { AccountBadge } from '../AccountIcon'
+import { MeetingPrepCard } from './MeetingPrepCard'
+import type { Account } from '../../../../shared/types'
 import {
   formatEventSchedule,
   getOrganizerInfo,
@@ -29,8 +31,11 @@ import { formatLinkPreviewTitle, normalizeAnchorHttpHref } from '../../utils/lin
 interface EventDetailContentProps {
   item: MergedCalendarEvent
   variant: 'pane' | 'modal'
+  accounts?: Account[]
   onCopy: (text: string, message: string) => void
   onOpenExternal: (url: string) => void
+  onOpenThread?: (threadId: string) => void
+  onEmailAttendees?: (draft: { accountId: string; to: string; subject: string; body: string }) => void
   onRsvp?: (item: MergedCalendarEvent, response: RsvpResponse) => Promise<void> | void
   rsvpPending?: RsvpResponse | null
 }
@@ -105,8 +110,11 @@ function getRsvpStyle(status?: string): { label: string; color: string; bg: stri
 export const EventDetailContent: React.FC<EventDetailContentProps> = ({
   item,
   variant,
+  accounts,
   onCopy,
   onOpenExternal,
+  onOpenThread,
+  onEmailAttendees,
   onRsvp,
   rsvpPending = null
 }) => {
@@ -292,6 +300,16 @@ export const EventDetailContent: React.FC<EventDetailContentProps> = ({
             </div>
           </div>
         )}
+
+        {/* Zero-Cloud Meeting Prep Dossier */}
+        <MeetingPrepCard
+          item={item}
+          variant={variant}
+          accounts={accounts}
+          onOpenThread={onOpenThread}
+          onEmailAttendees={onEmailAttendees}
+          onCopy={onCopy}
+        />
       </div>
 
       {/* Right column: Calendars, Organizer, Attendees, External link */}

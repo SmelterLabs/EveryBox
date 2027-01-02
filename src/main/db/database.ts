@@ -5,6 +5,12 @@ import { mkdirSync } from 'fs'
 import { dirname, join } from 'path'
 import { performance } from 'node:perf_hooks'
 import { DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES, WalCheckpointSession } from './wal-checkpoint'
+import { isHoldTitle } from '../../../packages/shared/src/availability'
+import {
+  isHighConfidenceHoldThreadBind,
+  matchHoldBatchesForThread,
+  type FinalizeSchedulingHoldsOnSendPayload
+} from '../../../packages/shared/src/scheduling-holds'
 import type { ThreadMutationSnapshot } from '../mail/sync-manager'
 import type {
   Account,
@@ -29,6 +35,9 @@ import type {
   HabitSuggestionSample,
   ImplicitCalendarEvent,
   MailboxId,
+  MeetingPrepAttachment,
+  MeetingPrepDossier,
+  MeetingPrepSummary,
   Message,
   ParsedSearchQuery,
   Reminder,
@@ -37,6 +46,8 @@ import type {
   RemoteMutationOutboxItem,
   RemoteMutationStatus,
   ScheduledEmail,
+  SchedulingHoldBatch,
+  SchedulingHoldSlot,
   SenderPreference,
   SenderProfile,
   Snippet,
@@ -61,6 +72,11 @@ import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
 import { isRemovedFromMeeting, selfAnswerOnEvent } from '../../../packages/shared/src/invite-actions'
 import { isDiscardedDraft } from '../../../packages/shared/src/message-folder'
 import { mayActForSender } from '../../../packages/shared/src/sender-verification'
+import {
+  buildMeetingPrepDossier,
+  collectExternalAttendeeEmails,
+  extractMeetingTitleKeywords
+} from '../../../packages/shared/src/meeting-prep'
 import {
   CREATE_MESSAGE_BODIES_TABLE_SQL,
   CREATE_MESSAGES_TABLE_SQL,
@@ -1479,6 +1495,27 @@ export class GlassmailDB {
 
       CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(completed_at, due_at ASC);
 
+      CREATE TABLE IF NOT EXISTS scheduling_holds (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        thread_id TEXT,
+        draft_key TEXT,
+        sent_at INTEGER,
+        subject TEXT NOT NULL DEFAULT '',
+        recipients_json TEXT NOT NULL DEFAULT '[]',
+        title TEXT NOT NULL,
+        time_zone TEXT NOT NULL DEFAULT 'UTC',
+        secondary_time_zone TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        confirmed_event_id TEXT,
+        slots_json TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_scheduling_holds_thread ON scheduling_holds(thread_id, status);
+      CREATE INDEX IF NOT EXISTS idx_scheduling_holds_status ON scheduling_holds(status, updated_at DESC);
+
       CREATE TABLE IF NOT EXISTS thread_predrafts (
         thread_id TEXT PRIMARY KEY,
         account_id TEXT NOT NULL,
@@ -1696,6 +1733,23 @@ export class GlassmailDB {
     } catch {
       // Column already exists
     }
+    try {
+      this.db.exec(`ALTER TABLE scheduling_holds ADD COLUMN secondary_time_zone TEXT`)
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE scheduling_holds ADD COLUMN draft_key TEXT`)
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE scheduling_holds ADD COLUMN sent_at INTEGER`)
+    } catch {
+      // Column already exists
+    }
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_scheduling_holds_draft ON scheduling_holds(draft_key, status)`)
+
     try {
       this.db.exec(`ALTER TABLE accounts ADD COLUMN last_calendar_sync_at INTEGER`)
     } catch {
@@ -2873,6 +2927,7 @@ export class GlassmailDB {
     for (const table of [
       'thread_predrafts',
       'reminders',
+      'scheduling_holds',
       'offline_queue',
       'remote_mutation_outbox',
       'composer_autosaves',
@@ -3168,6 +3223,7 @@ export class GlassmailDB {
       for (const table of [
         'thread_predrafts',
         'reminders',
+        'scheduling_holds',
         'offline_queue',
         'remote_mutation_outbox',
         'composer_autosaves',
@@ -7862,6 +7918,290 @@ export class GlassmailDB {
     return row ? this.mapCalendarEventRow(row) : null
   }
 
+  getMeetingPrep(
+    eventId: string,
+    opts?: {
+      accountIds?: string[]
+      maxThreads?: number
+      maxAttachments?: number
+      maxPastMeetings?: number
+      includeAttachments?: boolean
+      includePastMeetings?: boolean
+      prefetchedPastEvents?: CalendarEvent[]
+    }
+  ): MeetingPrepDossier | null {
+    const event = this.getCalendarEventById(eventId)
+    if (!event) return null
+    const allAccounts = this.listAccounts()
+    const ownEmails = allAccounts.map((a) => a.email)
+    const scopedAccountIds =
+      opts?.accountIds && opts.accountIds.length > 0 ? opts.accountIds : undefined
+    if (scopedAccountIds && !scopedAccountIds.includes(event.accountId)) {
+      return null
+    }
+
+    const attendeeEmails = collectExternalAttendeeEmails(event, ownEmails)
+    const keywords = attendeeEmails.length === 0 ? extractMeetingTitleKeywords(event.title) : []
+
+    const accountClause = scopedAccountIds
+      ? `AND t.account_id IN (${scopedAccountIds.map(() => '?').join(',')})`
+      : ''
+    const accountParams: string[] = scopedAccountIds ? [...scopedAccountIds] : []
+
+    const ftsPhrase = (raw: string): string | null => {
+      const cleaned = raw.replace(/["*]+/g, ' ').replace(/\s+/g, ' ').trim()
+      if (!cleaned || !/[\p{L}\p{N}]/u.test(cleaned)) return null
+      return `"${cleaned}"`
+    }
+    const hasFts = Boolean(this.stmt('SELECT 1 FROM messages_fts LIMIT 1').get())
+
+    let candidateThreads: ThreadSummary[] = []
+    if (attendeeEmails.length > 0) {
+      const limitedEmails = attendeeEmails.slice(0, 16)
+      let usedFts = false
+      if (hasFts) {
+        const ftsTerms = limitedEmails.map(ftsPhrase).filter((t): t is string => Boolean(t))
+        if (ftsTerms.length > 0) {
+          try {
+            const ftsAccountClause = scopedAccountIds
+              ? `AND account_id IN (${scopedAccountIds.map(() => '?').join(',')})`
+              : ''
+            const rows = this.db
+              .prepare(`
+                SELECT t.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
+                FROM threads t
+                JOIN accounts a ON a.id = t.account_id
+                WHERE t.id IN (
+                  SELECT thread_id
+                  FROM messages_fts
+                  WHERE messages_fts MATCH ?
+                    ${ftsAccountClause}
+                )
+                  AND t.folder_role NOT IN ('trash', 'junk', 'drafts')
+                  ${accountClause}
+                ORDER BY t.last_message_at DESC
+                LIMIT 160
+              `)
+              .all(
+                `{sender recipients} : (${ftsTerms.join(' OR ')})`,
+                ...accountParams,
+                ...accountParams
+              ) as Record<string, unknown>[]
+            candidateThreads = rows.map((r) => this.mapThreadSummary(r))
+            usedFts = true
+          } catch {
+            usedFts = false
+          }
+        }
+      }
+      if (!usedFts) {
+        const emailPreds = limitedEmails.map(
+          () => '(LOWER(t.participants_json) LIKE ? OR LOWER(t.latest_from_json) LIKE ?)'
+        )
+        const emailParams: string[] = []
+        for (const email of limitedEmails) {
+          const like = `%${email}%`
+          emailParams.push(like, like)
+        }
+        const rows = this.db
+          .prepare(`
+            SELECT t.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
+            FROM threads t
+            JOIN accounts a ON a.id = t.account_id
+            WHERE t.folder_role NOT IN ('trash', 'junk', 'drafts')
+              ${accountClause}
+              AND (${emailPreds.join(' OR ')})
+            ORDER BY t.last_message_at DESC
+            LIMIT 160
+          `)
+          .all(...accountParams, ...emailParams) as Record<string, unknown>[]
+        candidateThreads = rows.map((r) => this.mapThreadSummary(r))
+      }
+    } else if (keywords.length > 0) {
+      let usedFts = false
+      if (hasFts) {
+        const ftsTerms = keywords.map(ftsPhrase).filter((t): t is string => Boolean(t))
+        if (ftsTerms.length > 0) {
+          try {
+            const ftsAccountClause = scopedAccountIds
+              ? `AND account_id IN (${scopedAccountIds.map(() => '?').join(',')})`
+              : ''
+            const rows = this.db
+              .prepare(`
+                SELECT t.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
+                FROM threads t
+                JOIN accounts a ON a.id = t.account_id
+                WHERE t.id IN (
+                  SELECT thread_id
+                  FROM messages_fts
+                  WHERE messages_fts MATCH ?
+                    ${ftsAccountClause}
+                )
+                  AND t.folder_role NOT IN ('trash', 'junk', 'drafts')
+                  ${accountClause}
+                ORDER BY t.last_message_at DESC
+                LIMIT 120
+              `)
+              .all(
+                `{subject body_text} : (${ftsTerms.join(' OR ')})`,
+                ...accountParams,
+                ...accountParams
+              ) as Record<string, unknown>[]
+            candidateThreads = rows.map((r) => this.mapThreadSummary(r))
+            usedFts = true
+          } catch {
+            usedFts = false
+          }
+        }
+      }
+      if (!usedFts) {
+        const kwPreds = keywords.map(() => '(LOWER(t.subject) LIKE ? OR LOWER(t.snippet) LIKE ?)')
+        const kwParams: string[] = []
+        for (const kw of keywords) {
+          const like = `%${kw}%`
+          kwParams.push(like, like)
+        }
+        const rows = this.db
+          .prepare(`
+            SELECT t.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
+            FROM threads t
+            JOIN accounts a ON a.id = t.account_id
+            WHERE t.folder_role NOT IN ('trash', 'junk', 'drafts')
+              ${accountClause}
+              AND (${kwPreds.join(' OR ')})
+            ORDER BY t.last_message_at DESC
+            LIMIT 120
+          `)
+          .all(...accountParams, ...kwParams) as Record<string, unknown>[]
+        candidateThreads = rows.map((r) => this.mapThreadSummary(r))
+      }
+    }
+
+    let candidateAttachments: MeetingPrepAttachment[] = []
+    if (opts?.includeAttachments !== false && candidateThreads.length > 0) {
+      const threadIds = candidateThreads.slice(0, 60).map((t) => t.id)
+      const ph = threadIds.map(() => '?').join(',')
+      const attRows = this.db
+        .prepare(`
+          SELECT
+            att.id, att.message_id, att.filename, att.mime_type, att.size,
+            att.local_path, att.remote_attachment_id,
+            m.thread_id, m.account_id, m.date, m.from_json, m.remote_id AS remote_message_id,
+            m.folder_role, m.folder_name,
+            t.subject AS thread_subject,
+            a.color AS account_color
+          FROM attachments att
+          JOIN messages m ON m.id = att.message_id
+          JOIN threads t ON t.id = m.thread_id
+          JOIN accounts a ON a.id = m.account_id
+          WHERE m.thread_id IN (${ph})
+            AND COALESCE(att.is_inline, 0) = 0
+            AND COALESCE(m.is_draft, 0) = 0
+            AND m.folder_role NOT IN ('trash', 'junk', 'drafts')
+          ORDER BY m.date DESC
+          LIMIT 60
+        `)
+        .all(...threadIds) as Record<string, unknown>[]
+      candidateAttachments = attRows.map((r) => {
+        let senderName = ''
+        let senderEmail = ''
+        try {
+          const parsed = JSON.parse(String(r.from_json || '{}')) as { name?: string; email?: string }
+          senderName = String(parsed.name || '')
+          senderEmail = String(parsed.email || '')
+        } catch {
+          // ignore malformed json
+        }
+        return {
+          id: String(r.id),
+          messageId: String(r.message_id),
+          threadId: String(r.thread_id),
+          accountId: String(r.account_id),
+          accountColor: String(r.account_color || '#3B82F6'),
+          filename: String(r.filename || 'Attachment'),
+          mimeType: String(r.mime_type || 'application/octet-stream'),
+          size: Number(r.size || 0),
+          date: Number(r.date || 0),
+          senderEmail,
+          senderName,
+          threadSubject: String(r.thread_subject || '(No subject)'),
+          localPath: r.local_path ? String(r.local_path) : undefined,
+          remoteMessageId: r.remote_message_id ? String(r.remote_message_id) : undefined,
+          remoteAttachmentId: r.remote_attachment_id ? String(r.remote_attachment_id) : undefined,
+          folderRole: (r.folder_role as Folder['role']) || undefined,
+          folderName: r.folder_name ? String(r.folder_name) : undefined
+        }
+      })
+    }
+
+    const pastStart = event.startAt - 180 * 86_400_000
+    let pastEvents: CalendarEvent[] = []
+    if (opts?.includePastMeetings !== false) {
+      const rawPast =
+        opts?.prefetchedPastEvents !== undefined
+          ? opts.prefetchedPastEvents
+          : this.listCalendarEvents(pastStart, event.startAt - 1, scopedAccountIds)
+      pastEvents = rawPast.filter(
+        (e) => e.id !== event.id && e.startAt >= pastStart && e.startAt < event.startAt
+      )
+    }
+
+    return buildMeetingPrepDossier({
+      event,
+      ownAccountEmails: ownEmails,
+      candidateThreads,
+      candidateAttachments,
+      candidatePastEvents: pastEvents,
+      maxThreads: opts?.maxThreads,
+      maxAttachments: opts?.maxAttachments,
+      maxPastMeetings: opts?.maxPastMeetings
+    })
+  }
+
+  getMeetingPrepSummaries(
+    eventIds: string[],
+    accountIds?: string[]
+  ): Record<string, MeetingPrepSummary> {
+    const out: Record<string, MeetingPrepSummary> = {}
+    const limitedIds = eventIds.slice(0, 12)
+    const scopedAccountIds = accountIds && accountIds.length > 0 ? accountIds : undefined
+    // Single batched calendar scan for the whole TodayBrief strip instead of repeating per event
+    let minStart = Number.POSITIVE_INFINITY
+    let maxStart = Number.NEGATIVE_INFINITY
+    for (const id of limitedIds) {
+      const ev = this.getCalendarEventById(id)
+      if (!ev) continue
+      if (ev.startAt < minStart) minStart = ev.startAt
+      if (ev.startAt > maxStart) maxStart = ev.startAt
+    }
+    const sharedPastEvents =
+      Number.isFinite(minStart) && Number.isFinite(maxStart)
+        ? this.listCalendarEvents(minStart - 180 * 86_400_000, maxStart - 1, scopedAccountIds)
+        : []
+    for (const id of limitedIds) {
+      const dossier = this.getMeetingPrep(id, {
+        accountIds: scopedAccountIds,
+        maxThreads: 4,
+        maxAttachments: 0,
+        maxPastMeetings: 2,
+        includeAttachments: false,
+        prefetchedPastEvents: sharedPastEvents
+      })
+      if (dossier) {
+        out[id] = {
+          eventId: dossier.eventId,
+          threadCount: dossier.threadCount,
+          unreadCount: dossier.unreadCount,
+          waitingOnYouCount: dossier.waitingOnYouCount,
+          attachmentCount: dossier.attachmentCount,
+          pastMeetingCount: dossier.pastMeetingCount,
+          summaryLine: dossier.summaryLine
+        }
+      }
+    }
+    return out
+  }
+
   findCalendarEventForInvite(
     accountId: string,
     uid?: string,
@@ -9173,6 +9513,324 @@ export class GlassmailDB {
       notifiedAt: r.notified_at ? Number(r.notified_at) : null,
       createdAt: Number(r.created_at)
     }
+  }
+
+  // ---- Scheduling Hold Batches ----
+  private mapSchedulingHoldBatch(r: Record<string, unknown>): SchedulingHoldBatch {
+    let recipients: string[] = []
+    let slots: SchedulingHoldSlot[] = []
+    try {
+      const parsed = JSON.parse(String(r.recipients_json || '[]'))
+      if (Array.isArray(parsed)) recipients = parsed.filter((v): v is string => typeof v === 'string')
+    } catch {
+      recipients = []
+    }
+    try {
+      const parsed = JSON.parse(String(r.slots_json || '[]'))
+      if (Array.isArray(parsed)) {
+        slots = parsed
+          .filter((s): s is SchedulingHoldSlot => Boolean(s && typeof s === 'object' && typeof s.eventId === 'string'))
+          .map((s) => ({
+            eventId: s.eventId,
+            startAt: Number(s.startAt),
+            endAt: Number(s.endAt),
+            status: s.status === 'confirmed' || s.status === 'released' ? s.status : 'held'
+          }))
+      }
+    } catch {
+      slots = []
+    }
+    const rawStatus = String(r.status || 'active')
+    const status: SchedulingHoldBatch['status'] =
+      rawStatus === 'confirmed' || rawStatus === 'released' ? rawStatus : 'active'
+    return {
+      id: String(r.id),
+      accountId: String(r.account_id),
+      threadId: r.thread_id ? String(r.thread_id) : null,
+      draftKey: r.draft_key ? String(r.draft_key) : null,
+      sentAt: typeof r.sent_at === 'number' && Number.isFinite(r.sent_at) ? r.sent_at : null,
+      subject: String(r.subject || ''),
+      recipients,
+      title: String(r.title || ''),
+      timeZone: String(r.time_zone || 'UTC'),
+      secondaryTimeZone: r.secondary_time_zone ? String(r.secondary_time_zone) : null,
+      status,
+      confirmedEventId: r.confirmed_event_id ? String(r.confirmed_event_id) : null,
+      slots,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at)
+    }
+  }
+
+  createSchedulingHoldBatch(batch: SchedulingHoldBatch): SchedulingHoldBatch {
+    this.db
+      .prepare(`
+        INSERT INTO scheduling_holds (
+          id, account_id, thread_id, draft_key, sent_at, subject, recipients_json, title,
+          time_zone, secondary_time_zone, status, confirmed_event_id, slots_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        batch.id,
+        batch.accountId,
+        batch.threadId || null,
+        batch.draftKey || null,
+        typeof batch.sentAt === 'number' && Number.isFinite(batch.sentAt) ? batch.sentAt : null,
+        batch.subject || '',
+        JSON.stringify(batch.recipients || []),
+        batch.title,
+        batch.timeZone || 'UTC',
+        batch.secondaryTimeZone || null,
+        batch.status,
+        batch.confirmedEventId || null,
+        JSON.stringify(batch.slots || []),
+        batch.createdAt,
+        batch.updatedAt
+      )
+    return batch
+  }
+
+  getSchedulingHoldBatch(id: string): SchedulingHoldBatch | null {
+    const row = this.db.prepare('SELECT * FROM scheduling_holds WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined
+    return row ? this.mapSchedulingHoldBatch(row) : null
+  }
+
+  listActiveSchedulingHoldBatches(accountIds?: string[]): SchedulingHoldBatch[] {
+    let rows: Record<string, unknown>[]
+    if (accountIds && accountIds.length > 0) {
+      const ph = accountIds.map(() => '?').join(',')
+      rows = this.db
+        .prepare(
+          `SELECT * FROM scheduling_holds WHERE status = 'active' AND account_id IN (${ph}) ORDER BY created_at DESC LIMIT 100`
+        )
+        .all(...accountIds) as Record<string, unknown>[]
+    } else {
+      rows = this.db
+        .prepare("SELECT * FROM scheduling_holds WHERE status = 'active' ORDER BY created_at DESC LIMIT 100")
+        .all() as Record<string, unknown>[]
+    }
+    return rows.map((r) => this.mapSchedulingHoldBatch(r))
+  }
+
+  updateSchedulingHoldBatch(
+    id: string,
+    patch: {
+      status?: SchedulingHoldBatch['status']
+      confirmedEventId?: string | null
+      slots?: SchedulingHoldSlot[]
+      threadId?: string | null
+      draftKey?: string | null
+      sentAt?: number | null
+      subject?: string
+      recipients?: string[]
+      title?: string
+    }
+  ): SchedulingHoldBatch | null {
+    const existing = this.getSchedulingHoldBatch(id)
+    if (!existing) return null
+    const updated: SchedulingHoldBatch = {
+      ...existing,
+      status: patch.status ?? existing.status,
+      confirmedEventId: patch.confirmedEventId !== undefined ? patch.confirmedEventId : existing.confirmedEventId,
+      slots: patch.slots ?? existing.slots,
+      threadId: patch.threadId !== undefined ? patch.threadId : existing.threadId,
+      draftKey: patch.draftKey !== undefined ? patch.draftKey : existing.draftKey,
+      sentAt: patch.sentAt !== undefined ? patch.sentAt : existing.sentAt,
+      subject: patch.subject !== undefined ? patch.subject : existing.subject,
+      recipients: patch.recipients !== undefined ? patch.recipients : existing.recipients,
+      title: patch.title !== undefined ? patch.title : existing.title,
+      updatedAt: Date.now()
+    }
+    this.db
+      .prepare(`
+        UPDATE scheduling_holds
+        SET thread_id = ?, draft_key = ?, sent_at = ?, subject = ?, recipients_json = ?, title = ?,
+            status = ?, confirmed_event_id = ?, slots_json = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        updated.threadId || null,
+        updated.draftKey || null,
+        typeof updated.sentAt === 'number' && Number.isFinite(updated.sentAt) ? updated.sentAt : null,
+        updated.subject || '',
+        JSON.stringify(updated.recipients || []),
+        updated.title,
+        updated.status,
+        updated.confirmedEventId || null,
+        JSON.stringify(updated.slots),
+        updated.updatedAt,
+        id
+      )
+    return updated
+  }
+
+  private reconcileSchedulingHoldBatch(
+    batch: SchedulingHoldBatch,
+    bindThreadId?: string | null
+  ): SchedulingHoldBatch | null {
+    let changed = false
+    const nextSlots = batch.slots.map((slot) => {
+      if (slot.status !== 'held') return slot
+      const ev = this.getCalendarEventById(slot.eventId)
+      if (!ev || ev.status === 'cancelled') {
+        changed = true
+        return { ...slot, status: 'released' as const }
+      }
+      if (ev.title !== batch.title && !isHoldTitle(ev.title)) {
+        changed = true
+        return { ...slot, status: 'confirmed' as const }
+      }
+      return slot
+    })
+    const hasLiveHeld = nextSlots.some((s) => s.status === 'held')
+    const nextStatus: SchedulingHoldBatch['status'] = hasLiveHeld
+      ? 'active'
+      : nextSlots.some((s) => s.status === 'confirmed')
+        ? 'confirmed'
+        : 'released'
+    const shouldBindThread = Boolean(bindThreadId && !batch.threadId)
+    if (changed || shouldBindThread) {
+      const updated = this.updateSchedulingHoldBatch(batch.id, {
+        threadId: shouldBindThread ? bindThreadId! : batch.threadId,
+        slots: nextSlots,
+        status: nextStatus
+      })
+      return updated && hasLiveHeld ? updated : null
+    }
+    return hasLiveHeld ? batch : null
+  }
+
+  listActiveReconciledSchedulingHolds(accountIds?: string[]): SchedulingHoldBatch[] {
+    const batches = this.listActiveSchedulingHoldBatches(accountIds)
+    const live: SchedulingHoldBatch[] = []
+    for (const batch of batches) {
+      if (batch.draftKey && !batch.sentAt) continue
+      const reconciled = this.reconcileSchedulingHoldBatch(batch)
+      if (reconciled) live.push(reconciled)
+    }
+    return live
+  }
+
+  listSchedulingHoldsByDraftKey(draftKey: string, accountId?: string): SchedulingHoldBatch[] {
+    const cleanKey = draftKey.trim()
+    if (!cleanKey) return []
+    const rows = accountId
+      ? (this.db
+          .prepare("SELECT * FROM scheduling_holds WHERE status = 'active' AND draft_key = ? AND account_id = ? AND sent_at IS NULL ORDER BY created_at ASC LIMIT 20")
+          .all(cleanKey, accountId) as Record<string, unknown>[])
+      : (this.db
+          .prepare("SELECT * FROM scheduling_holds WHERE status = 'active' AND draft_key = ? AND sent_at IS NULL ORDER BY created_at ASC LIMIT 20")
+          .all(cleanKey) as Record<string, unknown>[])
+    const live: SchedulingHoldBatch[] = []
+    for (const row of rows) {
+      const reconciled = this.reconcileSchedulingHoldBatch(this.mapSchedulingHoldBatch(row))
+      if (reconciled) live.push(reconciled)
+    }
+    return live
+  }
+
+  rebindDraftSchedulingHolds(
+    batchIds: string[],
+    accountId: string,
+    nextDraftKey: string,
+    subject?: string,
+    recipients?: string[]
+  ): number {
+    const cleanKey = nextDraftKey.trim()
+    if (!cleanKey || batchIds.length === 0) return 0
+    const cleanRecipients = Array.isArray(recipients)
+      ? Array.from(new Set(recipients.map((r) => r.trim().toLowerCase()).filter(Boolean)))
+      : undefined
+    let updatedCount = 0
+    for (const id of batchIds.slice(0, 20)) {
+      const existing = this.getSchedulingHoldBatch(id)
+      if (!existing || existing.accountId !== accountId || existing.status !== 'active' || existing.sentAt) continue
+      const res = this.updateSchedulingHoldBatch(id, {
+        draftKey: cleanKey,
+        ...(subject !== undefined ? { subject: subject.trim() } : {}),
+        ...(cleanRecipients && cleanRecipients.length > 0 ? { recipients: cleanRecipients } : {})
+      })
+      if (res) updatedCount += 1
+    }
+    return updatedCount
+  }
+
+  finalizeSchedulingHoldsOnSend(payload: FinalizeSchedulingHoldsOnSendPayload): number {
+    const ids = Array.isArray(payload.batchIds) ? payload.batchIds.slice(0, 20) : []
+    if (ids.length === 0) return 0
+    const cleanRecipients = Array.isArray(payload.recipients)
+      ? Array.from(new Set(payload.recipients.map((r) => r.trim().toLowerCase()).filter(Boolean)))
+      : undefined
+    const sentAt = typeof payload.sentAt === 'number' && Number.isFinite(payload.sentAt) ? payload.sentAt : Date.now()
+    const cleanSubject = typeof payload.subject === 'string' ? payload.subject.trim() : undefined
+    let updatedCount = 0
+    for (const id of ids) {
+      const existing = this.getSchedulingHoldBatch(id)
+      if (!existing || existing.status !== 'active' || existing.sentAt) continue
+      if (payload.accountId && existing.accountId !== payload.accountId) continue
+      const res = this.updateSchedulingHoldBatch(id, {
+        threadId: payload.threadId || existing.threadId || null,
+        draftKey: null,
+        sentAt,
+        ...(cleanSubject !== undefined ? { subject: cleanSubject } : {}),
+        ...(cleanRecipients && cleanRecipients.length > 0 ? { recipients: cleanRecipients } : {})
+      })
+      if (res) updatedCount += 1
+    }
+    return updatedCount
+  }
+
+  listSchedulingHoldsForThread(threadId: string): SchedulingHoldBatch[] {
+    const thread = this.getThreadMetadata(threadId)
+    if (!thread) return []
+    const ownEmails = new Set(
+      this.listAccounts()
+        .map((a) => a.email.trim().toLowerCase())
+        .filter(Boolean)
+    )
+    const participantEmails = new Set<string>()
+    for (const p of thread.participants || []) {
+      if (p.email) participantEmails.add(p.email)
+    }
+    const outboundMessageDates: number[] = []
+    let latestNonDraftDate = 0
+    for (const m of thread.messages || []) {
+      if (m.from?.email) participantEmails.add(m.from.email)
+      for (const p of m.to || []) if (p.email) participantEmails.add(p.email)
+      for (const p of m.cc || []) if (p.email) participantEmails.add(p.email)
+      if (!m.isDraft) {
+        if (m.date > latestNonDraftDate) latestNonDraftDate = m.date
+        const fromLower = (m.from?.email || '').trim().toLowerCase()
+        if (m.isSent || (fromLower && ownEmails.has(fromLower))) {
+          outboundMessageDates.push(m.date)
+        }
+      }
+    }
+    const activeRows = this.db
+      .prepare(
+        "SELECT * FROM scheduling_holds WHERE status = 'active' AND (account_id = ? OR thread_id = ?) ORDER BY created_at DESC LIMIT 100"
+      )
+      .all(thread.accountId, thread.id) as Record<string, unknown>[]
+    const active = activeRows.map((r) => this.mapSchedulingHoldBatch(r))
+    const target = {
+      threadId: thread.id,
+      accountId: thread.accountId,
+      subject: thread.subject || '',
+      participantEmails: Array.from(participantEmails),
+      lastMessageAt: latestNonDraftDate || thread.lastMessageAt,
+      outboundMessageDates
+    }
+    const matched = matchHoldBatchesForThread(active, target)
+
+    const liveBatches: SchedulingHoldBatch[] = []
+    for (const batch of matched) {
+      const bindThreadId = isHighConfidenceHoldThreadBind(batch, target) ? thread.id : null
+      const reconciled = this.reconcileSchedulingHoldBatch(batch, bindThreadId)
+      if (reconciled) liveBatches.push(reconciled)
+    }
+    return liveBatches
   }
 
   // ---- AI Thread Pre-Drafts ----
@@ -10751,6 +11409,14 @@ export class GlassmailDB {
         )
         .get(accountId, threadId)
     )
+  }
+
+  /** Returns the thread_id owning an open draft message, or null when not present. */
+  getDraftThreadIdByRemoteId(accountId: string, remoteId: string): string | null {
+    const row = this.db
+      .prepare("SELECT thread_id FROM messages WHERE account_id = ? AND remote_id = ? AND is_draft = 1 AND folder_role NOT IN ('trash', 'junk') LIMIT 1")
+      .get(accountId, remoteId) as { thread_id?: string } | undefined
+    return row?.thread_id ? String(row.thread_id) : null
   }
 
   /**

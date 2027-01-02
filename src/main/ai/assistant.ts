@@ -1,4 +1,5 @@
 import { DEFAULT_WORKING_HOURS, calendarLocale, daysIntoWeek, firstDayOfWeek } from '../../shared/region'
+import { computeFreeWindows } from '../../../packages/shared/src/availability'
 import { randomUUID } from 'crypto'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
@@ -326,66 +327,28 @@ export function computeFreeSlots(
   workingHours: WorkingHours = DEFAULT_WORKING_HOURS
 ): { startAt: number; endAt: number; label: string }[] {
   const durationMs = Math.max(15, Math.min(480, Math.round(durationMinutes))) * 60_000
-  const effectiveStart = Math.max(rangeStartAt, Math.ceil(nowMs / (15 * 60_000)) * 15 * 60_000)
-  if (effectiveStart + durationMs > rangeEndAt) return []
-
-  // Collect merged busy intervals (skip cancelled and all-day events)
-  const rawBusy = events
-    .filter((e) => e.status !== 'cancelled' && !e.allDay && typeof e.startAt === 'number' && typeof e.endAt === 'number' && e.endAt > e.startAt)
-    .map((e) => ({ start: e.startAt, end: e.endAt }))
-    .sort((a, b) => a.start - b.start)
-
-  const busy: { start: number; end: number }[] = []
-  for (const b of rawBusy) {
-    const last = busy[busy.length - 1]
-    if (last && b.start <= last.end) {
-      last.end = Math.max(last.end, b.end)
-    } else {
-      busy.push({ ...b })
-    }
-  }
-
-  const startDay = new Date(effectiveStart)
-  const endDay = new Date(rangeEndAt)
-  const spanDays = Math.min(31, Math.max(1, Math.ceil((endOfDay(endDay) - startOfDay(startDay)) / 86400_000)))
-  // Someone asking about one or two days means those days, even when they are days off
-  const allowDaysOff = spanDays <= 2
-
+  const dayWindows = computeFreeWindows(events, {
+    rangeStartAt,
+    rangeEndAt,
+    durationMinutes,
+    nowMs,
+    workingHours
+  })
   const slots: { startAt: number; endAt: number; label: string }[] = []
-  for (let d = 0; d < spanDays && slots.length < maxSlots; d++) {
-    const day = new Date(startDay.getFullYear(), startDay.getMonth(), startDay.getDate() + d)
-    if (!allowDaysOff && !workingHours.days.includes(day.getDay())) continue
-
-    const workStart = Math.max(effectiveStart, new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, workingHours.startMinute).getTime())
-    const workEnd = Math.min(rangeEndAt, new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, workingHours.endMinute).getTime())
-    if (workStart + durationMs > workEnd) continue
-
-    let cursor = workStart
-    for (const b of busy) {
-      if (b.end <= cursor) continue
-      if (b.start >= workEnd) break
-      if (b.start - cursor >= durationMs) {
-        const slotEnd = cursor + durationMs
+  for (const day of dayWindows) {
+    for (const w of day.windows) {
+      if (slots.length >= maxSlots) break
+      if (w.endAt - w.startAt >= durationMs) {
+        const slotEnd = w.startAt + durationMs
         slots.push({
-          startAt: cursor,
+          startAt: w.startAt,
           endAt: slotEnd,
-          label: `${fmtShortDate(cursor)}, ${fmtTimeOnly(cursor)} – ${fmtTimeOnly(slotEnd)}`
+          label: `${fmtShortDate(w.startAt)}, ${fmtTimeOnly(w.startAt)} – ${fmtTimeOnly(slotEnd)}`
         })
-        if (slots.length >= maxSlots) break
       }
-      cursor = Math.max(cursor, b.end)
     }
-
-    if (slots.length < maxSlots && workEnd - cursor >= durationMs) {
-      const slotEnd = cursor + durationMs
-      slots.push({
-        startAt: cursor,
-        endAt: slotEnd,
-        label: `${fmtShortDate(cursor)}, ${fmtTimeOnly(cursor)} – ${fmtTimeOnly(slotEnd)}`
-      })
-    }
+    if (slots.length >= maxSlots) break
   }
-
   return slots
 }
 

@@ -40,6 +40,7 @@ import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { MessageFolderPill } from '../MessageFolderPill'
+import { SchedulingHoldsBanner } from '../SchedulingHoldsBanner'
 import { isOpenDraft, latestMessageIndex } from '../../utils/messageFolder'
 import { openThreadRow } from '../../utils/savedDraft'
 import { DraftSendControls } from '../DraftSendControls'
@@ -378,6 +379,7 @@ export const OutlookClassicShell: React.FC<{
     setReadThreads,
     triggerSync,
     refreshAll,
+    refreshTodayEvents,
     saveSettings,
     showToast,
     storePreDraft,
@@ -435,6 +437,7 @@ export const OutlookClassicShell: React.FC<{
       setReadThreads: s.setReadThreads,
       triggerSync: s.triggerSync,
       refreshAll: s.refreshAll,
+      refreshTodayEvents: s.refreshTodayEvents,
       saveSettings: s.saveSettings,
       showToast: s.showToast,
       storePreDraft: s.selectedThread
@@ -2110,6 +2113,13 @@ export const OutlookClassicShell: React.FC<{
                             />
                           </div>
                         ) : null}
+
+                        <SchedulingHoldsBanner
+                          thread={selectedThread}
+                          accounts={accounts}
+                          showToast={showToast}
+                          onChanged={() => void refreshTodayEvents()}
+                        />
 
                         {selectedThread.scamWarning && (
                           <div

@@ -23,6 +23,8 @@ export interface BlockingOverlayState {
 
 /** Conflict-free Composer snippet shortcut (replaces Alt+Ctrl+S which collides with AltGr / dictation). */
 export const COMPOSER_SNIPPET_SHORTCUT = 'Mod+Shift+S'
+/** Conflict-free Composer share-availability shortcut. */
+export const COMPOSER_AVAILABILITY_SHORTCUT = 'Mod+Shift+T'
 
 export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
   {

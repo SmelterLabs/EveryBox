@@ -77,7 +77,11 @@ export function parseSendEmailPayload(raw: unknown): SendEmailPayload {
     draftThreadId: optionalText(p.draftThreadId, 'Draft thread'),
     draftRemoteId: optionalText(p.draftRemoteId, 'Draft id'),
     attachments: p.attachments === undefined ? undefined : (p.attachments as unknown[]).map(attachment),
-    scheduleAt: p.scheduleAt as number | undefined
+    scheduleAt: p.scheduleAt as number | undefined,
+    schedulingHoldBatchIds:
+      p.schedulingHoldBatchIds === undefined
+        ? undefined
+        : textList(p.schedulingHoldBatchIds, 'Scheduling hold batches').slice(0, 20)
   }
 }
 

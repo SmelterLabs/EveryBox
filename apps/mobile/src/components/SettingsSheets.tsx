@@ -294,10 +294,22 @@ export const ScheduledMessagesSheet: React.FC<{
               if (item.held === 'device') {
                 if (!cancelLocalScheduledSend(item.id)) throw new Error('It has already been sent.')
                 discardPickedFiles(item.files)
+                const { useWorkflowStore } = await import('../store/useWorkflowStore')
+                const scheduledHolds = useWorkflowStore
+                  .getState()
+                  .listDraftSchedulingHolds(`scheduled:${item.id}`, item.accountId)
+                if (scheduledHolds.length > 0) {
+                  await Promise.allSettled(
+                    scheduledHolds.map((b) => useWorkflowStore.getState().releaseSchedulingHolds(b.id))
+                  )
+                }
               } else {
                 const account = listAccounts().find((a) => a.id === item.accountId)
                 if (!account) throw new Error('That account is no longer on this device.')
                 await cancelCompanionScheduled(account, item.id)
+                const { useWorkflowStore } = await import('../store/useWorkflowStore')
+                void useWorkflowStore.getState().refreshFromDesktop()
+                void useMobileStore.getState().triggerCalendarSync()
               }
               void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
             } catch (err) {

@@ -1544,7 +1544,9 @@ function registerIpc(): void {
     return { ok: true }
   })
 
-  ipcMain.handle('mail:delete-permanently', async (event, threadIds: string[]) => {
+  ipcMain.handle(
+    'mail:delete-permanently',
+    async (event, threadIds: string[], opts?: { preserveSchedulingHolds?: boolean }) => {
     const plan = planPermanentDelete(
       threadIds
         .map((tid) => db.getThreadMetadata(tid, { includeDuplicates: true }))
@@ -1582,6 +1584,19 @@ function registerIpc(): void {
           folderName: m.folderName
         }))
       }))
+    const draftHoldIdsToRelease: string[] = []
+    if (!opts?.preserveSchedulingHolds) {
+      const seenHoldIds = new Set<string>()
+      for (const d of details) {
+        if (d.folderRole !== 'drafts' && !d.messages.every((m) => m.isDraft)) continue
+        for (const b of db.listSchedulingHoldsByDraftKey(`draft:${d.id}`, d.accountId)) {
+          if (!seenHoldIds.has(b.id)) {
+            seenHoldIds.add(b.id)
+            draftHoldIdsToRelease.push(b.id)
+          }
+        }
+      }
+    }
     db.runTransaction(() => {
       snapshots.push(...db.deleteMessagesInFolder(idsIn('trash'), 'trash'), ...db.deleteMessagesInFolder(idsIn('junk'), 'junk'))
       db.deleteThreadsPermanently(wholeThreads.map((d) => d.id))
@@ -1589,6 +1604,11 @@ function registerIpc(): void {
         db.clearDraftAttachmentPaths(`draft:${d.id}`)
       }
     })
+    if (draftHoldIdsToRelease.length > 0) {
+      void Promise.allSettled(draftHoldIdsToRelease.map((id) => calendarManager.releaseSchedulingHolds(id))).then(() => {
+        broadcastDataUpdated(['calendar', 'threads'])
+      })
+    }
     broadcastDataUpdated(['threads', 'counts'])
     void syncManager.syncThreadMutationToRemote(
       snapshots.map((s) => s.threadId),
@@ -1758,6 +1778,40 @@ function registerIpc(): void {
       if (payload.draftThreadId) {
         db.clearDraftAttachmentPaths(`draft:${payload.draftThreadId}`, safePayload.accountId)
       }
+      const holdIdSet = new Set<string>(payload.schedulingHoldBatchIds || [])
+      if (payload.draftThreadId) {
+        for (const b of db.listSchedulingHoldsByDraftKey(`draft:${payload.draftThreadId}`, safePayload.accountId)) {
+          holdIdSet.add(b.id)
+        }
+      }
+      if (payload.threadId && payload.draftRemoteId) {
+        for (const b of db.listSchedulingHoldsByDraftKey(`reply:${payload.threadId}`, safePayload.accountId)) {
+          holdIdSet.add(b.id)
+        }
+      }
+      const holdBatchIds = Array.from(holdIdSet)
+      if (holdBatchIds.length > 0) {
+        if (res.scheduledId) {
+          const rebound = db.rebindDraftSchedulingHolds(
+            holdBatchIds,
+            safePayload.accountId,
+            `scheduled:${res.scheduledId}`,
+            safePayload.subject,
+            [...safePayload.to, ...(safePayload.cc || [])]
+          )
+          if (rebound > 0) broadcastDataUpdated(['calendar', 'threads'])
+        } else {
+          const updatedHolds = db.finalizeSchedulingHoldsOnSend({
+            batchIds: holdBatchIds,
+            accountId: safePayload.accountId,
+            threadId: payload.threadId || null,
+            subject: safePayload.subject,
+            recipients: [...safePayload.to, ...(safePayload.cc || [])],
+            sentAt: Date.now()
+          })
+          if (updatedHolds > 0) broadcastDataUpdated(['calendar', 'threads'])
+        }
+      }
     }
     if (res.ok && payload.threadId) {
       const preDraft = db.getPreDraft(payload.threadId)
@@ -1769,8 +1823,32 @@ function registerIpc(): void {
     }
     return res
   })
-  ipcMain.handle('mail:discard-draft', (_, accountId: string, draftRemoteId: string) =>
-    syncManager.discardDraft(String(accountId), String(draftRemoteId))
+  ipcMain.handle(
+    'mail:discard-draft',
+    async (_, accountId: string, draftRemoteId: string, opts?: { preserveSchedulingHolds?: boolean }) => {
+      const acct = String(accountId)
+      const remote = String(draftRemoteId)
+      const draftThreadId = !opts?.preserveSchedulingHolds ? db.getDraftThreadIdByRemoteId(acct, remote) : null
+      const res = await syncManager.discardDraft(acct, remote)
+      if (res.ok && draftThreadId) {
+        const seen = new Set<string>()
+        const toRelease: string[] = []
+        for (const key of [`draft:${draftThreadId}`, `reply:${draftThreadId}`]) {
+          for (const b of db.listSchedulingHoldsByDraftKey(key, acct)) {
+            if (!seen.has(b.id)) {
+              seen.add(b.id)
+              toRelease.push(b.id)
+            }
+          }
+        }
+        if (toRelease.length > 0) {
+          void Promise.allSettled(toRelease.map((id) => calendarManager.releaseSchedulingHolds(id))).then(() => {
+            broadcastDataUpdated(['calendar', 'threads'])
+          })
+        }
+      }
+      return res
+    }
   )
   ipcMain.handle('mail:save-draft', async (_, rawPayload: unknown) => {
     const payload = parseSendEmailPayload(rawPayload)
@@ -1941,6 +2019,16 @@ function registerIpc(): void {
       .map((a) => a.localPath)
       .filter((p): p is string => Boolean(p))
     db.replaceDraftAttachmentPaths(`draft:${draftThreadId}`, acc.id, draftLocalPaths)
+    if (payload.schedulingHoldBatchIds && payload.schedulingHoldBatchIds.length > 0) {
+      const nextDraftKey = payload.threadId ? `reply:${payload.threadId}` : `draft:${draftThreadId}`
+      db.rebindDraftSchedulingHolds(
+        payload.schedulingHoldBatchIds,
+        acc.id,
+        nextDraftKey,
+        payload.subject,
+        [...safePayload.to, ...(safePayload.cc || [])]
+      )
+    }
     broadcastDataUpdated(['threads', 'counts'])
     return {
       ok: true,
@@ -2317,8 +2405,11 @@ function registerIpc(): void {
     // Its files go into the draft it becomes, so they can still be attached until the app closes
     for (const att of item.attachments || []) if (att.localPath) authorizedLocalAttachmentPaths.add(att.localPath)
     db.clearDraftAttachmentPaths(`scheduled:${id}`)
+    const schedulingHoldBatchIds = db
+      .listSchedulingHoldsByDraftKey(`scheduled:${id}`, item.accountId)
+      .map((b) => b.id)
     broadcastDataUpdated(['threads', 'counts'])
-    return { ok: true }
+    return { ok: true, ...(schedulingHoldBatchIds.length > 0 ? { schedulingHoldBatchIds } : {}) }
   })
   ipcMain.handle('mail:scheduled-retry', (_, id: string) => {
     db.retryScheduledEmail(id)
@@ -2371,6 +2462,23 @@ function registerIpc(): void {
   ipcMain.handle('calendar:list', (_, startAt: number, endAt: number, accountIds?: string[]) =>
     calendarManager.listEvents(startAt, endAt, accountIds)
   )
+  ipcMain.handle('calendar:meeting-prep', (_, eventId: string, accountIds?: string[]) => {
+    if (typeof eventId !== 'string' || !eventId.trim()) return null
+    const scoped = Array.isArray(accountIds)
+      ? accountIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : undefined
+    return db.getMeetingPrep(eventId.trim(), {
+      accountIds: scoped && scoped.length > 0 ? scoped : undefined
+    })
+  })
+  ipcMain.handle('calendar:meeting-prep-summaries', (_, eventIds: string[], accountIds?: string[]) => {
+    if (!Array.isArray(eventIds)) return {}
+    const cleanIds = eventIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 12)
+    const scoped = Array.isArray(accountIds)
+      ? accountIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : undefined
+    return db.getMeetingPrepSummaries(cleanIds, scoped && scoped.length > 0 ? scoped : undefined)
+  })
   ipcMain.handle(
     'calendar:find-for-invite',
     (_, input: { accountId: string; uid?: string; startAt?: number; title?: string }) =>
@@ -2607,6 +2715,97 @@ function registerIpc(): void {
     const ok = db.markImplicitEventAdded(threadId, eventId)
     if (ok) broadcastDataUpdated()
     return { ok }
+  })
+  ipcMain.handle('calendar:create-scheduling-holds', async (_, rawPayload: unknown) => {
+    if (!rawPayload || typeof rawPayload !== 'object') {
+      return { ok: false, created: 0, failed: 0, error: 'Invalid scheduling hold payload.' }
+    }
+    const p = rawPayload as Record<string, unknown>
+    const accountId = typeof p.accountId === 'string' ? p.accountId.trim() : ''
+    const threadId = typeof p.threadId === 'string' && p.threadId.trim() ? p.threadId.trim() : null
+    if (threadId) {
+      const thread = db.getThreadMetadata(threadId)
+      if (!thread || thread.accountId !== accountId) {
+        return { ok: false, created: 0, failed: 0, error: 'Conversation does not match the selected account.' }
+      }
+    }
+    const res = await calendarManager.createSchedulingHolds({
+      accountId,
+      threadId,
+      draftKey: typeof p.draftKey === 'string' ? p.draftKey : null,
+      sentAt: typeof p.sentAt === 'number' && Number.isFinite(p.sentAt) ? p.sentAt : null,
+      subject: typeof p.subject === 'string' ? p.subject : '',
+      recipients: Array.isArray(p.recipients) ? p.recipients.filter((v): v is string => typeof v === 'string') : [],
+      title: typeof p.title === 'string' ? p.title : '',
+      timeZone: typeof p.timeZone === 'string' ? p.timeZone : undefined,
+      secondaryTimeZone: typeof p.secondaryTimeZone === 'string' ? p.secondaryTimeZone : null,
+      slots: Array.isArray(p.slots)
+        ? p.slots
+            .filter((s): s is { startAt: number; endAt: number } => Boolean(s && typeof s === 'object'))
+            .slice(0, 20)
+            .map((s) => ({ startAt: Number(s.startAt), endAt: Number(s.endAt) }))
+        : []
+    })
+    if (res.created > 0) broadcastDataUpdated(['calendar', 'threads'])
+    return res
+  })
+  ipcMain.handle('calendar:list-scheduling-holds', (_, threadId: unknown) => {
+    if (typeof threadId !== 'string' || !threadId.trim()) return []
+    return db.listSchedulingHoldsForThread(threadId)
+  })
+  ipcMain.handle('calendar:list-draft-scheduling-holds', (_, draftKey: unknown, accountId?: unknown) => {
+    if (typeof draftKey !== 'string' || !draftKey.trim()) return []
+    return db.listSchedulingHoldsByDraftKey(
+      draftKey,
+      typeof accountId === 'string' && accountId.trim() ? accountId : undefined
+    )
+  })
+  ipcMain.handle(
+    'calendar:rebind-draft-scheduling-holds',
+    (
+      _,
+      rawBatchIds: unknown,
+      rawAccountId: unknown,
+      rawNextDraftKey: unknown,
+      rawSubject?: unknown,
+      rawRecipients?: unknown
+    ) => {
+      const batchIds = Array.isArray(rawBatchIds)
+        ? rawBatchIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 20)
+        : []
+      const accountId = typeof rawAccountId === 'string' ? rawAccountId.trim() : ''
+      const nextDraftKey = typeof rawNextDraftKey === 'string' ? rawNextDraftKey.trim().slice(0, 200) : ''
+      if (batchIds.length === 0 || !accountId || !nextDraftKey) return 0
+      const subject = typeof rawSubject === 'string' ? rawSubject : undefined
+      const recipients = Array.isArray(rawRecipients)
+        ? rawRecipients.filter((r): r is string => typeof r === 'string' && r.trim().length > 0).slice(0, 100)
+        : undefined
+      return db.rebindDraftSchedulingHolds(batchIds, accountId, nextDraftKey, subject, recipients)
+    }
+  )
+  ipcMain.handle('calendar:confirm-scheduling-hold', async (_, rawPayload: unknown) => {
+    if (!rawPayload || typeof rawPayload !== 'object') {
+      return { ok: false, error: 'Invalid hold confirmation payload.' }
+    }
+    const p = rawPayload as Record<string, unknown>
+    const res = await calendarManager.confirmSchedulingHold({
+      batchId: typeof p.batchId === 'string' ? p.batchId : '',
+      eventId: typeof p.eventId === 'string' ? p.eventId : '',
+      title: typeof p.title === 'string' ? p.title : undefined,
+      attendees: Array.isArray(p.attendees) ? p.attendees.filter((v): v is string => typeof v === 'string') : undefined,
+      description: typeof p.description === 'string' ? p.description : undefined,
+      sendUpdates: p.sendUpdates === 'none' ? 'none' : 'all'
+    })
+    if (res.ok) broadcastDataUpdated(['calendar', 'threads'])
+    return res
+  })
+  ipcMain.handle('calendar:release-scheduling-holds', async (_, batchId: unknown) => {
+    if (typeof batchId !== 'string' || !batchId.trim()) {
+      return { ok: false, releasedCount: 0, failedCount: 0, error: 'Hold batch not found.' }
+    }
+    const res = await calendarManager.releaseSchedulingHolds(batchId)
+    if (res.releasedCount > 0 || res.ok) broadcastDataUpdated(['calendar', 'threads'])
+    return res
   })
 
   // ---- AI Suite ----

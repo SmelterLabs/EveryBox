@@ -971,6 +971,20 @@ export function deleteAccountById(accountId: string): void {
     db.runSync('DELETE FROM calendar_events WHERE account_id = ?;', [accountId])
     db.runSync('DELETE FROM accounts WHERE id = ?;', [accountId])
     db.runSync('DELETE FROM kv_settings WHERE key = ?;', [`senderJudged:${accountId}`])
+    const rawHolds = db.getFirstSync<{ value: string }>('SELECT value FROM kv_settings WHERE key = ?;', ['schedulingHolds'])?.value
+    if (rawHolds) {
+      try {
+        const parsed = JSON.parse(rawHolds)
+        if (Array.isArray(parsed)) {
+          const kept = parsed.filter((b) => !b || typeof b !== 'object' || (b as { accountId?: unknown }).accountId !== accountId)
+          if (kept.length !== parsed.length) {
+            db.runSync('INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?, ?);', ['schedulingHolds', JSON.stringify(kept)])
+          }
+        }
+      } catch {
+        // Ignore malformed kv value
+      }
+    }
     rebuildContactsCache(db)
   })
 }
@@ -1671,6 +1685,7 @@ export interface QueuedSend {
   attachments?: Array<{ uri: string; name: string; mimeType: string; size: number }>
   scheduleAt?: number
   sourceDraft?: SourceDraftRef
+  schedulingHoldBatchIds?: string[]
 }
 
 export function enqueueSendEmail(opts: QueuedSend): string {
@@ -3037,6 +3052,7 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
       // Beside the date, in the reader and in the "On ... wrote:" line of a reply
       timeLabel: fmtCtx.timeFmt.format(sentAt),
       dateLabel: fmtCtx.dateFmt.format(sentAt),
+      sentAt,
       snippet: String(r.snippet || ''),
       body: String(r.body_text || r.snippet || ''),
       bodyHtml: r.body_html ? String(r.body_html) : undefined,
@@ -3388,27 +3404,50 @@ export function upsertCalendarEvents(events: StoredCalendarEventRow[]): void {
   })
 }
 
-/** Rewrites what one stored event says and when it is; its calendar, guests and source stay as they are. */
+/** Rewrites what one stored event says and when it is; its calendar and source stay as they are. */
 export function updateCalendarEventFields(
   id: string,
-  fields: { title: string; description: string; location: string; startAt: number; endAt: number; allDay: boolean; meetingUrl?: string }
+  fields: {
+    title: string
+    description: string
+    location: string
+    startAt: number
+    endAt: number
+    allDay: boolean
+    meetingUrl?: string
+    attendees?: Array<{ name?: string; email: string; status?: string }>
+    status?: 'confirmed' | 'tentative' | 'cancelled'
+  }
 ): void {
-  getMobileDb().runSync(
-    `UPDATE calendar_events SET title = ?, description = ?, location = ?, start_at = ?, end_at = ?,
-       all_day = ?, meeting_url = ?, updated_at = ?
-     WHERE id = ?;`,
-    [
-      fields.title,
-      fields.description,
-      fields.location,
-      fields.startAt,
-      fields.endAt,
-      fields.allDay ? 1 : 0,
-      fields.meetingUrl ?? null,
-      Date.now(),
-      id
-    ]
-  )
+  const sets = [
+    'title = ?',
+    'description = ?',
+    'location = ?',
+    'start_at = ?',
+    'end_at = ?',
+    'all_day = ?',
+    'meeting_url = ?'
+  ]
+  const params: Array<string | number | null> = [
+    fields.title,
+    fields.description,
+    fields.location,
+    fields.startAt,
+    fields.endAt,
+    fields.allDay ? 1 : 0,
+    fields.meetingUrl ?? null
+  ]
+  if (fields.attendees !== undefined) {
+    sets.push('attendees_json = ?')
+    params.push(JSON.stringify(fields.attendees))
+  }
+  if (fields.status !== undefined) {
+    sets.push('status = ?')
+    params.push(fields.status)
+  }
+  sets.push('updated_at = ?')
+  params.push(Date.now(), id)
+  getMobileDb().runSync(`UPDATE calendar_events SET ${sets.join(', ')} WHERE id = ?;`, params)
 }
 
 export function deleteCalendarEventById(id: string): void {
