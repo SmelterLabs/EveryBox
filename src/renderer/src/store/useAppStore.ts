@@ -170,6 +170,27 @@ export function normalizeDataUpdateTopics(payload?: DataUpdatePayload): Set<Data
   return normalized.size > 0 ? normalized : 'all'
 }
 
+type DataUpdateTopicListener = (topics: Set<DataUpdateTopic> | 'all') => void
+const dataUpdateTopicListeners = new Set<DataUpdateTopicListener>()
+
+/** Lightweight topic notification channel for mounted thread widgets (avoids extra IPC listeners or spurious Zustand updates). */
+export function subscribeDataUpdateTopics(listener: DataUpdateTopicListener): () => void {
+  dataUpdateTopicListeners.add(listener)
+  return () => {
+    dataUpdateTopicListeners.delete(listener)
+  }
+}
+
+export function notifyDataUpdateTopics(topics: Set<DataUpdateTopic> | 'all'): void {
+  for (const listener of dataUpdateTopicListeners) {
+    try {
+      listener(topics)
+    } catch {
+      // isolate widget listener errors
+    }
+  }
+}
+
 export interface QuotedMessageContext {
   fromName: string
   fromEmail: string
@@ -203,6 +224,7 @@ export interface ComposerState {
   attachments?: ComposerAttachment[]
   quotedMessage?: QuotedMessageContext
   restoredQuotedHtml?: string
+  restoredHoldBatches?: Array<{ id: string; count: number }>
 }
 
 export interface UndoItem {
@@ -1738,6 +1760,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           set(patch)
         }
         await Promise.all([get().refreshThreads(), get().refreshTodayEvents()])
+        notifyDataUpdateTopics('all')
       } while (refreshAllPending)
     }
 
@@ -1947,6 +1970,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (followUps.length > 0) {
           await Promise.all(followUps)
         }
+        notifyDataUpdateTopics(batch)
       }
     }
 
@@ -3846,6 +3870,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     if (scheduled) {
+      const holdBatchIds = cancelled.schedulingHoldBatchIds || []
       const message = {
         accountId: scheduled.accountId,
         to: scheduled.to,
@@ -3856,7 +3881,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         bodyText: scheduled.bodyText,
         threadId: scheduled.replyToThreadId,
         replyToMessageId: scheduled.replyToMessageId,
-        attachments: scheduled.attachments
+        attachments: scheduled.attachments,
+        ...(holdBatchIds.length > 0 ? { schedulingHoldBatchIds: holdBatchIds } : {})
       }
       // Still restore into composer even if the draft save fails
       const saved = await window.glassmail.saveDraft(message).catch(() => ({ ok: false as const, draftThreadId: undefined, draftRemoteId: undefined }))
@@ -3876,7 +3902,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           replyToMessageId: scheduled.replyToMessageId,
           attachments: scheduled.attachments,
           draftThreadId: saved.draftThreadId,
-          draftRemoteId: saved.draftRemoteId
+          draftRemoteId: saved.draftRemoteId,
+          ...(!saved.ok && holdBatchIds.length > 0
+            ? { restoredHoldBatches: holdBatchIds.map((hid) => ({ id: hid, count: 1 })) }
+            : {})
         })
       }
 

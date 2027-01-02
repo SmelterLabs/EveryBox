@@ -5,6 +5,7 @@ import {
   AlertCircle,
   Bold,
   BookOpen,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronRight,
@@ -63,11 +64,14 @@ import {
 import { formatQuotedReplyForCompose, formatQuotedReplyText } from '../utils/replyHelper'
 import { modKeyPrefix } from '../utils/platform'
 import {
+  COMPOSER_AVAILABILITY_SHORTCUT,
   COMPOSER_SNIPPET_SHORTCUT,
   formatComboForDisplay,
   getEffectiveShortcut,
   matchesCombo
 } from '../utils/shortcuts'
+import { ShareAvailabilityPopover } from './composer/ShareAvailabilityPopover'
+import { buildHoldTitle, getLocalTimeZone, type AvailabilitySlot } from '../../../../packages/shared/src/availability'
 import { displayFileName } from '../utils/displayText'
 import type { ComposerAttachment } from '../../../shared/types'
 
@@ -573,6 +577,7 @@ const ComposerDialog: React.FC<{
   const {
     composer,
     accounts,
+    activeAccountIds,
     snippets,
     settings,
     saveSettings,
@@ -592,6 +597,7 @@ const ComposerDialog: React.FC<{
     useShallow((s) => ({
       composer: s.composer,
       accounts: s.accounts,
+      activeAccountIds: s.activeAccountIds,
       snippets: s.snippets,
       settings: s.settings,
       saveSettings: s.saveSettings,
@@ -684,6 +690,9 @@ const ComposerDialog: React.FC<{
   // Dropdowns / popovers
   const [showAccountMenu, setShowAccountMenu] = useState(false)
   const [showSnippets, setShowSnippets] = useState(false)
+  const [showAvailability, setShowAvailability] = useState(false)
+  const [createdHoldBatches, setCreatedHoldBatches] = useState<Array<{ id: string; count: number }>>([])
+  const [releasingHolds, setReleasingHolds] = useState(false)
   const [showSchedule, setShowSchedule] = useState(false)
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
 
@@ -896,6 +905,28 @@ const ComposerDialog: React.FC<{
       setSendConfirm(null)
       setShowAccountMenu(false)
       setShowSnippets(false)
+      setShowAvailability(false)
+      const seedRestored = Array.isArray(composer.restoredHoldBatches) ? composer.restoredHoldBatches : []
+      setCreatedHoldBatches(seedRestored)
+      void window.glassmail
+        .listDraftSchedulingHolds?.(autosaveKey, finalAccountId)
+        .then((batches) => {
+          if (cancelled || !Array.isArray(batches) || batches.length === 0) return
+          const restored = batches
+            .map((b) => ({
+              id: b.id,
+              count: b.slots.filter((s) => s.status === 'held').length
+            }))
+            .filter((b) => b.count > 0)
+          if (restored.length > 0) {
+            setCreatedHoldBatches((prev) => {
+              const byId = new Map(prev.map((item) => [item.id, item]))
+              for (const item of restored) byId.set(item.id, item)
+              return Array.from(byId.values())
+            })
+          }
+        })
+        .catch(() => undefined)
       setShowSchedule(false)
       setShowLinkPopover(false)
       setShowEmojiPicker(false)
@@ -1238,6 +1269,7 @@ const ComposerDialog: React.FC<{
       attachments,
       quotedMessage: composer.quotedMessage,
       restoredQuotedHtml: composer.quotedMessage ? undefined : restoredQuotedHtml || undefined,
+      ...(createdHoldBatches.length > 0 ? { restoredHoldBatches: [...createdHoldBatches] } : {}),
       popout: composer.popout
     }
   }
@@ -1248,6 +1280,7 @@ const ComposerDialog: React.FC<{
     const restoreState = makeDraftRestore()
     const composed = buildComposed()
     const release = holdAutosave(key)
+    const holdBatchIds = createdHoldBatches.map((b) => b.id)
     const saving = window.glassmail
       .saveDraft({
         accountId: activeAccount?.id || accountId,
@@ -1261,7 +1294,8 @@ const ComposerDialog: React.FC<{
         threadId: composer.replyToThreadId,
         draftThreadId: composer.draftThreadId,
         draftRemoteId: composer.draftRemoteId,
-        attachments
+        attachments,
+        ...(holdBatchIds.length > 0 ? { schedulingHoldBatchIds: holdBatchIds } : {})
       })
       .catch((err: unknown) => ({
         ok: false,
@@ -1330,6 +1364,7 @@ const ComposerDialog: React.FC<{
   const handleMinimize = () => {
     setShowAccountMenu(false)
     setShowSnippets(false)
+    setShowAvailability(false)
     setShowSchedule(false)
     setShowLinkPopover(false)
     setShowEmojiPicker(false)
@@ -1344,6 +1379,12 @@ const ComposerDialog: React.FC<{
   const closeIntoDrafts = (evenUnchanged: boolean) => {
     clearPendingAutosaveTimer()
     if (!evenUnchanged && !computeIsDirty()) {
+      const orphanHoldBatches = [...createdHoldBatches]
+      if (orphanHoldBatches.length > 0) {
+        setCreatedHoldBatches([])
+        void Promise.allSettled(orphanHoldBatches.map((b) => window.glassmail.releaseSchedulingHolds(b.id)))
+        showToast('Released tentative holds from empty draft', undefined, 3000)
+      }
       closeComposer()
       return
     }
@@ -1366,10 +1407,16 @@ const ComposerDialog: React.FC<{
   }
   const handleSafeClose = () => closeIntoDrafts(false)
 
-  // Explicit Discard: clears local autosave, removes saved draft thread if present, and offers Undo restore
+  // Explicit Discard: clears local autosave, removes saved draft thread if present, and defers hold release until the Undo window closes
   const handleDiscardDraft = () => {
     clearPendingAutosaveTimer()
-    const restoreState = { ...makeDraftRestore(), draftThreadId: undefined, draftRemoteId: undefined }
+    const batchesToRelease = [...createdHoldBatches]
+    const restoreState = {
+      ...makeDraftRestore(),
+      draftThreadId: undefined,
+      draftRemoteId: undefined,
+      ...(batchesToRelease.length > 0 ? { restoredHoldBatches: batchesToRelease } : {})
+    }
     const restoreAutosaveKey = restoreState.replyToThreadId ? `reply:${restoreState.replyToThreadId}` : 'new'
     const restoreSnapshot: SavedDraftSnapshot = {
       accountId: restoreState.accountId || activeAccount?.id || accountId,
@@ -1386,22 +1433,49 @@ const ComposerDialog: React.FC<{
     }
     const { draftRemoteId, draftThreadId } = composer
     const existingDraftThreadId = composer.replyToThreadId ? undefined : draftThreadId
-    const hadContent = computeIsDirty() || Boolean(draftThreadId || draftRemoteId)
+    const hadContent = computeIsDirty() || Boolean(draftThreadId || draftRemoteId) || batchesToRelease.length > 0
     clearAutosave(autosaveKey)
+    setCreatedHoldBatches([])
     closeComposer()
+    let holdReleaseTimer: number | null = null
+    const releasePendingHolds = () => {
+      if (holdReleaseTimer !== null) {
+        window.clearTimeout(holdReleaseTimer)
+        holdReleaseTimer = null
+      }
+      if (batchesToRelease.length > 0) {
+        void Promise.allSettled(batchesToRelease.map((b) => window.glassmail.releaseSchedulingHolds(b.id)))
+      }
+    }
+    if (batchesToRelease.length > 0) {
+      if (hadContent) {
+        holdReleaseTimer = window.setTimeout(releasePendingHolds, 6500)
+      } else {
+        releasePendingHolds()
+      }
+    }
+    const preserveOpts = batchesToRelease.length > 0 && hadContent ? { preserveSchedulingHolds: true } : undefined
     let discardPromise: Promise<unknown> | null = null
     if (existingDraftThreadId) {
-      discardPromise = window.glassmail.deleteThreadsPermanently([existingDraftThreadId]).then(() => refreshAll())
+      discardPromise = window.glassmail
+        .deleteThreadsPermanently([existingDraftThreadId], preserveOpts)
+        .then(() => refreshAll())
     } else if (draftRemoteId) {
-      discardPromise = window.glassmail.discardDraft(composer.accountId || accountId, draftRemoteId).then((res) => {
-        if (!res.ok) showToast(res.error || 'The draft could not be removed.', undefined, 10_000)
-        void refreshAll()
-      })
+      discardPromise = window.glassmail
+        .discardDraft(composer.accountId || accountId, draftRemoteId, preserveOpts)
+        .then((res) => {
+          if (!res.ok) showToast(res.error || 'The draft could not be removed.', undefined, 10_000)
+          void refreshAll()
+        })
     }
     if (hadContent) {
       showToast(
-        'Draft discarded',
+        batchesToRelease.length > 0 ? 'Draft discarded (holds release in 6s)' : 'Draft discarded',
         async () => {
+          if (holdReleaseTimer !== null) {
+            window.clearTimeout(holdReleaseTimer)
+            holdReleaseTimer = null
+          }
           // Wait for any in-flight discard IPC to finish clearing old rows, then immediately persist
           // the restored autosave so draft_authorized_attachments re-authorizes any local or
           // forwarded-files paths even if the user sends without making further edits.
@@ -1435,6 +1509,7 @@ const ComposerDialog: React.FC<{
 
     clearPendingAutosaveTimer()
     const composed = buildComposed()
+    const holdBatchIds = createdHoldBatches.map((b) => b.id)
     const res = await window.glassmail.sendEmail({
       accountId: activeAccount?.id || accountId,
       to: recipients,
@@ -1448,6 +1523,7 @@ const ComposerDialog: React.FC<{
       draftThreadId: composer.draftThreadId,
       draftRemoteId: composer.draftRemoteId,
       attachments,
+      ...(holdBatchIds.length > 0 ? { schedulingHoldBatchIds: holdBatchIds } : {}),
       scheduleAt
     })
     if (res.ok) {
@@ -1471,6 +1547,7 @@ const ComposerDialog: React.FC<{
   const dispatchImmediateSend = (recipients: string[], ccList: string[], bccList: string[]) => {
     clearPendingAutosaveTimer()
     const composed = buildComposed()
+    const holdBatchIds = createdHoldBatches.map((b) => b.id)
     const payload = {
       accountId: activeAccount?.id || accountId,
       to: recipients,
@@ -1483,7 +1560,8 @@ const ComposerDialog: React.FC<{
       threadId: composer.replyToThreadId,
       draftThreadId: composer.draftThreadId,
       draftRemoteId: composer.draftRemoteId,
-      attachments
+      attachments,
+      ...(holdBatchIds.length > 0 ? { schedulingHoldBatchIds: holdBatchIds } : {})
     }
     const draftRestore = makeDraftRestore()
     const secs = settings?.undoSendSeconds ?? 5
@@ -1560,10 +1638,27 @@ const ComposerDialog: React.FC<{
       if (matchesCombo(e, COMPOSER_SNIPPET_SHORTCUT)) {
         e.preventDefault()
         setShowAccountMenu(false)
+        setShowAvailability(false)
         setShowSchedule(false)
         setShowLinkPopover(false)
         setShowEmojiPicker(false)
         setShowSnippets((v) => !v)
+        return
+      }
+      if (matchesCombo(e, COMPOSER_AVAILABILITY_SHORTCUT)) {
+        e.preventDefault()
+        const sel = window.getSelection()
+        if (sel && sel.rangeCount > 0 && editorRef.current?.contains(sel.anchorNode)) {
+          savedRangeRef.current = sel.getRangeAt(0).cloneRange()
+        } else {
+          savedRangeRef.current = null
+        }
+        setShowAccountMenu(false)
+        setShowSnippets(false)
+        setShowSchedule(false)
+        setShowLinkPopover(false)
+        setShowEmojiPicker(false)
+        setShowAvailability((v) => !v)
         return
       }
       if (matchesCombo(e, sendShortcut)) {
@@ -1574,10 +1669,11 @@ const ComposerDialog: React.FC<{
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
-        if (showAccountMenu || showSnippets || showSchedule || showLinkPopover || showEmojiPicker) {
-          const shouldRefocusEditor = showEmojiPicker
+        if (showAccountMenu || showSnippets || showAvailability || showSchedule || showLinkPopover || showEmojiPicker) {
+          const shouldRefocusEditor = showEmojiPicker || showAvailability
           setShowAccountMenu(false)
           setShowSnippets(false)
+          setShowAvailability(false)
           setShowSchedule(false)
           setShowLinkPopover(false)
           setShowEmojiPicker(false)
@@ -1613,6 +1709,7 @@ const ComposerDialog: React.FC<{
     sendShortcut,
     showAccountMenu,
     showSnippets,
+    showAvailability,
     showSchedule,
     showLinkPopover,
     showEmojiPicker
@@ -1702,6 +1799,7 @@ const ComposerDialog: React.FC<{
     setLinkUrl('https://')
     setShowAccountMenu(false)
     setShowSnippets(false)
+    setShowAvailability(false)
     setShowSchedule(false)
     setShowEmojiPicker(false)
     setShowLinkPopover((v) => !v)
@@ -1716,9 +1814,137 @@ const ComposerDialog: React.FC<{
     }
     setShowAccountMenu(false)
     setShowSnippets(false)
+    setShowAvailability(false)
     setShowSchedule(false)
     setShowLinkPopover(false)
     setShowEmojiPicker((v) => !v)
+  }
+
+  const toggleAvailabilityPicker = () => {
+    const sel = window.getSelection()
+    if (sel && sel.rangeCount > 0 && editorRef.current?.contains(sel.anchorNode)) {
+      savedRangeRef.current = sel.getRangeAt(0).cloneRange()
+    } else if (!showAvailability) {
+      savedRangeRef.current = null
+    }
+    setShowAccountMenu(false)
+    setShowSnippets(false)
+    setShowSchedule(false)
+    setShowLinkPopover(false)
+    setShowEmojiPicker(false)
+    setShowAvailability((v) => !v)
+  }
+
+  const handleInsertAvailability = async (
+    html: string,
+    _plainText: string,
+    slots: AvailabilitySlot[],
+    createHolds: boolean,
+    secondaryTimeZone?: string
+  ) => {
+    const safeHtml = sanitizeInsertedHtml(html)
+    const el = editorRef.current
+    if (
+      el &&
+      savedRangeRef.current &&
+      el.contains(savedRangeRef.current.startContainer) &&
+      el.contains(savedRangeRef.current.endContainer)
+    ) {
+      el.focus()
+      const sel = window.getSelection()
+      if (sel) {
+        sel.removeAllRanges()
+        sel.addRange(savedRangeRef.current)
+      }
+      const beforeHtml = el.innerHTML
+      const inserted = document.execCommand('insertHTML', false, safeHtml)
+      if (!inserted && el.innerHTML === beforeHtml) {
+        const currentHtml = readBodyHtml()
+        setEditorHtml(currentHtml ? `${currentHtml}<p><br></p>${safeHtml}` : safeHtml)
+      } else {
+        syncFromEditorDom()
+      }
+      savedRangeRef.current = null
+    } else {
+      const currentHtml = readBodyHtml()
+      setEditorHtml(currentHtml ? `${currentHtml}<p><br></p>${safeHtml}` : safeHtml)
+      el?.focus()
+    }
+    setShowAvailability(false)
+
+    if (createHolds && slots.length > 0) {
+      const targetAccountId = activeAccount?.id || accountId
+      const recipients = mergeRecipients(toChips, toInput)
+      const holdTitle = buildHoldTitle(subject, recipients)
+      try {
+        const res = await window.glassmail.createSchedulingHolds({
+          accountId: targetAccountId,
+          threadId: composer.replyToThreadId || null,
+          draftKey: autosaveKey,
+          sentAt: null,
+          subject: subject || '',
+          recipients,
+          title: holdTitle,
+          timeZone: getLocalTimeZone(),
+          secondaryTimeZone: secondaryTimeZone || null,
+          slots: slots.map((s) => ({ startAt: s.startAt, endAt: s.endAt }))
+        })
+        if (res.ok && res.batch && res.created > 0) {
+          const batchId = res.batch.id
+          const createdCount = res.created
+          setCreatedHoldBatches((prev) => [...prev, { id: batchId, count: createdCount }])
+          if (res.failed === 0) {
+            showToast(
+              `Inserted ${slots.length} ${slots.length === 1 ? 'time' : 'times'} & held ${res.created} on calendar`,
+              undefined,
+              3500
+            )
+          } else {
+            showToast(
+              `Held ${res.created} of ${slots.length} times (${res.failed} could not be saved)`,
+              undefined,
+              4500
+            )
+          }
+        } else {
+          showToast(res.error || 'Inserted times, but calendar holds could not be created', undefined, 4000)
+        }
+      } catch {
+        showToast('Inserted times, but calendar holds could not be created', undefined, 4000)
+      }
+    }
+  }
+
+  const totalCreatedHolds = createdHoldBatches.reduce((sum, b) => sum + b.count, 0)
+
+  const handleReleaseCreatedHolds = async () => {
+    if (createdHoldBatches.length === 0 || releasingHolds) return
+    setReleasingHolds(true)
+    try {
+      let releasedTotal = 0
+      const remaining: Array<{ id: string; count: number }> = []
+      for (const b of createdHoldBatches) {
+        const res = await window.glassmail.releaseSchedulingHolds(b.id)
+        releasedTotal += res.releasedCount
+        if (!res.ok) {
+          remaining.push({ id: b.id, count: Math.max(1, res.failedCount) })
+        }
+      }
+      setCreatedHoldBatches(remaining)
+      if (remaining.length === 0) {
+        showToast(
+          `Released ${releasedTotal} tentative ${releasedTotal === 1 ? 'hold' : 'holds'}`,
+          undefined,
+          3000
+        )
+      } else {
+        showToast('Some calendar holds could not be released', undefined, 4000)
+      }
+    } catch {
+      showToast('Could not release holds', undefined, 4000)
+    } finally {
+      setReleasingHolds(false)
+    }
   }
 
   const closeEmojiPickerAndFocusEditor = () => {
@@ -2047,6 +2273,7 @@ const ComposerDialog: React.FC<{
         onClick={(e) => {
           e.stopPropagation()
           setShowSnippets(false)
+          setShowAvailability(false)
           setShowSchedule(false)
           setShowLinkPopover(false)
           setShowEmojiPicker(false)
@@ -2087,6 +2314,18 @@ const ComposerDialog: React.FC<{
                 key={a.id}
                 type="button"
                 onClick={() => {
+                  const prevAccountId = activeAccount?.id || accountId
+                  if (a.id !== prevAccountId && createdHoldBatches.length > 0) {
+                    const stale = [...createdHoldBatches]
+                    const total = stale.reduce((sum, b) => sum + b.count, 0)
+                    setCreatedHoldBatches([])
+                    void Promise.allSettled(stale.map((b) => window.glassmail.releaseSchedulingHolds(b.id)))
+                    showToast(
+                      `Released ${total} tentative ${total === 1 ? 'hold' : 'holds'} from previous account`,
+                      undefined,
+                      3500
+                    )
+                  }
                   setAccountId(a.id)
                   setIncludeSignature(isAccountSignatureEnabled(a, settings))
                   setShowAccountMenu(false)
@@ -2203,6 +2442,7 @@ const ComposerDialog: React.FC<{
             e.stopPropagation()
             setShowAccountMenu(false)
             setShowSnippets(false)
+            setShowAvailability(false)
             setShowLinkPopover(false)
             setShowEmojiPicker(false)
             setShowSchedule((v) => !v)
@@ -2275,8 +2515,10 @@ const ComposerDialog: React.FC<{
       </button>
       <button
         type="button"
-        onClick={() => {
+        onClick={(e) => {
+          e.stopPropagation()
           setShowAccountMenu(false)
+          setShowAvailability(false)
           setShowSchedule(false)
           setShowLinkPopover(false)
           setShowEmojiPicker(false)
@@ -2293,6 +2535,41 @@ const ComposerDialog: React.FC<{
         <BookOpen size={14} />
         <span className={wideLabel}>Snippets</span>
       </button>
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.stopPropagation()
+          toggleAvailabilityPicker()
+        }}
+        className={pillButton}
+        style={{
+          background: showAvailability ? 'var(--bg-hover)' : 'transparent',
+          color: showAvailability ? 'var(--accent-text)' : 'var(--text-primary)'
+        }}
+        aria-label="Share availability"
+        title={`Share availability (${formatComboForDisplay(COMPOSER_AVAILABILITY_SHORTCUT)})`}
+      >
+        <CalendarClock size={14} />
+        <span className={wideLabel}>Times</span>
+      </button>
+      {totalCreatedHolds > 0 && (
+        <button
+          type="button"
+          disabled={releasingHolds}
+          onClick={() => void handleReleaseCreatedHolds()}
+          className="inline-flex h-7 items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          style={{
+            borderColor: 'var(--border-subtle)',
+            background: 'var(--accent-soft)',
+            color: 'var(--accent-text)'
+          }}
+          title="Release the tentative calendar holds created for this draft"
+        >
+          <span>{totalCreatedHolds} held</span>
+          <X size={11} />
+        </button>
+      )}
 
       {showSnippets && (
         <div
@@ -2530,6 +2807,8 @@ const ComposerDialog: React.FC<{
         onClick={(e) => {
           e.stopPropagation()
           if (showAccountMenu) setShowAccountMenu(false)
+          if (showSnippets) setShowSnippets(false)
+          if (showAvailability) setShowAvailability(false)
           if (showSchedule) setShowSchedule(false)
           if (showEmojiPicker) setShowEmojiPicker(false)
         }}
@@ -3056,6 +3335,35 @@ const ComposerDialog: React.FC<{
         </div>
 
         {showEmojiPicker && <EmojiPicker onSelect={insertEmoji} onClose={closeEmojiPickerAndFocusEditor} />}
+        {showAvailability && (
+          <ShareAvailabilityPopover
+            inPane={inPane}
+            accounts={accounts}
+            activeAccount={activeAccount}
+            activeAccountIds={activeAccountIds}
+            workingHours={settings?.workingHours}
+            subject={subject}
+            recipients={mergeRecipients(toChips, toInput)}
+            onInsert={handleInsertAvailability}
+            onCopyText={(plainText, holdWasEnabled) => {
+              void navigator.clipboard.writeText(plainText).then(
+                () =>
+                  showToast(
+                    holdWasEnabled
+                      ? 'Availability copied (no calendar holds created — click Insert & hold to place holds)'
+                      : 'Availability copied',
+                    undefined,
+                    holdWasEnabled ? 4500 : 2500
+                  ),
+                () => showToast('Could not copy availability', undefined, 3000)
+              )
+            }}
+            onClose={() => {
+              setShowAvailability(false)
+              editorRef.current?.focus()
+            }}
+          />
+        )}
 
         {!inPane && (
           <div className="relative z-20 flex shrink-0 items-center gap-2 px-4 py-3">

@@ -3,6 +3,7 @@ import { Keyboard, X } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { modKeyPrefix } from '../utils/platform'
 import {
+  COMPOSER_AVAILABILITY_SHORTCUT,
   COMPOSER_SNIPPET_SHORTCUT,
   formatComboForDisplay,
   getEffectiveShortcut
@@ -57,6 +58,7 @@ export function buildShortcutHelpGroups(
         { keys: key('send'), desc: 'Send message' },
         { keys: `${modKeyPrefix}B / ${modKeyPrefix}I`, desc: 'Bold / Italic in composer' },
         { keys: formatComboForDisplay(COMPOSER_SNIPPET_SHORTCUT), desc: 'Insert snippet' },
+        { keys: formatComboForDisplay(COMPOSER_AVAILABILITY_SHORTCUT), desc: 'Share availability' },
         { keys: key('undo'), desc: 'Undo last action / cancel send' }
       ]
     }

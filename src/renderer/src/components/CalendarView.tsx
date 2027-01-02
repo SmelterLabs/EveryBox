@@ -1180,7 +1180,10 @@ export const CalendarView: React.FC = () => {
     selectAllAccounts,
     showToast,
     refreshTodayEvents,
-    refreshAll
+    refreshAll,
+    setActiveView,
+    selectThread,
+    openComposer
   } = useAppStore(
     useShallow((s) => ({
       accounts: s.accounts,
@@ -1198,7 +1201,10 @@ export const CalendarView: React.FC = () => {
       selectAllAccounts: s.selectAllAccounts,
       showToast: s.showToast,
       refreshTodayEvents: s.refreshTodayEvents,
-      refreshAll: s.refreshAll
+      refreshAll: s.refreshAll,
+      setActiveView: s.setActiveView,
+      selectThread: s.selectThread,
+      openComposer: s.openComposer
     }))
   )
 
@@ -1420,6 +1426,29 @@ export const CalendarView: React.FC = () => {
   const handleOpenExternal = useCallback((url: string) => {
     void window.glassmail.openExternal(url)
   }, [])
+
+  const handleOpenThread = useCallback(
+    (threadId: string) => {
+      setDetailModalOpen(false)
+      setActiveView('mail')
+      void selectThread(threadId)
+    },
+    [selectThread, setActiveView]
+  )
+
+  const handleEmailAttendees = useCallback(
+    (draft: { accountId: string; to: string; subject: string; body: string }) => {
+      setDetailModalOpen(false)
+      openComposer({
+        mode: 'new',
+        accountId: draft.accountId,
+        to: draft.to,
+        subject: draft.subject,
+        body: draft.body
+      })
+    },
+    [openComposer]
+  )
 
   const buildValuesFromEvent = useCallback(
     (item: MergedCalendarEvent, overrideAccountId?: string): EventEditorInitialValues => {
@@ -2602,6 +2631,8 @@ export const CalendarView: React.FC = () => {
               onClose={handleCloseDetailPane}
               onCopy={handleCopyVoid}
               onOpenExternal={handleOpenExternal}
+              onOpenThread={handleOpenThread}
+              onEmailAttendees={handleEmailAttendees}
             />
           )}
         </div>
@@ -2619,6 +2650,8 @@ export const CalendarView: React.FC = () => {
             rsvpPending={rsvpPending}
             onCopy={(text, msg) => void handleCopy(text, msg)}
             onOpenExternal={handleOpenExternal}
+            onOpenThread={handleOpenThread}
+            onEmailAttendees={handleEmailAttendees}
           />
         )}
 

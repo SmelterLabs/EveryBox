@@ -24,6 +24,8 @@ interface EventDetailModalProps {
   rsvpPending?: RsvpResponse | null
   onCopy: (text: string, message: string) => void
   onOpenExternal: (url: string) => void
+  onOpenThread?: (threadId: string) => void
+  onEmailAttendees?: (draft: { accountId: string; to: string; subject: string; body: string }) => void
 }
 
 export const EventDetailModal: React.FC<EventDetailModalProps> = ({
@@ -36,7 +38,9 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
   onRsvp,
   rsvpPending,
   onCopy,
-  onOpenExternal
+  onOpenExternal,
+  onOpenThread,
+  onEmailAttendees
 }) => {
   const ev = item.primary
   const meetingUrl = useMemo(() => extractMeetingUrl(ev), [ev])
@@ -146,8 +150,11 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
           <EventDetailContent
             item={item}
             variant="modal"
+            accounts={accounts}
             onCopy={onCopy}
             onOpenExternal={onOpenExternal}
+            onOpenThread={onOpenThread}
+            onEmailAttendees={onEmailAttendees}
             onRsvp={onRsvp}
             rsvpPending={rsvpPending}
           />

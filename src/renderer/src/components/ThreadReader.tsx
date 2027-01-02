@@ -52,6 +52,7 @@ import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from './AIDraftCard'
 import { AISetupCard, isAIUnconfigured } from './AISetupCard'
 import { AttachmentBar } from './AttachmentBar'
 import { MessageFolderPill } from './MessageFolderPill'
+import { SchedulingHoldsBanner } from './SchedulingHoldsBanner'
 import {
   EarlierMessageBody,
   messageDate,
@@ -2297,6 +2298,14 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
             />
             </div>
           )}
+
+          {/* Thread-linked tentative calendar holds (1-click Book & auto-release others) */}
+          <SchedulingHoldsBanner
+            thread={selectedThread}
+            accounts={accounts}
+            showToast={showToast}
+            onChanged={() => void refreshTodayEvents()}
+          />
 
           {/* Scam Warning Banner */}
           {selectedThread.scamWarning && (

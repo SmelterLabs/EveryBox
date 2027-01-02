@@ -31,6 +31,8 @@ interface EventDetailPaneProps {
   onClose: () => void
   onCopy: (text: string, message: string) => void
   onOpenExternal: (url: string) => void
+  onOpenThread?: (threadId: string) => void
+  onEmailAttendees?: (draft: { accountId: string; to: string; subject: string; body: string }) => void
 }
 
 export const EventDetailPane: React.FC<EventDetailPaneProps> = React.memo(({
@@ -50,7 +52,9 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = React.memo(({
   rsvpPending,
   onClose,
   onCopy,
-  onOpenExternal
+  onOpenExternal,
+  onOpenThread,
+  onEmailAttendees
 }) => {
   const ev = item.primary
   void localeKey
@@ -235,8 +239,11 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = React.memo(({
         <EventDetailContent
           item={item}
           variant="pane"
+          accounts={accounts}
           onCopy={onCopy}
           onOpenExternal={onOpenExternal}
+          onOpenThread={onOpenThread}
+          onEmailAttendees={onEmailAttendees}
           onRsvp={onRsvp}
           rsvpPending={rsvpPending}
         />
