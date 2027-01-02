@@ -11,6 +11,7 @@ EveryBox is a **public / commercial desktop email and combined-calendar app for 
 ## Startup Reads
 1. `.local/current-work.md` (if present) — local unfinished work and next steps
 2. `TECHNICAL-GUIDE.md` — architecture, IPC, storage, build/run/package commands, and gotchas
+3. `REVIEW.md` — merge-blocking checklist every pull request must satisfy
 
 ## Commands
 - `npm install` — install dependencies
@@ -27,11 +28,15 @@ EveryBox is a **public / commercial desktop email and combined-calendar app for 
 - When a change cannot apply to one of them (window handling, Classic Outlook, the installer), say so and why in the PR description.
 - Check an Android change with `npm run mobile:typecheck` and a release build on a device, not only with tests.
 
+## Documentation & Review Rules
+- **Keep the guides in sync in the same PR:** Whenever a change adds, changes, or removes something a user can see or do, or changes how the app works, update the guides that describe it in the same pull request. `USER-GUIDE.md` covers what users do, `FEATURE-MAP.md` lists every feature, `TECHNICAL-GUIDE.md` covers how it works, and `CHANGELOG.md` covers what users will notice (update `README.md` as well when highlights, screenshots, or install/build instructions change). If no guide needs a change, say why in the pull request description.
+- **Check every change against `REVIEW.md` before merging:** Every pull request — including quick fixes made in a chat — must be reviewed against `REVIEW.md` before merging. Missing guide updates are a merge blocker.
+
 ## Git, PRs & CI Workflow
 - Public repository remote: `origin` → `https://github.com/SmelterLabs/EveryBox.git` (branch `main`).
 - **Every change ships via a GitHub PR and syncs live to `origin/main`:**
   1. Create a feature/fix branch from latest `main` (`feat/...` or `fix/...`), commit cleanly, and push to `origin`.
-  2. Run `npm run typecheck && npm test && npm run build` locally and verify the live app before merging.
+  2. Update the affected guides in the same branch (or note why none apply), check the diff against `REVIEW.md`, and run `npm run typecheck && npm test && npm run build` locally (plus `python scripts/check_private_terms.py`) and verify the live app before merging.
   3. Open a GitHub PR with `gh pr create` and turn on `gh pr merge --auto --squash`: GitHub merges it once every required check has passed (`main` refuses a merge before that, for admins too).
   4. Bring local `main` to the tip (`git checkout main && git pull --ff-only origin main`) and restart the local Electron build so local and GitHub stay in lockstep.
 - Never commit `%APPDATA%\everybox\`, SQLite files, `.env*`, `.local/`, `journal/`, or OAuth client secrets.
