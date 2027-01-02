@@ -1014,6 +1014,138 @@ describe('Composer minimize and restore', () => {
     expect(releaseSchedulingHolds).not.toHaveBeenCalled()
   })
 
+  describe('while holds are still being created', () => {
+    type Saved = { draftKey: string; subject: string; bodyText: string; updatedAt: number }
+    let saved: Map<string, Saved>
+    let finishHolds: () => Promise<void>
+    const createSchedulingHolds = vi.fn()
+    const rebindDraftSchedulingHolds = vi.fn()
+    const releaseSchedulingHolds = vi.fn()
+    const sendEmail = vi.fn()
+    const subject = () => container.querySelector('input[aria-label="Subject"]') as HTMLInputElement
+    const editorText = () => container.querySelector('[contenteditable="true"]')!.textContent
+    const button = (name: RegExp) =>
+      Array.from(container.querySelectorAll('button')).find((b) =>
+        name.test((b.getAttribute('aria-label') || b.textContent || b.title).trim())
+      )!
+    const click = (name: RegExp) => act(async () => button(name).click())
+    const newMessage = (partial = {}) =>
+      act(async () => useAppStore.getState().openComposer({ mode: 'new', accountId: TEST_ACCOUNT.id, ...partial }))
+    const typeSubject = (value: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(subject(), value)
+        subject().dispatchEvent(new Event('input', { bubbles: true }))
+      })
+
+    beforeEach(async () => {
+      saved = new Map()
+      glassmail.saveComposerAutosave.mockImplementation(async (input: Saved) => {
+        const updatedAt = Date.now()
+        saved.set(input.draftKey, { ...input, updatedAt })
+        return { ok: true, updatedAt }
+      })
+      glassmail.deleteComposerAutosave.mockImplementation(async (key: string) => {
+        saved.delete(key)
+        return { ok: true }
+      })
+      glassmail.getComposerAutosave.mockImplementation(async (key: string) => saved.get(key) ?? null)
+      rebindDraftSchedulingHolds.mockReset().mockResolvedValue(1)
+      releaseSchedulingHolds.mockReset().mockResolvedValue({ ok: true, releasedCount: 2, failedCount: 0 })
+      sendEmail.mockReset().mockResolvedValue({ ok: true })
+      createSchedulingHolds.mockReset().mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finishHolds = () =>
+              act(async () => resolve({ ok: true, batch: { id: 'hold-late' }, created: 2, failed: 0 }))
+          })
+      )
+      Object.assign(glassmail, {
+        createSchedulingHolds,
+        rebindDraftSchedulingHolds,
+        releaseSchedulingHolds,
+        sendEmail,
+        listDraftSchedulingHolds: vi.fn().mockResolvedValue([])
+      })
+
+      await act(async () => root.render(React.createElement(Composer)))
+      await newMessage({ to: 'partner@example.com', subject: 'Times to meet' })
+      await click(/^Share availability$/)
+      await click(/^Suggest/)
+      await act(async () => (container.querySelector('input[type="checkbox"].h-3\\.5') as HTMLInputElement).click())
+      await click(/^Insert & hold/)
+      expect(createSchedulingHolds).toHaveBeenCalledTimes(1)
+      // The text is stored before the wait, so a crash during it loses nothing
+      expect(saved.get('new')?.subject).toBe('Times to meet')
+      expect(saved.get('new')?.bodyText.trim()).not.toBe('')
+      glassmail.saveComposerAutosave.mockClear()
+    })
+
+    const expectNextMessageEmpty = async () => {
+      expect(glassmail.saveComposerAutosave).not.toHaveBeenCalled()
+      expect(saved.size).toBe(0)
+      await newMessage()
+      expect(subject().value).toBe('')
+      expect(editorText()).toBe('')
+      expect(container.textContent).not.toContain('held')
+    }
+
+    it('keeps Send back until the holds are there, then sends them with the message once', async () => {
+      await click(/^Send$/)
+      expect(useAppStore.getState().composer.open).toBe(true)
+      expect(useAppStore.getState().toast?.message).toContain('Still holding your times')
+      await act(async () => useAppStore.getState().flushPendingUndoSends())
+      expect(sendEmail).not.toHaveBeenCalled()
+
+      await finishHolds()
+      expect(container.textContent).toContain('2 held')
+      await click(/^Send$/)
+      await act(async () => useAppStore.getState().flushPendingUndoSends())
+      expect(sendEmail).toHaveBeenCalledTimes(1)
+      expect(sendEmail).toHaveBeenCalledWith(expect.objectContaining({ schedulingHoldBatchIds: ['hold-late'] }))
+      await expectNextMessageEmpty()
+    })
+
+    it('leaves a discarded message gone and releases the holds that arrive late', async () => {
+      await click(/discard/i)
+      await finishHolds()
+      expect(releaseSchedulingHolds).toHaveBeenCalledWith('hold-late')
+      expect(useAppStore.getState().toast?.message).toBe('Draft discarded')
+      await expectNextMessageEmpty()
+    })
+
+    it('says the times are not held when the discard is undone', async () => {
+      await click(/discard/i)
+      await act(async () => void (await useAppStore.getState().performUndo()))
+      await finishHolds()
+      expect(subject().value).toBe('Times to meet')
+      expect(useAppStore.getState().toast?.message).toContain('not held on your calendar')
+      expect(releaseSchedulingHolds).toHaveBeenCalledWith('hold-late')
+    })
+
+    it.each([
+      ['closed', () => act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))],
+      ['replaced by another message', () => newMessage({ to: 'other@example.com', subject: 'Other', body: 'Other text' })]
+    ])('links late holds to the saved draft when the message is %s', async (_label, leave) => {
+      glassmail.saveDraft.mockResolvedValue({ ok: true, draftThreadId: 'acc-1|d9', draftRemoteId: 'd9' })
+      await leave()
+      glassmail.saveComposerAutosave.mockClear()
+      await finishHolds()
+      expect(rebindDraftSchedulingHolds).toHaveBeenCalledWith(['hold-late'], TEST_ACCOUNT.id, 'draft:acc-1|d9')
+      expect(releaseSchedulingHolds).not.toHaveBeenCalled()
+      expect(glassmail.saveComposerAutosave).not.toHaveBeenCalled()
+      expect(container.textContent).not.toContain('2 held')
+    })
+
+    it('never stores an older subject over one typed during the wait', async () => {
+      await typeSubject('New subject')
+      await finishHolds()
+      await vi.waitFor(() => expect(saved.get('new')?.subject).toBe('New subject'), 2000)
+      for (const [input] of glassmail.saveComposerAutosave.mock.calls) {
+        expect(input).toMatchObject({ subject: 'New subject' })
+      }
+    })
+  })
+
   it('flushes deferred discard hold releases when the window closes before the 6.5s timer fires', async () => {
     const releaseSchedulingHolds = vi.fn(async () => ({ ok: true, releasedCount: 1, failedCount: 0 }))
     Object.assign(glassmail, { releaseSchedulingHolds })
