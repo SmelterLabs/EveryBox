@@ -26,7 +26,13 @@ import {
   parseSendEmailPayload,
   widenedMcpVisibility
 } from './security/ipc-input'
-import { connectionFailureMessage, isGmailHost, localAiDetectUrl, parseAutopilotRule } from './security/guards'
+import {
+  connectionFailureMessage,
+  extractGoogleRefreshToken,
+  isGmailHost,
+  localAiDetectUrl,
+  parseAutopilotRule
+} from './security/guards'
 import { askAboutSavedOllamaCloudModel, confirmLocalAi, shareNewAccountWithAgents } from './security/consent'
 import {
   buildCancelledInviteRemovePrompt,
@@ -904,8 +910,7 @@ function registerIpc(): void {
     // Stop active sync / IDLE watchers for this account before chunk-deleting its data
     await syncManager.stopAccount(id)
     // Best effort: ask Google to end this sign-in too, without holding up the removal
-    const googleRefreshToken = (JSON.parse(secrets.get(`google_tokens:${id}`) || '{}') as { refresh_token?: string })
-      .refresh_token
+    const googleRefreshToken = extractGoogleRefreshToken(secrets.get(`google_tokens:${id}`))
     if (googleRefreshToken) {
       void fetch('https://oauth2.googleapis.com/revoke', {
         method: 'POST',
@@ -1691,6 +1696,7 @@ function registerIpc(): void {
   const forwardedFiles = new ForwardedFiles(db, join(app.getPath('userData'), 'forwarded-files'), (source) =>
     resolveAttachmentToCache(source)
   )
+  syncManager.setOnDraftAttachmentPathsCleared((paths) => forwardedFiles.releaseOrphaned(paths))
   void forwardedFiles.sweep().catch(() => undefined)
 
   // A draft is saved without a file that is gone, and says so: refusing it would lose the whole letter.
@@ -3098,10 +3104,17 @@ function registerIpc(): void {
         },
         relaunchAndExit: () => {
           setTimeout(() => {
+            stallLogger?.stop()
+            dataUpdateBroadcaster.stop()
             companionBridge?.stop()
             triageWorker?.stop()
             syncManager?.stop()
             wipeIconProbeDirSync()
+            try {
+              db?.close()
+            } catch {
+              // Best-effort DB close before relaunch
+            }
             app.releaseSingleInstanceLock()
             app.relaunch()
             app.exit(0)
@@ -3109,6 +3122,8 @@ function registerIpc(): void {
         },
         quitApp: () => {
           setTimeout(() => {
+            stallLogger?.stop()
+            dataUpdateBroadcaster.stop()
             companionBridge?.stop()
             triageWorker?.stop()
             syncManager?.stop()
@@ -3184,8 +3199,17 @@ if (!gotSingleInstanceLock) {
   })
 
   app.on('will-quit', () => {
+    stallLogger?.stop()
+    dataUpdateBroadcaster.stop()
     companionBridge?.stop()
+    triageWorker?.stop()
+    syncManager?.stop()
     wipeIconProbeDirSync()
+    try {
+      db?.close()
+    } catch {
+      // Best-effort DB close on quit
+    }
   })
 
   app.whenReady().then(async () => {

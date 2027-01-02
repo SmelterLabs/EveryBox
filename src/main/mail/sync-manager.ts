@@ -559,6 +559,7 @@ export class SyncManager {
   }
 
   private onSyncProgress?: (progress: AccountSyncProgress) => void
+  private onDraftAttachmentPathsCleared?: (paths: string[]) => Promise<void> | void
 
   constructor(
     private db: GlassmailDB,
@@ -573,6 +574,10 @@ export class SyncManager {
 
   setOnSyncProgress(cb: (progress: AccountSyncProgress) => void): void {
     this.onSyncProgress = cb
+  }
+
+  setOnDraftAttachmentPathsCleared(cb: (paths: string[]) => Promise<void> | void): void {
+    this.onDraftAttachmentPathsCleared = cb
   }
 
   startBackgroundLoop(): void {
@@ -1311,12 +1316,27 @@ export class SyncManager {
   async discardDraft(accountId: string, draftRemoteId: string): Promise<{ ok: boolean; error?: string }> {
     const account = this.db.getAccount(accountId)
     if (!account || !this.db.hasDraftMessage(accountId, draftRemoteId)) return { ok: false, error: 'The draft was not found.' }
+    const draftThreadIds = this.db.getDraftThreadIds(accountId, draftRemoteId)
     try {
       if (!account.isDemo) await this.deleteRemoteDraft(account, draftRemoteId)
     } catch (err) {
       return { ok: false, error: `The draft is still in Drafts. ${err instanceof Error ? err.message : String(err)}` }
     }
     this.db.removeLocalMessagesByRemoteIds(accountId, [draftRemoteId], 'drafts')
+    const clearedPaths: string[] = []
+    for (const threadId of draftThreadIds) {
+      if (this.db.hasAnyOpenDraftInThread(accountId, threadId)) continue
+      const draftKey = `draft:${threadId}`
+      clearedPaths.push(...this.db.listDraftAttachmentPaths(draftKey, accountId))
+      this.db.clearDraftAttachmentPaths(draftKey, accountId)
+    }
+    if (clearedPaths.length > 0 && this.onDraftAttachmentPathsCleared) {
+      try {
+        await this.onDraftAttachmentPathsCleared(clearedPaths)
+      } catch {
+        // Best-effort cleanup of orphaned forwarded files; periodic sweep handles any remainder
+      }
+    }
     this.onSyncUpdate(['threads', 'counts'])
     return { ok: true }
   }

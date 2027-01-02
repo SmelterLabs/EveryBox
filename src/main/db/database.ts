@@ -350,6 +350,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
 // What kv_settings holds for one account, under `<kind>:<account id>`; it goes when the account does
 const ACCOUNT_KV_KINDS = [
   'imap_folder_state',
+  'imap_server_epoch',
   'imap_auth_servers',
   'outlook_auth_servers',
   'outlook_first_read',
@@ -598,6 +599,7 @@ export class GlassmailDB {
 
   /** Clears cached statements and in-memory guards, then closes the underlying SQLite connection. */
   close(): void {
+    if (this.closed) return
     this.closed = true
     this.stmtCache.clear()
     this.recentMutations.clear()
@@ -10720,6 +10722,27 @@ export class GlassmailDB {
       this.db
         .prepare("SELECT 1 FROM messages WHERE account_id = ? AND remote_id = ? AND is_draft = 1 AND folder_role NOT IN ('trash', 'junk')")
         .get(accountId, remoteId)
+    )
+  }
+
+  /** Distinct thread IDs holding a live draft with this remoteId (not in Trash or Junk). */
+  getDraftThreadIds(accountId: string, remoteId: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT DISTINCT thread_id FROM messages WHERE account_id = ? AND remote_id = ? AND is_draft = 1 AND folder_role NOT IN ('trash', 'junk')"
+      )
+      .all(accountId, remoteId) as { thread_id: string }[]
+    return rows.map((r) => r.thread_id)
+  }
+
+  /** True if any live (non-trashed, non-junk) draft remains on this thread. */
+  hasAnyOpenDraftInThread(accountId: string, threadId: string): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 FROM messages WHERE account_id = ? AND thread_id = ? AND is_draft = 1 AND folder_role NOT IN ('trash', 'junk') LIMIT 1"
+        )
+        .get(accountId, threadId)
     )
   }
 

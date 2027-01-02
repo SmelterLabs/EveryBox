@@ -107,6 +107,30 @@ export class ForwardedFiles {
     return { ok: true, attachments: ready }
   }
 
+  /**
+   * Immediately removes kept forwarded-file folders for any candidate path no longer
+   * referenced by any draft or scheduled email in `draft_authorized_attachments`.
+   * Only entries strictly inside `this.dir` are eligible; user files elsewhere are untouched.
+   */
+  async releaseOrphaned(candidatePaths: readonly string[]): Promise<void> {
+    if (candidatePaths.length === 0) return
+    const root = await realpath(this.dir).catch(() => null)
+    if (!root) return
+    const prefix = `${root}${sep}`
+    const seenFolders = new Set<string>()
+    for (const candidate of candidatePaths) {
+      if (!candidate) continue
+      const resolved = await realpath(candidate).catch(() => null)
+      if (!resolved || !resolved.startsWith(prefix)) continue
+      if (this.db.isDraftAttachmentPathAuthorized(resolved)) continue
+      const rel = resolved.slice(prefix.length)
+      const topDir = rel.split(sep)[0]
+      if (!topDir || topDir === '.' || topDir === '..' || seenFolders.has(topDir)) continue
+      seenFolders.add(topDir)
+      await rm(join(root, topDir), { recursive: true, force: true }).catch(() => undefined) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- topDir is a single path segment inside realpath(this.dir)
+    }
+  }
+
   /** Removes files no saved draft or scheduled message holds, once they are two days old. */
   async sweep(nowMs: number = Date.now()): Promise<void> {
     for (const name of await readdir(this.dir).catch(() => [])) {
